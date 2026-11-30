@@ -1,0 +1,13 @@
+pub mod ai_provider_repo;
+pub mod batch_job_repo;
+pub mod caption_repo;
+pub mod channel_repo;
+pub mod description_repo;
+pub mod description_v2_repo;
+pub mod prompt_repo;
+pub mod report_repo;
+pub mod schedule_repo;
+pub mod settings_repo;
+pub mod task_repo;
+pub mod video_repo;
+pub mod writing_profile_repo;

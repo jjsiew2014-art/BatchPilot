@@ -1,0 +1,15 @@
+{
+  "executed_at_utc": "2026-11-30T07:56:24.784027+00:00",
+  "setup_exe": "YTBatchStudio-1.0.0-win64-setup-UNSIGNED.exe",
+  "setup_size_mb": 133.2,
+  "signed": false,
+  "steps": {
+    "fresh_silent_install": "PASS",
+    "privacy_no_personal_data_bundled": "PASS",
+    "installed_core_ipc_and_db": "PASS",
+    "frozen_desktop_exe_startup": "PASS",
+    "upgrade_preserves_user_data": "PASS",
+    "clean_silent_uninstall": "PASS"
+  },
+  "overall_status": "PASS"
+}

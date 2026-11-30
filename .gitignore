@@ -1,0 +1,52 @@
+# Python
+__pycache__/
+*.py[cod]
+*$py.class
+*.egg-info/
+.venv/
+venv/
+.pytest_cache/
+.mypy_cache/
+.ruff_cache/
+dist/
+build/
+release/*.exe
+
+# Rust
+/core/rust/target/
+**/*.rs.bk
+
+# Local runtime / user data (never commit)
+*.db
+*.db-wal
+*.db-shm
+*.sqlite
+*.sqlite3
+*.log
+profiles/
+backups/
+cache/
+diagnostics/
+reports/
+.env
+.env.*
+*@*/
+Local State
+Cookies
+Cookies-journal
+Login Data
+Login Data For Account
+Web Data
+IndexedDB/
+Local Storage/
+Session Storage/
+Sync Data/
+GPUPersistentCache/
+
+# OS / IDE
+.DS_Store
+Thumbs.db
+.vscode/
+.idea/
+*.swp
+docs/evidence/screenshots/

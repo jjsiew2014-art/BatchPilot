@@ -1,0 +1,8 @@
+{
+  "app_name": "YT Batch Studio",
+  "version": "1.0.0",
+  "build_number": 100,
+  "db_migration_version": 12,
+  "protocol_version": "1.0",
+  "release_channel": "release-candidate"
+}

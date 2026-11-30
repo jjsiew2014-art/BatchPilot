@@ -1,0 +1,150 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="utf-8" />
+  <title>YouTube Studio — Local Mock Fixture</title>
+</head>
+<body>
+  <header>
+    <div data-testid="studio-channel-name" data-ytbs-channel-id="UC_MOCK_CHANNEL_001">MY Retro Channel</div>
+    <div data-testid="studio-channel-handle">@myretro</div>
+    <button type="button" data-testid="studio-create-button" onclick="openUpload()">Create</button>
+  </header>
+
+  <section id="upload-modal" style="display:none;">
+    <input type="file" data-testid="video-file-input" accept="video/*" onchange="onVideoSelected(this)" />
+    <span data-testid="upload-progress-label">Waiting for file...</span>
+    <a data-testid="studio-video-url" href="" style="display:none;"></a>
+
+    <div id="step-details" style="display:none;">
+      <label for="title-box">Title</label>
+      <input id="title-box" data-testid="video-title-input" type="text" />
+
+      <label for="desc-box">Description</label>
+      <textarea id="desc-box" data-testid="video-description-input"></textarea>
+
+      <input type="file" data-testid="thumbnail-file-input" accept="image/*" onchange="onThumbSelected(this)" />
+      <img data-testid="thumbnail-preview" src="" style="display:none;" />
+
+      <div>
+        <label><input type="radio" name="audience" data-testid="audience-made-for-kids" /> Yes, it's made for kids</label>
+        <label><input type="radio" name="audience" data-testid="audience-not-made-for-kids" /> No, it's not made for kids</label>
+      </div>
+
+      <label for="tags-box">Tags</label>
+      <input id="tags-box" data-testid="video-tags-input" type="text" />
+
+      <label for="pl-box">Playlist</label>
+      <input id="pl-box" data-testid="video-playlist-input" type="text" />
+
+      <button type="button" data-testid="next-step-button" onclick="nextStep()">Next</button>
+    </div>
+
+    <div id="step-elements" style="display:none;">
+      <p>Video Elements Step</p>
+      <button type="button" data-testid="next-step-button" onclick="nextStep()">Next</button>
+    </div>
+
+    <div id="step-checks" style="display:none;">
+      <p data-testid="checks-status-text">Checks complete. No issues found.</p>
+      <button type="button" data-testid="next-step-button" onclick="nextStep()">Next</button>
+    </div>
+
+    <div id="step-visibility" style="display:none;">
+      <label><input type="radio" name="vis" value="private" data-testid="visibility-private" onclick="selectVis('private')" /> Private</label>
+      <label><input type="radio" name="vis" value="unlisted" data-testid="visibility-unlisted" onclick="selectVis('unlisted')" /> Unlisted</label>
+      <label><input type="radio" name="vis" value="public" data-testid="visibility-public" onclick="selectVis('public')" /> Public</label>
+      <label><input type="radio" name="vis" value="scheduled" data-testid="visibility-schedule" onclick="selectVis('scheduled')" /> Schedule</label>
+
+      <div id="schedule-fields" style="display:none;">
+        <label for="sdate">Schedule date</label>
+        <input id="sdate" data-testid="schedule-date-input" type="text" />
+        <label for="stime">Schedule time</label>
+        <input id="stime" data-testid="schedule-time-input" type="text" />
+      </div>
+
+      <button type="button" data-testid="done-publish-button" onclick="finishPublish()">Schedule</button>
+    </div>
+  </section>
+
+  <div data-testid="upload-confirmation-dialog" role="dialog" style="display:none;">
+    <p id="confirm-text"></p>
+    <a id="confirm-url" href=""></a>
+  </div>
+
+  <section id="content-list"></section>
+
+  <script>
+    let currentStep = 0;
+    let selectedVis = "private";
+    const MOCK_VID_ID = "YTBS4MOCK01";
+
+    function openUpload() {
+      document.getElementById("upload-modal").style.display = "block";
+    }
+    function onVideoSelected(input) {
+      if (!input.files || !input.files.length) return;
+      const lbl = document.querySelector("[data-testid='upload-progress-label']");
+      lbl.textContent = "Uploading 45%...";
+      setTimeout(() => {
+        lbl.textContent = "Upload complete · Finished processing";
+        const urlEl = document.querySelector("[data-testid='studio-video-url']");
+        urlEl.href = "https://youtu.be/" + MOCK_VID_ID;
+        urlEl.textContent = "https://youtu.be/" + MOCK_VID_ID;
+        urlEl.style.display = "inline";
+        document.getElementById("step-details").style.display = "block";
+        currentStep = 1;
+      }, 150);
+    }
+    function onThumbSelected(input) {
+      if (!input.files || !input.files.length) return;
+      const img = document.querySelector("[data-testid='thumbnail-preview']");
+      img.src = "data:image/png;base64,iVBORw0KGgo=";
+      img.setAttribute("data-thumbnail-uploaded", "true");
+      img.style.display = "block";
+    }
+    function nextStep() {
+      if (currentStep === 1) {
+        document.getElementById("step-details").style.display = "none";
+        document.getElementById("step-elements").style.display = "block";
+        currentStep = 2;
+      } else if (currentStep === 2) {
+        document.getElementById("step-elements").style.display = "none";
+        document.getElementById("step-checks").style.display = "block";
+        currentStep = 3;
+      } else if (currentStep === 3) {
+        document.getElementById("step-checks").style.display = "none";
+        document.getElementById("step-visibility").style.display = "block";
+        currentStep = 4;
+      }
+    }
+    function selectVis(v) {
+      selectedVis = v;
+      document.getElementById("schedule-fields").style.display = (v === "scheduled") ? "block" : "none";
+    }
+    function finishPublish() {
+      const title = document.getElementById("title-box").value;
+      const sdate = document.getElementById("sdate").value;
+      const stime = document.getElementById("stime").value;
+      const dlg = document.querySelector("[data-testid='upload-confirmation-dialog']");
+      const url = "https://youtu.be/" + MOCK_VID_ID;
+      document.getElementById("confirm-text").textContent =
+        "Video saved (" + selectedVis + ")" + (sdate ? " for " + sdate + " " + stime : "");
+      const link = document.getElementById("confirm-url");
+      link.href = url;
+      link.textContent = url;
+      dlg.style.display = "block";
+
+      const list = document.getElementById("content-list");
+      const row = document.createElement("div");
+      row.setAttribute("data-testid", "content-video-row");
+      row.setAttribute("data-video-id", MOCK_VID_ID);
+      row.setAttribute("data-video-title", title);
+      row.setAttribute("data-video-visibility", selectedVis);
+      row.setAttribute("data-video-schedule", sdate ? (sdate + " " + stime) : "");
+      row.textContent = title + " (" + selectedVis + ")";
+      list.appendChild(row);
+    }
+  </script>
+</body>
+</html>

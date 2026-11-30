@@ -1,0 +1,14 @@
+pub mod config;
+pub mod database;
+pub mod events;
+pub mod file_scanner;
+pub mod hashing;
+pub mod ipc;
+pub mod models;
+pub mod phase5;
+pub mod quick_upload;
+pub mod repositories;
+pub mod scheduler;
+pub mod services;
+pub mod state_machine;
+pub mod upload;

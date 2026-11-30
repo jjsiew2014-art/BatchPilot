@@ -1,0 +1,539 @@
+use chrono::{Duration, Utc};
+use tempfile::TempDir;
+use ytbs_core::config::AppPaths;
+use ytbs_core::database::Database;
+use ytbs_core::events::EventBus;
+use ytbs_core::models::{
+    ApproveDescriptionInput, CreateChannelInput, SaveDescriptionVersionInput,
+};
+use ytbs_core::scheduler::models::{CreatePublicationInput, UpsertChannelScheduleProfileInput};
+use ytbs_core::scheduler::{local_service, repo as sched_repo, service as sched_service};
+use ytbs_core::services::{channel_service, description_v2_service, video_service, AppContext};
+use ytbs_core::upload::models::{
+    AssignThumbnailInput, CreateUploadTaskV4Input, RecordVerificationInput,
+    UpdateBrowserProfileAuthInput, UpdateUploadStageInput, UpsertChannelUploadSettingsInput,
+};
+use ytbs_core::upload::{repo as upload_repo, service as upload_service};
+
+async fn make_ctx(tmp: &TempDir) -> AppContext {
+    let paths = AppPaths::resolve(Some(tmp.path().join("appdata"))).unwrap();
+    let db = Database::connect_and_migrate(&paths).await.unwrap();
+    AppContext::new(db, paths, EventBus::new(128))
+}
+
+async fn seed_channel_video_approved_desc(
+    ctx: &AppContext,
+    tmp: &TempDir,
+    ch_name: &str,
+) -> (String, String, String) {
+    let ch = channel_service::create_channel(
+        ctx,
+        CreateChannelInput {
+            name: ch_name.to_string(),
+            url: format!("https://youtube.com/@{}", ch_name.to_lowercase().replace(' ', "_")),
+            is_enabled: true,
+            notes: String::new(),
+            profile_dir: None,
+            default_template_id: None,
+            account_group: String::new(),
+        },
+    )
+    .await
+    .unwrap();
+
+    let media_dir = tmp.path().join("p4_media");
+    std::fs::create_dir_all(&media_dir).unwrap();
+    let vp = media_dir.join("song_01.mp4");
+    let tp = media_dir.join("song_01.txt");
+    std::fs::write(&vp, b"PHASE4_VIDEO_PAYLOAD_BYTES").unwrap();
+    std::fs::write(&tp, "Line 1 lyrics\nLine 2 lyrics").unwrap();
+    let imp = video_service::import_video_files(ctx, vec![vp], "p4_test", true, false)
+        .await
+        .unwrap();
+    let vid = imp.imported[0].id.clone();
+
+    let (_desc, ver) = description_v2_service::save_version(
+        ctx,
+        SaveDescriptionVersionInput {
+            video_id: vid.clone(),
+            channel_id: ch.id.clone(),
+            content: format!("Approved Phase 4 Description for {ch_name}"),
+            source_type: "MANUAL_EDIT".to_string(),
+            provider_id: None,
+            provider_name: None,
+            model_name: None,
+            prompt_preset_id: None,
+            template_id: None,
+            prompt_resolved: None,
+            duration_ms: None,
+            prompt_tokens: None,
+            completion_tokens: None,
+            total_tokens: None,
+            finish_reason: None,
+            title_input: Some("Song 01 Official Title".to_string()),
+            artist_input: None,
+            album_input: None,
+            year_input: None,
+            custom_text: None,
+            confirm_overwrite_approved: true,
+        },
+    )
+    .await
+    .unwrap();
+
+    description_v2_service::approve_description(
+        ctx,
+        ApproveDescriptionInput {
+            video_id: vid.clone(),
+            channel_id: ch.id.clone(),
+            version_id: Some(ver.id.clone()),
+        },
+    )
+    .await
+    .unwrap();
+
+    (ch.id, vid, ver.id)
+}
+
+#[tokio::test]
+async fn phase4_browser_profiles_auth_settings_opt_in_and_thumbnails() {
+    let tmp = TempDir::new().unwrap();
+    let ctx = make_ctx(&tmp).await;
+    let (cid, vid, _) = seed_channel_video_approved_desc(&ctx, &tmp, "MY Retro Channel").await;
+
+    // 1. Update browser profile auth status to authenticated & verify channel_service doesn't clobber it
+    let prof = upload_service::update_browser_profile_auth(
+        &ctx,
+        UpdateBrowserProfileAuthInput {
+            channel_id: cid.clone(),
+            auth_status: "authenticated".to_string(),
+            verified_channel_id: Some("UC1234567890ABCDEF".to_string()),
+            verified_channel_name: Some("MY Retro Channel".to_string()),
+            verified_channel_handle: Some("@myretro".to_string()),
+            auth_message: "Verified in Studio".to_string(),
+            browser_version: Some("Chromium 135".to_string()),
+            playwright_version: Some("1.65.2".to_string()),
+        },
+    )
+    .await
+    .unwrap();
+    assert_eq!(prof.auth_status, "authenticated");
+    assert_eq!(prof.verified_channel_id.as_deref(), Some("UC1234567890ABCDEF"));
+
+    let _ = channel_service::list_channels(&ctx).await.unwrap();
+    let prof_after = upload_service::get_browser_profile_info(&ctx, &cid).await.unwrap();
+    assert_eq!(prof_after.auth_status, "authenticated");
+
+    // 2. Unattended opt-in without confirm_unattended_opt_in MUST fail
+    let bad_opt = upload_service::upsert_channel_upload_settings(
+        &ctx,
+        UpsertChannelUploadSettingsInput {
+            channel_id: cid.clone(),
+            default_visibility: "private".to_string(),
+            default_audience: "not_made_for_kids".to_string(),
+            default_tags: vec!["retro".to_string()],
+            default_playlist: "Classics".to_string(),
+            thumbnail_policy: "required".to_string(),
+            confirmation_mode: "automated_after_explicit_opt_in".to_string(),
+            confirm_unattended_opt_in: false,
+            expected_youtube_channel_id: Some("UC1234567890ABCDEF".to_string()),
+            expected_youtube_channel_handle: Some("@myretro".to_string()),
+            upload_concurrency: 1,
+        },
+    )
+    .await;
+    assert!(bad_opt.is_err());
+
+    // With explicit opt-in = true -> succeeds
+    let settings = upload_service::upsert_channel_upload_settings(
+        &ctx,
+        UpsertChannelUploadSettingsInput {
+            channel_id: cid.clone(),
+            default_visibility: "private".to_string(),
+            default_audience: "not_made_for_kids".to_string(),
+            default_tags: vec!["retro".to_string()],
+            default_playlist: "Classics".to_string(),
+            thumbnail_policy: "required".to_string(),
+            confirmation_mode: "automated_after_explicit_opt_in".to_string(),
+            confirm_unattended_opt_in: true,
+            expected_youtube_channel_id: Some("UC1234567890ABCDEF".to_string()),
+            expected_youtube_channel_handle: Some("@myretro".to_string()),
+            upload_concurrency: 1,
+        },
+    )
+    .await
+    .unwrap();
+    assert!(settings.unattended_opt_in_at.is_some());
+
+    // 3. Thumbnail required policy blocks task creation until valid thumbnail assigned
+    let no_thumb_err = upload_service::create_upload_task_v4(
+        &ctx,
+        CreateUploadTaskV4Input {
+            video_id: vid.clone(),
+            channel_id: cid.clone(),
+            scheduled_publication_id: None,
+            description_version_id: None,
+            thumbnail_asset_id: None,
+            title: None,
+            description: None,
+            visibility: Some("private".to_string()),
+            scheduled_publish_utc: None,
+            scheduled_timezone: None,
+            audience_setting: None,
+            tags: None,
+            playlist_name: None,
+            confirmation_mode: None,
+            is_simulated: false,
+            allow_reupload: false,
+            max_retries: 3,
+            ..Default::default()
+        },
+    )
+    .await;
+    assert!(no_thumb_err.is_err());
+
+    // Assign valid JPG thumbnail -> creation succeeds!
+    let thumb_path = tmp.path().join("song_01.jpg");
+    std::fs::write(&thumb_path, b"\xFF\xD8\xFF\xE0FAKE_JPG_DATA_1234").unwrap();
+    let thumb = upload_service::assign_thumbnail(
+        &ctx,
+        AssignThumbnailInput {
+            video_id: vid.clone(),
+            file_path: thumb_path.to_string_lossy().to_string(),
+            mime_type: Some("image/jpeg".to_string()),
+            width: Some(1280),
+            height: Some(720),
+            is_valid: Some(true),
+            validation_message: None,
+            is_manual: true,
+        },
+    )
+    .await
+    .unwrap();
+    assert!(thumb.is_valid);
+
+    let task = upload_service::create_upload_task_v4(
+        &ctx,
+        CreateUploadTaskV4Input {
+            video_id: vid.clone(),
+            channel_id: cid.clone(),
+            scheduled_publication_id: None,
+            description_version_id: None,
+            thumbnail_asset_id: Some(thumb.id.clone()),
+            title: None,
+            description: None,
+            visibility: Some("private".to_string()),
+            scheduled_publish_utc: None,
+            scheduled_timezone: None,
+            audience_setting: None,
+            tags: None,
+            playlist_name: None,
+            confirmation_mode: None,
+            is_simulated: false,
+            allow_reupload: false,
+            max_retries: 3,
+            ..Default::default()
+        },
+    )
+    .await
+    .unwrap();
+    assert_eq!(task.thumbnail_asset_id.as_deref(), Some(thumb.id.as_str()));
+    assert!(task.description_version_id.is_some());
+    assert!(!task.is_simulated);
+}
+
+#[tokio::test]
+async fn phase4_verification_gate_scheduler_handoff_and_startup_recovery() {
+    let tmp = TempDir::new().unwrap();
+    let data_dir = tmp.path().join("appdata");
+    let interrupted_task_id: String;
+
+    {
+        let paths = AppPaths::resolve(Some(data_dir.clone())).unwrap();
+        let db = Database::connect_and_migrate(&paths).await.unwrap();
+        let ctx = AppContext::new(db, paths, EventBus::new(128));
+
+        let (cid, vid, ver_id) =
+            seed_channel_video_approved_desc(&ctx, &tmp, "Verified Studio Channel").await;
+
+        sched_service::upsert_channel_schedule_profile(
+            &ctx,
+            UpsertChannelScheduleProfileInput {
+                channel_id: cid.clone(),
+                timezone: "UTC".to_string(),
+                allowed_days: vec![1, 2, 3, 4, 5, 6, 7],
+                preferred_times: vec!["12:00".to_string()],
+                max_per_day: 5,
+                max_per_week: 30,
+                min_interval_minutes: 10,
+                blackout_dates: vec![],
+                priority_dates: vec![],
+                default_visibility: "public".to_string(),
+                default_publishing_mode: "scheduled".to_string(),
+                dst_ambiguous_policy: "earlier".to_string(),
+                dst_nonexistent_policy: "shift_forward".to_string(),
+                require_approved_description: true,
+                missing_caption_policy: "warning".to_string(),
+                empty_caption_policy: "warning".to_string(),
+            },
+        )
+        .await
+        .unwrap();
+
+        let soon = (Utc::now() + Duration::minutes(10))
+            .format("%Y-%m-%dT%H:%M")
+            .to_string();
+        let (pub_view, _) = sched_service::create_publication(
+            &ctx,
+            CreatePublicationInput {
+                video_id: vid.clone(),
+                channel_id: cid.clone(),
+                title: Some("Scheduled Phase 4 Video".to_string()),
+                local_datetime: Some(soon),
+                scheduled_at_utc: None,
+                timezone: Some("UTC".to_string()),
+                visibility: Some("public".to_string()),
+                publishing_mode: Some("scheduled".to_string()),
+                notes: String::new(),
+                allow_duplicate: false,
+                force_save_with_warnings: true,
+            },
+        )
+        .await
+        .unwrap();
+
+        // Trigger Phase 3 Local Scheduler tick -> moves publication to execution_pending
+        let tick = local_service::run_due_tick(&ctx, Some(Utc::now() + Duration::minutes(20)))
+            .await
+            .unwrap();
+        assert_eq!(tick.moved_to_execution_pending.len(), 1);
+
+        // Phase 3 -> Phase 4 Bridge dispatches idempotently!
+        let disp = upload_service::dispatch_due_scheduled_publications(&ctx, 10)
+            .await
+            .unwrap();
+        let dispatched = disp["dispatched"].as_array().unwrap();
+        assert_eq!(dispatched.len(), 1);
+        let task_id = dispatched[0]["id"].as_str().unwrap().to_string();
+        assert_eq!(
+            dispatched[0]["description_version_id"].as_str(),
+            Some(ver_id.as_str())
+        );
+
+        // Calling dispatch again does NOT create a duplicate!
+        let disp2 = upload_service::dispatch_due_scheduled_publications(&ctx, 10)
+            .await
+            .unwrap();
+        assert_eq!(disp2["dispatched"].as_array().unwrap().len(), 0);
+
+        // Start task -> lock acquired -> second concurrent start rejected
+        let (_t, session, _att) = upload_service::start_upload_task(
+            &ctx,
+            &task_id,
+            "worker-1",
+            "playwright_youtube_studio",
+            Some("Chromium 135".to_string()),
+            Some("1.65.2".to_string()),
+        )
+        .await
+        .unwrap();
+        assert!(upload_service::start_upload_task(
+            &ctx,
+            &task_id,
+            "worker-2",
+            "playwright_youtube_studio",
+            None,
+            None,
+        )
+        .await
+        .is_err());
+
+        // Walk through stages up to verifying
+        for st in [
+            "browser_starting",
+            "authenticating",
+            "uploading",
+            "processing",
+            "details_saving",
+            "visibility_configuring",
+            "verifying",
+        ] {
+            upload_service::update_upload_stage(
+                &ctx,
+                UpdateUploadStageInput {
+                    task_id: task_id.clone(),
+                    stage: st.to_string(),
+                    progress_percent: if st == "uploading" { Some(100) } else { None },
+                    progress_indeterminate: Some(st == "processing"),
+                    session_id: Some(session.id.clone()),
+                    youtube_video_id: if st == "details_saving" {
+                        Some("dQw4w9WgXcQ".to_string())
+                    } else {
+                        None
+                    },
+                    youtube_video_url: if st == "details_saving" {
+                        Some("https://youtu.be/dQw4w9WgXcQ".to_string())
+                    } else {
+                        None
+                    },
+                    error_code: None,
+                    error_message: None,
+                    message: None,
+                    event_name: None,
+                },
+            )
+            .await
+            .unwrap();
+        }
+
+        // Attempting to mark `completed` BEFORE recording verification MUST fail!
+        let unverified_complete = upload_service::update_upload_stage(
+            &ctx,
+            UpdateUploadStageInput {
+                task_id: task_id.clone(),
+                stage: "completed".to_string(),
+                progress_percent: Some(100),
+                progress_indeterminate: Some(false),
+                session_id: Some(session.id.clone()),
+                youtube_video_id: None,
+                youtube_video_url: None,
+                error_code: None,
+                error_message: None,
+                message: None,
+                event_name: None,
+            },
+        )
+        .await;
+        assert!(unverified_complete.is_err());
+
+        // Record 5-axis verification -> marks task completed AND scheduled publication handed_off!
+        let (verified_task, _vrec) = upload_service::record_upload_verification(
+            &ctx,
+            RecordVerificationInput {
+                task_id: task_id.clone(),
+                session_id: Some(session.id.clone()),
+                overall_status: "verified".to_string(),
+                file_upload_verified: true,
+                video_record_verified: true,
+                metadata_verified: true,
+                thumbnail_verified: true,
+                visibility_verified: true,
+                schedule_verified: true,
+                observed_video_id: Some("dQw4w9WgXcQ".to_string()),
+                observed_video_url: Some("https://youtu.be/dQw4w9WgXcQ".to_string()),
+                observed_title: Some("Scheduled Phase 4 Video".to_string()),
+                observed_visibility: Some("scheduled".to_string()),
+                observed_schedule_text: Some("Confirmed".to_string()),
+                limitations: vec![],
+                details_json: "{}".to_string(),
+                ..Default::default()
+            },
+        )
+        .await
+        .unwrap();
+        assert_eq!(verified_task.upload_stage, "completed");
+        assert_eq!(verified_task.verification_status, "verified");
+        assert_eq!(verified_task.youtube_video_id.as_deref(), Some("dQw4w9WgXcQ"));
+
+        let pub_after = sched_repo::get_publication(ctx.db.pool(), &pub_view.id)
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(pub_after.status, "handed_off");
+
+        // Create a second task that gets interrupted mid-uploading (WITHOUT YouTube ID) to test restart recovery & duplicate guard!
+        let t2 = upload_service::create_upload_task_v4(
+            &ctx,
+            CreateUploadTaskV4Input {
+                video_id: vid.clone(),
+                channel_id: cid.clone(),
+                scheduled_publication_id: None,
+                description_version_id: None,
+                thumbnail_asset_id: None,
+                title: Some("Interrupted Mid Upload".to_string()),
+                description: None,
+                visibility: Some("private".to_string()),
+                scheduled_publish_utc: None,
+                scheduled_timezone: None,
+                audience_setting: None,
+                tags: None,
+                playlist_name: None,
+                confirmation_mode: None,
+                is_simulated: false,
+                allow_reupload: true,
+                max_retries: 3,
+                ..Default::default()
+            },
+        )
+        .await
+        .unwrap();
+        interrupted_task_id = t2.id.clone();
+
+        let (_, s2, _) = upload_service::start_upload_task(
+            &ctx,
+            &interrupted_task_id,
+            "worker-crash",
+            "playwright_youtube_studio",
+            None,
+            None,
+        )
+        .await
+        .unwrap();
+        for st in ["browser_starting", "authenticating", "uploading"] {
+            upload_service::update_upload_stage(
+                &ctx,
+                UpdateUploadStageInput {
+                    task_id: interrupted_task_id.clone(),
+                    stage: st.to_string(),
+                    progress_percent: Some(42),
+                    progress_indeterminate: Some(false),
+                    session_id: Some(s2.id.clone()),
+                    youtube_video_id: None,
+                    youtube_video_url: None,
+                    error_code: None,
+                    error_message: None,
+                    message: None,
+                    event_name: None,
+                },
+            )
+            .await
+            .unwrap();
+        }
+
+        let report = upload_service::get_upload_report_summary(&ctx).await.unwrap();
+        assert_eq!(report.total_uploads, 2);
+        assert_eq!(report.completed_verified, 1);
+    }
+
+    // Simulate full application restart -> interrupted uploading task recovers to `requires_attention` & blocks blind retry!
+    {
+        let paths = AppPaths::resolve(Some(data_dir)).unwrap();
+        let db = Database::connect_and_migrate(&paths).await.unwrap();
+        let ctx = AppContext::new(db, paths, EventBus::new(64));
+
+        let recovered = upload_repo::get_task_v4_view(ctx.db.pool(), &interrupted_task_id)
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(recovered.upload_stage, "requires_attention");
+        assert!(recovered.lock_owner.is_none());
+
+        let assess = upload_service::inspect_interrupted_upload(&ctx, &interrupted_task_id)
+            .await
+            .unwrap();
+        assert_eq!(assess.recommendation, "inspect_remote_studio_required");
+
+        // Blind retry WITHOUT remote_check_confirmed=true MUST be rejected to prevent duplicate upload!
+        assert!(upload_service::retry_upload_task(&ctx, &interrupted_task_id, false, None, None)
+            .await
+            .is_err());
+
+        // Explicit retry AFTER remote check succeeds and increments retry_count
+        let retried =
+            upload_service::retry_upload_task(&ctx, &interrupted_task_id, true, None, None)
+                .await
+                .unwrap();
+        assert_eq!(retried.upload_stage, "queued");
+        assert_eq!(retried.retry_count, 1);
+    }
+}

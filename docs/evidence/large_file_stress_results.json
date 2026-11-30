@@ -1,0 +1,72 @@
+{
+  "executed_at_utc": "2026-11-20T06:57:35.716982+00:00",
+  "sizes_requested_mb": [
+    100,
+    1024,
+    5120,
+    10240
+  ],
+  "overall_status": "PASS",
+  "tiers": [
+    {
+      "size_mb": 100,
+      "exact_bytes": 104857600,
+      "import_duration_sec": 0.125,
+      "throughput_mb_s": 797.58,
+      "core_rss_mb": 14.1,
+      "core_peak_rss_mb": 14.1,
+      "python_rss_mb": 92.88,
+      "python_peak_rss_mb": 94.86,
+      "sha256": "1c04bb5f5bfccbb4e3dd6f4721e7ad20718a84ca7b470b4f526fb0b81c077e94",
+      "sha256_verified": true,
+      "duplicate_detected": true,
+      "ui_max_tick_gap_ms": 21.29,
+      "mock_playwright_upload_verified": true
+    },
+    {
+      "size_mb": 1024,
+      "exact_bytes": 1073741824,
+      "import_duration_sec": 0.621,
+      "throughput_mb_s": 1650.24,
+      "core_rss_mb": 15.75,
+      "core_peak_rss_mb": 16.0,
+      "python_rss_mb": 111.79,
+      "python_peak_rss_mb": 113.79,
+      "sha256": "6749add1edc3bd034ff00942e692ebffb2904031c8f25eaf9a28a174073a1f92",
+      "sha256_verified": true,
+      "duplicate_detected": true,
+      "ui_max_tick_gap_ms": null,
+      "mock_playwright_upload_verified": null
+    },
+    {
+      "size_mb": 5120,
+      "exact_bytes": 5368709120,
+      "import_duration_sec": 3.089,
+      "throughput_mb_s": 1657.6,
+      "core_rss_mb": 15.83,
+      "core_peak_rss_mb": 16.08,
+      "python_rss_mb": 111.79,
+      "python_peak_rss_mb": 113.79,
+      "sha256": "f7f3f63695a297f4e06f661a28f3b3d2b4ac0c32b6903afe1f6784d791b2c6a0",
+      "sha256_verified": true,
+      "duplicate_detected": true,
+      "ui_max_tick_gap_ms": null,
+      "mock_playwright_upload_verified": null
+    },
+    {
+      "size_mb": 10240,
+      "exact_bytes": 10737418240,
+      "import_duration_sec": 6.58,
+      "throughput_mb_s": 1556.21,
+      "core_rss_mb": 15.83,
+      "core_peak_rss_mb": 16.08,
+      "python_rss_mb": 111.79,
+      "python_peak_rss_mb": 113.79,
+      "sha256": "4d12f8ff15379f929fb7c6bd723310f39d7f3f644258527ba5b5b149f1dd6a50",
+      "sha256_verified": true,
+      "duplicate_detected": true,
+      "ui_max_tick_gap_ms": null,
+      "mock_playwright_upload_verified": null
+    }
+  ]
+}

@@ -1,0 +1,1617 @@
+use crate::file_scanner;
+use crate::hashing::compute_sha256_streaming;
+use crate::models::{UploadLogRecord, UploadSessionRecord};
+use crate::repositories::{channel_repo, description_v2_repo, task_repo, video_repo};
+use crate::scheduler::repo as sched_repo;
+use crate::services::{AppContext, ServiceError};
+use crate::upload::models::{
+    AssignThumbnailInput, BrowserProfileV4Record, ChannelUploadSettingsRecord,
+    CreateUploadTaskV4Input, RecordArtifactInput, RecordVerificationInput, RecoveryAssessment,
+    ThumbnailAssetRecord, UpdateBrowserProfileAuthInput, UpdateUploadStageInput,
+    UploadArtifactRecord, UploadAttemptRecord, UploadReportSummary, UploadTaskV4View,
+    UploadVerificationRecord, UpsertChannelUploadSettingsInput,
+};
+use crate::upload::repo;
+use crate::upload::state_machine::{
+    validate_stage_transition, BrowserAuthStatus, UploadStage, VerificationStatus,
+};
+use chrono::Utc;
+use serde_json::json;
+use std::path::Path;
+use std::str::FromStr;
+use uuid::Uuid;
+
+const MAX_THUMBNAIL_BYTES: u64 = 2 * 1024 * 1024; // YouTube 2 MiB thumbnail limit
+
+fn compute_dir_bytes(path: &Path) -> i64 {
+    if !path.is_dir() {
+        return 0;
+    }
+    let mut total: u64 = 0;
+    for entry in walkdir::WalkDir::new(path).into_iter().filter_map(Result::ok) {
+        if entry.file_type().is_file() {
+            total = total.saturating_add(entry.metadata().map(|m| m.len()).unwrap_or(0));
+        }
+    }
+    total as i64
+}
+
+pub async fn get_browser_profile_info(
+    ctx: &AppContext,
+    channel_id: &str,
+) -> Result<BrowserProfileV4Record, ServiceError> {
+    let mut rec = repo::get_browser_profile_v4(ctx.db.pool(), channel_id)
+        .await?
+        .ok_or_else(|| {
+            ServiceError::NotFound(format!("Browser profile not found for channel: {channel_id}"))
+        })?;
+    let p = Path::new(&rec.profile_dir);
+    let storage = compute_dir_bytes(p);
+    let now = Utc::now().to_rfc3339();
+    if !p.exists() && rec.auth_status != "not_configured" {
+        rec.auth_status = "requires_user_attention".to_string();
+        rec.status = "profile_missing".to_string();
+        rec.auth_message = "Browser profile directory is missing on disk.".to_string();
+    }
+    rec.storage_bytes = storage;
+    sqlx::query(
+        "UPDATE browser_profiles SET storage_bytes = ?, status = ?, auth_status = ?, auth_message = ?, last_checked_at = ?, updated_at = ? WHERE id = ?",
+    )
+    .bind(rec.storage_bytes)
+    .bind(&rec.status)
+    .bind(&rec.auth_status)
+    .bind(&rec.auth_message)
+    .bind(&now)
+    .bind(&now)
+    .bind(&rec.id)
+    .execute(ctx.db.pool())
+    .await?;
+    Ok(rec)
+}
+
+pub async fn list_browser_profiles_v4(
+    ctx: &AppContext,
+) -> Result<Vec<BrowserProfileV4Record>, ServiceError> {
+    let mut list = repo::list_browser_profiles_v4(ctx.db.pool()).await?;
+    for rec in &mut list {
+        rec.storage_bytes = compute_dir_bytes(Path::new(&rec.profile_dir));
+    }
+    Ok(list)
+}
+
+pub async fn assign_browser_profile(
+    ctx: &AppContext,
+    channel_id: &str,
+    profile_dir: &str,
+) -> Result<BrowserProfileV4Record, ServiceError> {
+    let cleaned = profile_dir.trim();
+    if cleaned.is_empty() {
+        return Err(ServiceError::Validation(
+            "profile_dir cannot be empty".to_string(),
+        ));
+    }
+    let ch = channel_repo::get_by_id(ctx.db.pool(), channel_id)
+        .await?
+        .ok_or_else(|| ServiceError::NotFound(format!("Channel not found: {channel_id}")))?;
+    let now = Utc::now().to_rfc3339();
+    std::fs::create_dir_all(cleaned)?;
+    let storage = compute_dir_bytes(Path::new(cleaned));
+
+    if ch.account_group.trim().is_empty() {
+        if channel_repo::profile_dir_in_use(ctx.db.pool(), cleaned, Some(channel_id)).await? {
+            return Err(ServiceError::Conflict(format!(
+                "Browser profile directory is already assigned to another channel: {cleaned}"
+            )));
+        }
+        sqlx::query(
+            "UPDATE browser_profiles
+             SET profile_dir = ?, status = 'profile_available', auth_status = 'profile_available',
+                 verified_channel_id = NULL, verified_channel_name = NULL, verified_channel_handle = NULL,
+                 verified_at = NULL, auth_message = 'Profile directory reassigned; manual authentication required.',
+                 storage_bytes = ?, last_checked_at = ?, updated_at = ?
+             WHERE channel_id = ?",
+        )
+        .bind(cleaned)
+        .bind(storage)
+        .bind(&now)
+        .bind(&now)
+        .bind(channel_id)
+        .execute(ctx.db.pool())
+        .await?;
+    } else {
+        let grp = ch.account_group.trim();
+        if channel_repo::profile_dir_used_outside_group(ctx.db.pool(), cleaned, grp).await? {
+            return Err(ServiceError::Conflict(format!(
+                "Browser profile directory is already used by another account or isolated channel: {cleaned}"
+            )));
+        }
+        channel_repo::upsert_shared_account_profile(ctx.db.pool(), grp, cleaned, &now).await?;
+        sqlx::query(
+            "UPDATE browser_profiles
+             SET status = 'profile_available', auth_status = 'profile_available',
+                 verified_channel_id = NULL, verified_channel_name = NULL, verified_channel_handle = NULL,
+                 verified_at = NULL, auth_message = 'Shared account profile reassigned; manual authentication required.',
+                 storage_bytes = ?, last_checked_at = ?, updated_at = ?
+             WHERE channel_id IN (SELECT id FROM channels WHERE account_group = ?)",
+        )
+        .bind(storage)
+        .bind(&now)
+        .bind(&now)
+        .bind(grp)
+        .execute(ctx.db.pool())
+        .await?;
+    }
+
+    ctx.events.emit(
+        "CHANNEL_UPDATED",
+        json!({ "channel_id": channel_id, "profile_dir": cleaned }),
+    );
+    get_browser_profile_info(ctx, channel_id).await
+}
+
+pub async fn update_browser_profile_auth(
+    ctx: &AppContext,
+    input: UpdateBrowserProfileAuthInput,
+) -> Result<BrowserProfileV4Record, ServiceError> {
+    let auth = BrowserAuthStatus::from_str(&input.auth_status).map_err(ServiceError::Validation)?;
+    let legacy_status = auth.to_legacy_profile_status();
+    let now = Utc::now().to_rfc3339();
+    let verified_at = if auth == BrowserAuthStatus::Authenticated {
+        Some(now.clone())
+    } else {
+        None
+    };
+
+    let res = sqlx::query(
+        "UPDATE browser_profiles
+         SET status = ?,
+             auth_status = ?,
+             verified_channel_id = COALESCE(?, verified_channel_id),
+             verified_channel_name = COALESCE(?, verified_channel_name),
+             verified_channel_handle = COALESCE(?, verified_channel_handle),
+             verified_at = COALESCE(?, verified_at),
+             auth_message = ?,
+             browser_version = COALESCE(?, browser_version),
+             playwright_version = COALESCE(?, playwright_version),
+             last_checked_at = ?,
+             updated_at = ?
+         WHERE channel_id = ?",
+    )
+    .bind(legacy_status)
+    .bind(auth.as_str())
+    .bind(&input.verified_channel_id)
+    .bind(&input.verified_channel_name)
+    .bind(&input.verified_channel_handle)
+    .bind(&verified_at)
+    .bind(input.auth_message.trim())
+    .bind(&input.browser_version)
+    .bind(&input.playwright_version)
+    .bind(&now)
+    .bind(&now)
+    .bind(&input.channel_id)
+    .execute(ctx.db.pool())
+    .await?;
+
+    if res.rows_affected() == 0 {
+        return Err(ServiceError::NotFound(format!(
+            "Browser profile not found for channel: {}",
+            input.channel_id
+        )));
+    }
+
+    if auth == BrowserAuthStatus::Authenticated {
+        ctx.events.emit(
+            "CHANNEL_VERIFIED",
+            json!({
+                "channel_id": input.channel_id,
+                "verified_channel_id": input.verified_channel_id,
+                "verified_channel_name": input.verified_channel_name,
+                "verified_channel_handle": input.verified_channel_handle,
+                "verified_at": verified_at
+            }),
+        );
+    } else if matches!(
+        auth,
+        BrowserAuthStatus::SessionExpired
+            | BrowserAuthStatus::ChannelMismatch
+            | BrowserAuthStatus::RequiresUserAttention
+    ) {
+        ctx.events.emit(
+            "AUTHENTICATION_REQUIRED",
+            json!({
+                "channel_id": input.channel_id,
+                "auth_status": auth.as_str(),
+                "message": input.auth_message
+            }),
+        );
+    }
+
+    get_browser_profile_info(ctx, &input.channel_id).await
+}
+
+pub async fn get_channel_upload_settings(
+    ctx: &AppContext,
+    channel_id: &str,
+) -> Result<ChannelUploadSettingsRecord, ServiceError> {
+    let _ch = channel_repo::get_by_id(ctx.db.pool(), channel_id)
+        .await?
+        .ok_or_else(|| ServiceError::NotFound(format!("Channel not found: {channel_id}")))?;
+    let now = Utc::now().to_rfc3339();
+    Ok(repo::get_channel_upload_settings(ctx.db.pool(), channel_id)
+        .await?
+        .unwrap_or_else(|| ChannelUploadSettingsRecord::default_for_channel(channel_id, &now)))
+}
+
+pub async fn upsert_channel_upload_settings(
+    ctx: &AppContext,
+    input: UpsertChannelUploadSettingsInput,
+) -> Result<ChannelUploadSettingsRecord, ServiceError> {
+    let _ch = channel_repo::get_by_id(ctx.db.pool(), &input.channel_id)
+        .await?
+        .ok_or_else(|| ServiceError::NotFound(format!("Channel not found: {}", input.channel_id)))?;
+
+    if !matches!(
+        input.default_visibility.as_str(),
+        "public" | "unlisted" | "private" | "scheduled"
+    ) {
+        return Err(ServiceError::Validation(format!(
+            "Invalid default_visibility: '{}'",
+            input.default_visibility
+        )));
+    }
+    if !matches!(
+        input.default_audience.as_str(),
+        "unset" | "not_made_for_kids" | "made_for_kids"
+    ) {
+        return Err(ServiceError::Validation(format!(
+            "Invalid default_audience: '{}'",
+            input.default_audience
+        )));
+    }
+    if !matches!(input.thumbnail_policy.as_str(), "optional" | "required") {
+        return Err(ServiceError::Validation(format!(
+            "Invalid thumbnail_policy: '{}'",
+            input.thumbnail_policy
+        )));
+    }
+    if !matches!(
+        input.confirmation_mode.as_str(),
+        "manual_confirmation" | "automated_after_explicit_opt_in"
+    ) {
+        return Err(ServiceError::Validation(format!(
+            "Invalid confirmation_mode: '{}'",
+            input.confirmation_mode
+        )));
+    }
+
+    let existing = repo::get_channel_upload_settings(ctx.db.pool(), &input.channel_id).await?;
+    let now = Utc::now().to_rfc3339();
+
+    if input.confirmation_mode == "automated_after_explicit_opt_in"
+        && !input.confirm_unattended_opt_in
+        && existing
+            .as_ref()
+            .and_then(|e| e.unattended_opt_in_at.as_ref())
+            .is_none()
+    {
+        return Err(ServiceError::Validation(
+            "Unattended automated publishing requires explicit user opt-in (confirm_unattended_opt_in = true).".to_string(),
+        ));
+    }
+
+    let opt_in_at = if input.confirmation_mode == "automated_after_explicit_opt_in" {
+        existing
+            .as_ref()
+            .and_then(|e| e.unattended_opt_in_at.clone())
+            .or_else(|| Some(now.clone()))
+    } else {
+        None
+    };
+
+    let rec = ChannelUploadSettingsRecord {
+        id: existing
+            .as_ref()
+            .map(|e| e.id.clone())
+            .unwrap_or_else(|| Uuid::new_v4().to_string()),
+        channel_id: input.channel_id.clone(),
+        default_visibility: input.default_visibility,
+        default_audience: input.default_audience,
+        default_tags_json: serde_json::to_string(&input.default_tags).unwrap_or_else(|_| "[]".to_string()),
+        default_playlist: input.default_playlist.trim().to_string(),
+        thumbnail_policy: input.thumbnail_policy,
+        confirmation_mode: input.confirmation_mode,
+        unattended_opt_in_at: opt_in_at,
+        expected_youtube_channel_id: input
+            .expected_youtube_channel_id
+            .map(|s| s.trim().to_string())
+            .filter(|s| !s.is_empty()),
+        expected_youtube_channel_handle: input
+            .expected_youtube_channel_handle
+            .map(|s| s.trim().to_string())
+            .filter(|s| !s.is_empty()),
+        upload_concurrency: input.upload_concurrency.clamp(1, 4),
+        created_at: existing
+            .as_ref()
+            .map(|e| e.created_at.clone())
+            .unwrap_or_else(|| now.clone()),
+        updated_at: now.clone(),
+    };
+    repo::upsert_channel_upload_settings(ctx.db.pool(), &rec).await?;
+
+    if let Some(ref exp_id) = rec.expected_youtube_channel_id {
+        let _ = sqlx::query(
+            "UPDATE browser_profiles SET expected_youtube_channel_id = ?, updated_at = ? WHERE channel_id = ?",
+        )
+        .bind(exp_id)
+        .bind(&now)
+        .bind(&rec.channel_id)
+        .execute(ctx.db.pool())
+        .await;
+    }
+
+    ctx.events.emit(
+        "CHANNEL_UPDATED",
+        json!({ "channel_id": rec.channel_id, "confirmation_mode": rec.confirmation_mode }),
+    );
+    Ok(rec)
+}
+
+pub async fn assign_thumbnail(
+    ctx: &AppContext,
+    input: AssignThumbnailInput,
+) -> Result<ThumbnailAssetRecord, ServiceError> {
+    let _video = video_repo::find_by_id(ctx.db.pool(), &input.video_id)
+        .await?
+        .ok_or_else(|| ServiceError::NotFound(format!("Video not found: {}", input.video_id)))?;
+
+    let path = Path::new(input.file_path.trim());
+    if !path.is_file() {
+        return Err(ServiceError::Validation(format!(
+            "Thumbnail image file not found: {}",
+            input.file_path
+        )));
+    }
+    let ext = path
+        .extension()
+        .and_then(|e| e.to_str())
+        .unwrap_or("")
+        .to_ascii_lowercase();
+    let mime = input.mime_type.unwrap_or_else(|| match ext.as_str() {
+        "jpg" | "jpeg" => "image/jpeg".to_string(),
+        "png" => "image/png".to_string(),
+        "webp" => "image/webp".to_string(),
+        "gif" => "image/gif".to_string(),
+        _ => "application/octet-stream".to_string(),
+    });
+    let hash_res = compute_sha256_streaming(path)
+        .map_err(|e| ServiceError::Validation(format!("Failed reading thumbnail: {e}")))?;
+
+    let mut is_valid = input.is_valid.unwrap_or(true);
+    let mut msg = input.validation_message.unwrap_or_default();
+    if !matches!(ext.as_str(), "jpg" | "jpeg" | "png" | "webp") {
+        is_valid = false;
+        msg = format!("Unsupported thumbnail extension '.{ext}' (use JPG, PNG, or WEBP).");
+    } else if hash_res.bytes_read == 0 {
+        is_valid = false;
+        msg = "Thumbnail file is empty (0 bytes).".to_string();
+    } else if hash_res.bytes_read > MAX_THUMBNAIL_BYTES {
+        is_valid = false;
+        msg = format!(
+            "Thumbnail exceeds 2 MiB YouTube limit ({} bytes).",
+            hash_res.bytes_read
+        );
+    }
+
+    let now = Utc::now().to_rfc3339();
+    let rec = ThumbnailAssetRecord {
+        id: Uuid::new_v4().to_string(),
+        video_id: input.video_id,
+        file_path: file_scanner::canonical_path_string(path),
+        filename: path
+            .file_name()
+            .and_then(|n| n.to_str())
+            .unwrap_or_default()
+            .to_string(),
+        sha256: hash_res.sha256,
+        mime_type: mime,
+        width: input.width,
+        height: input.height,
+        file_size: hash_res.bytes_read as i64,
+        is_valid,
+        validation_message: msg,
+        is_manual: input.is_manual,
+        created_at: now.clone(),
+        updated_at: now,
+    };
+    repo::insert_thumbnail(ctx.db.pool(), &rec).await?;
+    Ok(rec)
+}
+
+pub async fn match_thumbnails_in_directory(
+    ctx: &AppContext,
+    directory: &Path,
+) -> Result<Vec<ThumbnailAssetRecord>, ServiceError> {
+    if !directory.is_dir() {
+        return Err(ServiceError::Validation(format!(
+            "Thumbnail directory not found: {}",
+            directory.display()
+        )));
+    }
+    let videos = video_repo::list_all_records(ctx.db.pool()).await?;
+    let mut matched = Vec::new();
+    for entry in std::fs::read_dir(directory)? {
+        let entry = entry?;
+        let p = entry.path();
+        if !p.is_file() {
+            continue;
+        }
+        let ext = p
+            .extension()
+            .and_then(|e| e.to_str())
+            .unwrap_or("")
+            .to_ascii_lowercase();
+        if !matches!(ext.as_str(), "jpg" | "jpeg" | "png" | "webp") {
+            continue;
+        }
+        let stem = file_scanner::normalize_stem(&p);
+        if let Some(vid) = videos.iter().find(|v| v.normalized_stem == stem) {
+            let rec = assign_thumbnail(
+                ctx,
+                AssignThumbnailInput {
+                    video_id: vid.id.clone(),
+                    file_path: p.to_string_lossy().to_string(),
+                    mime_type: None,
+                    width: None,
+                    height: None,
+                    is_valid: None,
+                    validation_message: None,
+                    is_manual: false,
+                },
+            )
+            .await?;
+            matched.push(rec);
+        }
+    }
+    Ok(matched)
+}
+
+/// Creates a Phase 4 real (or simulated) upload task bound to exact `(video_id, channel_id)`,
+/// approved Description version, browser profile, thumbnail asset, and channel upload settings.
+pub async fn create_upload_task_v4(
+    ctx: &AppContext,
+    input: CreateUploadTaskV4Input,
+) -> Result<UploadTaskV4View, ServiceError> {
+    // Idempotency for Phase 3 scheduled publication handoff
+    if let Some(ref pub_id) = input.scheduled_publication_id {
+        if let Some(existing) =
+            repo::find_task_by_scheduled_publication(ctx.db.pool(), pub_id).await?
+        {
+            return Ok(existing);
+        }
+    }
+    // Idempotency for Quick Upload batch re-submissions / double-clicks
+    if let Some(ref qbid) = input.quick_batch_id.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
+        if let Some(existing) =
+            repo::find_task_by_quick_batch(ctx.db.pool(), qbid, &input.video_id, &input.channel_id)
+                .await?
+        {
+            return Ok(existing);
+        }
+    }
+
+    let video = video_repo::find_by_id(ctx.db.pool(), &input.video_id)
+        .await?
+        .ok_or_else(|| ServiceError::NotFound(format!("Video not found: {}", input.video_id)))?;
+    if !Path::new(&video.file_path).is_file() {
+        return Err(ServiceError::Validation(format!(
+            "Video file missing on disk: {}",
+            video.file_path
+        )));
+    }
+
+    let channel = channel_repo::get_by_id(ctx.db.pool(), &input.channel_id)
+        .await?
+        .ok_or_else(|| {
+            ServiceError::NotFound(format!("Channel not found: {}", input.channel_id))
+        })?;
+    if !channel.is_enabled {
+        return Err(ServiceError::Validation(format!(
+            "Target channel '{}' is disabled",
+            channel.name
+        )));
+    }
+
+    if !input.allow_reupload {
+        if let Some(existing) =
+            task_repo::find_standard_duplicate(ctx.db.pool(), &input.video_id, &input.channel_id)
+                .await?
+        {
+            return Err(ServiceError::Conflict(format!(
+                "Upload task already exists for video '{}' on channel '{}' (task {}). Enable explicit re-upload to create another task.",
+                video.filename, channel.name, existing.id
+            )));
+        }
+    }
+
+    let settings = get_channel_upload_settings(ctx, &input.channel_id).await?;
+    let sched_profile = sched_repo::get_channel_profile(ctx.db.pool(), &input.channel_id).await?;
+    let require_approved_desc = sched_profile
+        .as_ref()
+        .map(|p| p.require_approved_description)
+        .unwrap_or(true);
+
+    // Resolve per-(video, channel) Description & exact version ID (never substitute another channel's description!)
+    let desc_view = description_v2_repo::get_view_by_video_channel(
+        ctx.db.pool(),
+        &input.video_id,
+        &input.channel_id,
+    )
+    .await?;
+
+    let explicit_none_quick_desc = input
+        .quick_batch_id
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .is_some()
+        && input.description.as_deref() == Some("")
+        && input.description_version_id.is_none();
+
+    let mut description_version_id = input.description_version_id.clone();
+    let description_text = if explicit_none_quick_desc {
+        String::new()
+    } else if let Some(ref dv) = desc_view {
+        if dv.status == "approved" {
+            if description_version_id.is_none() {
+                description_version_id = dv.approved_version_id.clone().or(dv.current_version_id.clone());
+            }
+            input
+                .description
+                .clone()
+                .filter(|s| !s.trim().is_empty())
+                .or_else(|| dv.approved_content.clone())
+                .or_else(|| dv.current_content.clone())
+                .unwrap_or_default()
+        } else if require_approved_desc && !input.is_simulated {
+            return Err(ServiceError::Validation(format!(
+                "Approved description required for video '{}' on channel '{}' (current status: '{}')",
+                video.filename, channel.name, dv.status
+            )));
+        } else {
+            if description_version_id.is_none() {
+                description_version_id = dv.current_version_id.clone();
+            }
+            input
+                .description
+                .clone()
+                .or_else(|| dv.current_content.clone())
+                .unwrap_or_default()
+        }
+    } else if require_approved_desc && !input.is_simulated {
+        return Err(ServiceError::Validation(format!(
+            "No approved Description exists for video '{}' on channel '{}'. Approve one in Description Studio or adjust the channel policy.",
+            video.filename, channel.name
+        )));
+    } else {
+        input.description.clone().unwrap_or_default()
+    };
+
+    // Resolve thumbnail asset & enforce channel thumbnail_policy
+    let thumb_rec = if let Some(ref tid) = input.thumbnail_asset_id {
+        repo::list_thumbnails(ctx.db.pool(), Some(&input.video_id))
+            .await?
+            .into_iter()
+            .find(|t| &t.id == tid)
+    } else {
+        repo::get_latest_thumbnail_for_video(ctx.db.pool(), &input.video_id).await?
+    };
+
+    if settings.thumbnail_policy == "required" && !input.is_simulated {
+        match &thumb_rec {
+            None => {
+                return Err(ServiceError::Validation(format!(
+                    "Channel '{}' requires a valid custom thumbnail for video '{}'",
+                    channel.name, video.filename
+                )));
+            }
+            Some(t) if !t.is_valid || !Path::new(&t.file_path).is_file() => {
+                return Err(ServiceError::Validation(format!(
+                    "Assigned thumbnail for video '{}' is invalid or missing: {}",
+                    video.filename, t.validation_message
+                )));
+            }
+            _ => {}
+        }
+    }
+
+    let visibility = input
+        .visibility
+        .clone()
+        .unwrap_or_else(|| settings.default_visibility.clone());
+    if !matches!(
+        visibility.as_str(),
+        "public" | "unlisted" | "private" | "scheduled"
+    ) {
+        return Err(ServiceError::Validation(format!(
+            "Invalid visibility '{visibility}'"
+        )));
+    }
+    if visibility == "scheduled"
+        && input
+            .scheduled_publish_utc
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .is_none()
+    {
+        return Err(ServiceError::Validation(
+            "Visibility 'scheduled' requires 'scheduled_publish_utc'".to_string(),
+        ));
+    }
+
+    let confirmation_mode = input
+        .confirmation_mode
+        .clone()
+        .unwrap_or_else(|| settings.confirmation_mode.clone());
+    if confirmation_mode == "automated_after_explicit_opt_in"
+        && settings.unattended_opt_in_at.is_none()
+        && !input.is_simulated
+        && input.quick_batch_id.as_deref().map(str::trim).filter(|s| !s.is_empty()).is_none()
+    {
+        return Err(ServiceError::Validation(format!(
+            "Channel '{}' has not explicitly opted in to unattended publishing",
+            channel.name
+        )));
+    }
+
+    let title = input
+        .title
+        .clone()
+        .map(|s| s.trim().to_string())
+        .filter(|s| !s.is_empty())
+        .or_else(|| {
+            desc_view
+                .as_ref()
+                .map(|d| d.title_input.trim().to_string())
+                .filter(|s| !s.is_empty())
+        })
+        .unwrap_or_else(|| video.normalized_stem.clone());
+
+    let tags_json = match input.tags {
+        Some(tags) => serde_json::to_string(&tags).unwrap_or_else(|_| "[]".to_string()),
+        None => settings.default_tags_json,
+    };
+    let playlist = input.playlist_name.unwrap_or(settings.default_playlist);
+    let audience = input.audience_setting.unwrap_or(settings.default_audience);
+    let tz = input
+        .scheduled_timezone
+        .or_else(|| sched_profile.as_ref().map(|p| p.timezone.clone()))
+        .unwrap_or_else(|| "UTC".to_string());
+
+    let now = Utc::now().to_rfc3339();
+    let task_id = Uuid::new_v4().to_string();
+    let reupload_nonce = if input.allow_reupload {
+        Uuid::new_v4().to_string()
+    } else {
+        String::new()
+    };
+
+    let sub_path = input
+        .subtitle_file_path
+        .clone()
+        .map(|s| s.trim().to_string())
+        .filter(|s| !s.is_empty());
+    let sub_lang = input.subtitle_language.unwrap_or_default().trim().to_string();
+    let sub_enabled = input.subtitle_enabled && sub_path.is_some();
+    let qb_id = input
+        .quick_batch_id
+        .clone()
+        .map(|s| s.trim().to_string())
+        .filter(|s| !s.is_empty());
+
+    sqlx::query(
+        "INSERT INTO upload_tasks (
+            id, video_id, channel_id, batch_id, state, title, description, description_history_id,
+            is_simulated, allow_reupload, reupload_nonce, progress_percent,
+            scheduled_at, started_at, completed_at, error_code, error_message, created_at, updated_at,
+            scheduled_publication_id, description_version_id, browser_profile_id, thumbnail_asset_id,
+            upload_stage, verification_status, visibility, scheduled_publish_utc, scheduled_timezone,
+            audience_setting, tags_json, playlist_name, confirmation_mode,
+            retry_count, max_retries, progress_indeterminate,
+            subtitle_file_path, subtitle_language, subtitle_enabled, subtitle_verified, quick_batch_id
+        ) VALUES (
+            ?, ?, ?, NULL, 'pending', ?, ?, NULL,
+            ?, ?, ?, 0,
+            ?, NULL, NULL, NULL, NULL, ?, ?,
+            ?, ?, ?, ?,
+            'queued', 'not_verified', ?, ?, ?,
+            ?, ?, ?, ?,
+            0, ?, 0,
+            ?, ?, ?, 0, ?
+        )",
+    )
+    .bind(&task_id)
+    .bind(&video.id)
+    .bind(&channel.id)
+    .bind(&title)
+    .bind(&description_text)
+    .bind(if input.is_simulated { 1 } else { 0 })
+    .bind(if input.allow_reupload { 1 } else { 0 })
+    .bind(&reupload_nonce)
+    .bind(&input.scheduled_publish_utc)
+    .bind(&now)
+    .bind(&now)
+    .bind(&input.scheduled_publication_id)
+    .bind(&description_version_id)
+    .bind(&channel.profile_id)
+    .bind(thumb_rec.as_ref().map(|t| t.id.as_str()))
+    .bind(&visibility)
+    .bind(&input.scheduled_publish_utc)
+    .bind(&tz)
+    .bind(&audience)
+    .bind(&tags_json)
+    .bind(&playlist)
+    .bind(&confirmation_mode)
+    .bind(input.max_retries.clamp(0, 10))
+    .bind(&sub_path)
+    .bind(&sub_lang)
+    .bind(if sub_enabled { 1 } else { 0 })
+    .bind(&qb_id)
+    .execute(ctx.db.pool())
+    .await?;
+
+    task_repo::insert_log(
+        ctx.db.pool(),
+        &UploadLogRecord {
+            id: Uuid::new_v4().to_string(),
+            task_id: task_id.clone(),
+            session_id: None,
+            level: "info".to_string(),
+            message: format!(
+                "Upload task created for '{}' targeting '{}' (visibility: {}, confirmation: {})",
+                video.filename, channel.name, visibility, confirmation_mode
+            ),
+            from_state: None,
+            to_state: Some("queued".to_string()),
+            created_at: now,
+        },
+    )
+    .await?;
+
+    ctx.events.emit(
+        "UPLOAD_TASK_CREATED",
+        json!({
+            "task_id": task_id,
+            "video_id": video.id,
+            "channel_id": channel.id,
+            "scheduled_publication_id": input.scheduled_publication_id,
+            "visibility": visibility,
+            "is_simulated": input.is_simulated
+        }),
+    );
+
+    repo::get_task_v4_view(ctx.db.pool(), &task_id)
+        .await?
+        .ok_or_else(|| ServiceError::NotFound(format!("Upload task not found: {task_id}")))
+}
+
+/// Acquires atomic task lock, creates an upload_session & upload_attempt, and moves stage to `preparing`.
+pub async fn start_upload_task(
+    ctx: &AppContext,
+    task_id: &str,
+    worker_owner: &str,
+    adapter_name: &str,
+    browser_version: Option<String>,
+    playwright_version: Option<String>,
+) -> Result<(UploadTaskV4View, UploadSessionRecord, UploadAttemptRecord), ServiceError> {
+    let task = repo::get_task_v4_view(ctx.db.pool(), task_id)
+        .await?
+        .ok_or_else(|| ServiceError::NotFound(format!("Upload task not found: {task_id}")))?;
+    let current_stage = UploadStage::from_str(&task.upload_stage).map_err(ServiceError::Validation)?;
+    if current_stage.is_terminal() {
+        return Err(ServiceError::Conflict(format!(
+            "Cannot start terminal upload task in stage '{}'",
+            current_stage.as_str()
+        )));
+    }
+    validate_stage_transition(current_stage, UploadStage::Preparing).map_err(ServiceError::Conflict)?;
+
+    // Enforce configured per-channel upload concurrency safety limit
+    let ch_settings = get_channel_upload_settings(ctx, &task.channel_id).await?;
+    let active_for_ch = repo::count_active_channel_uploads(ctx.db.pool(), &task.channel_id).await?;
+    if active_for_ch >= ch_settings.upload_concurrency.clamp(1, 4) {
+        return Err(ServiceError::Conflict(format!(
+            "Channel '{}' already has {} active upload(s) (configured concurrency limit: {})",
+            task.channel_name, active_for_ch, ch_settings.upload_concurrency
+        )));
+    }
+
+    let now = Utc::now().to_rfc3339();
+    if !repo::try_acquire_upload_lock(ctx.db.pool(), task_id, worker_owner, &now).await? {
+        return Err(ServiceError::Conflict(format!(
+            "Upload task '{}' is already locked by another worker",
+            task_id
+        )));
+    }
+
+    let attempts = repo::list_attempts(ctx.db.pool(), task_id).await?;
+    let attempt_num = attempts.first().map(|a| a.attempt_number + 1).unwrap_or(1);
+
+    let session_id = Uuid::new_v4().to_string();
+    let session = UploadSessionRecord {
+        id: session_id.clone(),
+        task_id: task.id.clone(),
+        channel_id: task.channel_id.clone(),
+        adapter_name: adapter_name.to_string(),
+        is_simulated: task.is_simulated,
+        status: "running".to_string(),
+        started_at: now.clone(),
+        ended_at: None,
+        summary: format!("Attempt #{attempt_num} started via {adapter_name}"),
+    };
+    sqlx::query(
+        "INSERT INTO upload_sessions (
+            id, task_id, channel_id, adapter_name, is_simulated, status, started_at, ended_at, summary,
+            attempt_number, browser_version, playwright_version
+        ) VALUES (?, ?, ?, ?, ?, 'running', ?, NULL, ?, ?, ?, ?)",
+    )
+    .bind(&session.id)
+    .bind(&session.task_id)
+    .bind(&session.channel_id)
+    .bind(&session.adapter_name)
+    .bind(if session.is_simulated { 1 } else { 0 })
+    .bind(&session.started_at)
+    .bind(&session.summary)
+    .bind(attempt_num)
+    .bind(&browser_version)
+    .bind(&playwright_version)
+    .execute(ctx.db.pool())
+    .await?;
+
+    let attempt = UploadAttemptRecord {
+        id: Uuid::new_v4().to_string(),
+        task_id: task.id.clone(),
+        session_id: Some(session_id.clone()),
+        attempt_number: attempt_num,
+        started_stage: "preparing".to_string(),
+        ended_stage: "preparing".to_string(),
+        outcome: "running".to_string(),
+        error_code: None,
+        error_message: None,
+        youtube_video_id: task.youtube_video_id.clone(),
+        remote_checked: attempt_num > 1,
+        started_at: now.clone(),
+        ended_at: None,
+    };
+    repo::insert_attempt(ctx.db.pool(), &attempt).await?;
+
+    sqlx::query(
+        "UPDATE upload_tasks
+         SET state = 'validating',
+             upload_stage = 'preparing',
+             started_at = COALESCE(started_at, ?),
+             last_session_id = ?,
+             error_code = NULL,
+             error_message = NULL,
+             updated_at = ?
+         WHERE id = ?",
+    )
+    .bind(&now)
+    .bind(&session_id)
+    .bind(&now)
+    .bind(task_id)
+    .execute(ctx.db.pool())
+    .await?;
+
+    task_repo::insert_log(
+        ctx.db.pool(),
+        &UploadLogRecord {
+            id: Uuid::new_v4().to_string(),
+            task_id: task.id.clone(),
+            session_id: Some(session_id.clone()),
+            level: "info".to_string(),
+            message: format!("Started upload attempt #{attempt_num} ({adapter_name})"),
+            from_state: Some(current_stage.as_str().to_string()),
+            to_state: Some("preparing".to_string()),
+            created_at: now,
+        },
+    )
+    .await?;
+
+    ctx.events.emit(
+        "UPLOAD_STARTED",
+        json!({
+            "task_id": task.id,
+            "session_id": session_id,
+            "attempt_number": attempt_num,
+            "channel_id": task.channel_id
+        }),
+    );
+
+    let updated = repo::get_task_v4_view(ctx.db.pool(), task_id).await?.unwrap();
+    Ok((updated, session, attempt))
+}
+
+/// Persists a validated Phase 4 stage transition, progress, YouTube ID/URL checkpoint, and structured IPC event.
+pub async fn update_upload_stage(
+    ctx: &AppContext,
+    input: UpdateUploadStageInput,
+) -> Result<UploadTaskV4View, ServiceError> {
+    let task = repo::get_task_v4_view(ctx.db.pool(), &input.task_id)
+        .await?
+        .ok_or_else(|| ServiceError::NotFound(format!("Upload task not found: {}", input.task_id)))?;
+    let from = UploadStage::from_str(&task.upload_stage).map_err(ServiceError::Validation)?;
+    let to = UploadStage::from_str(&input.stage).map_err(ServiceError::Validation)?;
+    validate_stage_transition(from, to).map_err(ServiceError::Conflict)?;
+
+    // Enforce verification gate: real upload cannot enter `completed` unless verified
+    if to == UploadStage::Completed
+        && !task.is_simulated
+        && task.verification_status != "verified"
+    {
+        return Err(ServiceError::Conflict(
+            "Cannot mark real YouTube upload as 'completed' until Upload Verification Engine records status 'verified'.".to_string(),
+        ));
+    }
+
+    let now = Utc::now().to_rfc3339();
+    let coarse_state = to.to_coarse_task_state();
+    let progress = input
+        .progress_percent
+        .map(|p| p.clamp(0, 100))
+        .unwrap_or(task.progress_percent);
+    let indeterminate = input
+        .progress_indeterminate
+        .unwrap_or(task.progress_indeterminate);
+    let completed_at = if matches!(to, UploadStage::Completed | UploadStage::Cancelled) {
+        Some(now.clone())
+    } else {
+        None
+    };
+
+    let release_lock = !to.is_active();
+    sqlx::query(
+        "UPDATE upload_tasks
+         SET state = ?,
+             upload_stage = ?,
+             progress_percent = ?,
+             progress_indeterminate = ?,
+             youtube_video_id = COALESCE(?, youtube_video_id),
+             youtube_video_url = COALESCE(?, youtube_video_url),
+             error_code = COALESCE(?, error_code),
+             error_message = COALESCE(?, error_message),
+             completed_at = COALESCE(?, completed_at),
+             lock_owner = CASE WHEN ? = 1 THEN NULL ELSE lock_owner END,
+             locked_at = CASE WHEN ? = 1 THEN NULL ELSE locked_at END,
+             updated_at = ?
+         WHERE id = ?",
+    )
+    .bind(coarse_state)
+    .bind(to.as_str())
+    .bind(progress)
+    .bind(if indeterminate { 1 } else { 0 })
+    .bind(&input.youtube_video_id)
+    .bind(&input.youtube_video_url)
+    .bind(&input.error_code)
+    .bind(&input.error_message)
+    .bind(&completed_at)
+    .bind(if release_lock { 1 } else { 0 })
+    .bind(if release_lock { 1 } else { 0 })
+    .bind(&now)
+    .bind(&task.id)
+    .execute(ctx.db.pool())
+    .await?;
+
+    // Sync session & active attempt checkpoints
+    if let Some(ref sid) = input.session_id.as_ref().or(task.last_session_id.as_ref()) {
+        let sess_status = match to {
+            UploadStage::Completed => Some("completed"),
+            UploadStage::Failed => Some("failed"),
+            UploadStage::RequiresAttention => Some("requires_attention"),
+            UploadStage::Cancelled => Some("cancelled"),
+            _ => None,
+        };
+        sqlx::query(
+            "UPDATE upload_sessions
+             SET youtube_video_id = COALESCE(?, youtube_video_id),
+                 youtube_video_url = COALESCE(?, youtube_video_url),
+                 remote_stage_checkpoint = ?,
+                 status = COALESCE(?, status),
+                 ended_at = CASE WHEN ? IS NOT NULL THEN COALESCE(ended_at, ?) ELSE ended_at END
+             WHERE id = ?",
+        )
+        .bind(&input.youtube_video_id)
+        .bind(&input.youtube_video_url)
+        .bind(to.as_str())
+        .bind(sess_status)
+        .bind(sess_status)
+        .bind(&now)
+        .bind(sid)
+        .execute(ctx.db.pool())
+        .await?;
+
+        sqlx::query(
+            "UPDATE upload_attempts
+             SET ended_stage = ?,
+                 youtube_video_id = COALESCE(?, youtube_video_id),
+                 error_code = COALESCE(?, error_code),
+                 error_message = COALESCE(?, error_message),
+                 outcome = COALESCE(?, outcome),
+                 ended_at = CASE WHEN ? IS NOT NULL THEN COALESCE(ended_at, ?) ELSE ended_at END
+             WHERE session_id = ?",
+        )
+        .bind(to.as_str())
+        .bind(&input.youtube_video_id)
+        .bind(&input.error_code)
+        .bind(&input.error_message)
+        .bind(sess_status)
+        .bind(sess_status)
+        .bind(&now)
+        .bind(sid)
+        .execute(ctx.db.pool())
+        .await?;
+    }
+
+    // Sync back to linked Phase 3 scheduled_publication if terminal/attention
+    if let Some(ref pub_id) = task.scheduled_publication_id {
+        let sched_target = match to {
+            UploadStage::Completed => Some("handed_off"),
+            UploadStage::Failed => Some("execution_failed"),
+            UploadStage::RequiresAttention => Some("requires_attention"),
+            _ => None,
+        };
+        if let Some(st) = sched_target {
+            let _ = sqlx::query(
+                "UPDATE scheduled_publications SET status = ?, updated_at = ? WHERE id = ?",
+            )
+            .bind(st)
+            .bind(&now)
+            .bind(pub_id)
+            .execute(ctx.db.pool())
+            .await;
+        }
+    }
+
+    let level = match to {
+        UploadStage::Failed => "error",
+        UploadStage::RequiresAttention | UploadStage::AwaitingConfirmation => "warn",
+        _ => "info",
+    };
+    let msg = input
+        .message
+        .clone()
+        .unwrap_or_else(|| format!("Stage transition {} -> {}", from.as_str(), to.as_str()));
+
+    task_repo::insert_log(
+        ctx.db.pool(),
+        &UploadLogRecord {
+            id: Uuid::new_v4().to_string(),
+            task_id: task.id.clone(),
+            session_id: input.session_id.or(task.last_session_id),
+            level: level.to_string(),
+            message: msg.clone(),
+            from_state: Some(from.as_str().to_string()),
+            to_state: Some(to.as_str().to_string()),
+            created_at: now,
+        },
+    )
+    .await?;
+
+    let ev_name = input.event_name.as_deref().unwrap_or(match to {
+        UploadStage::BrowserStarting => "BROWSER_STARTED",
+        UploadStage::Uploading => "UPLOAD_PROGRESS",
+        UploadStage::DetailsSaving => "METADATA_SAVED",
+        UploadStage::ThumbnailSaving => "THUMBNAIL_SAVED",
+        UploadStage::VisibilityConfiguring => "VISIBILITY_CONFIGURED",
+        UploadStage::Verifying => "UPLOAD_VERIFICATION_STARTED",
+        UploadStage::Completed => "UPLOAD_COMPLETED",
+        UploadStage::Failed => "UPLOAD_FAILED",
+        UploadStage::RequiresAttention => "UPLOAD_REQUIRES_ATTENTION",
+        _ => "UPLOAD_PROGRESS",
+    });
+
+    ctx.events.emit(
+        ev_name,
+        json!({
+            "task_id": task.id,
+            "stage": to.as_str(),
+            "progress_percent": progress,
+            "progress_indeterminate": indeterminate,
+            "youtube_video_id": input.youtube_video_id,
+            "message": msg
+        }),
+    );
+
+    repo::get_task_v4_view(ctx.db.pool(), &task.id)
+        .await?
+        .ok_or_else(|| ServiceError::NotFound(format!("Upload task not found: {}", task.id)))
+}
+
+/// Persists 5-axis observable Upload Verification results and updates task & scheduled publication state.
+pub async fn record_upload_verification(
+    ctx: &AppContext,
+    input: RecordVerificationInput,
+) -> Result<(UploadTaskV4View, UploadVerificationRecord), ServiceError> {
+    let task = repo::get_task_v4_view(ctx.db.pool(), &input.task_id)
+        .await?
+        .ok_or_else(|| ServiceError::NotFound(format!("Upload task not found: {}", input.task_id)))?;
+    let v_status =
+        VerificationStatus::from_str(&input.overall_status).map_err(ServiceError::Validation)?;
+    let now = Utc::now().to_rfc3339();
+
+    let rec = UploadVerificationRecord {
+        id: Uuid::new_v4().to_string(),
+        task_id: task.id.clone(),
+        session_id: input.session_id.clone().or(task.last_session_id.clone()),
+        overall_status: v_status.as_str().to_string(),
+        file_upload_verified: input.file_upload_verified,
+        video_record_verified: input.video_record_verified,
+        metadata_verified: input.metadata_verified,
+        thumbnail_verified: input.thumbnail_verified,
+        visibility_verified: input.visibility_verified,
+        schedule_verified: input.schedule_verified,
+        observed_video_id: input.observed_video_id.clone(),
+        observed_video_url: input.observed_video_url.clone(),
+        observed_title: input.observed_title.clone(),
+        observed_visibility: input.observed_visibility.clone(),
+        observed_schedule_text: input.observed_schedule_text.clone(),
+        limitations_json: serde_json::to_string(&input.limitations).unwrap_or_else(|_| "[]".to_string()),
+        details_json: if input.details_json.trim().is_empty() {
+            "{}".to_string()
+        } else {
+            input.details_json
+        },
+        verified_at: now.clone(),
+    };
+    repo::insert_verification(ctx.db.pool(), &rec).await?;
+
+    sqlx::query(
+        "UPDATE upload_tasks
+         SET verification_status = ?,
+             recovery_status = CASE WHEN ? = 'verified' AND recovery_status != 'none' THEN 'recovered' ELSE recovery_status END,
+             subtitle_verified = CASE WHEN ? = 1 THEN 1 ELSE subtitle_verified END,
+             youtube_video_id = COALESCE(?, youtube_video_id),
+             youtube_video_url = COALESCE(?, youtube_video_url),
+             verified_at = ?,
+             updated_at = ?
+         WHERE id = ?",
+    )
+    .bind(v_status.as_str())
+    .bind(v_status.as_str())
+    .bind(if input.subtitle_verified { 1 } else { 0 })
+    .bind(&rec.observed_video_id)
+    .bind(&rec.observed_video_url)
+    .bind(&now)
+    .bind(&now)
+    .bind(&task.id)
+    .execute(ctx.db.pool())
+    .await?;
+
+    let target_stage = match v_status {
+        VerificationStatus::Verified => "completed",
+        VerificationStatus::PartiallyVerified | VerificationStatus::RequiresManualConfirmation => {
+            "requires_attention"
+        }
+        VerificationStatus::VerificationFailed => "failed",
+        VerificationStatus::NotVerified => &task.upload_stage,
+    };
+
+    let updated = if target_stage != task.upload_stage {
+        update_upload_stage(
+            ctx,
+            UpdateUploadStageInput {
+                task_id: task.id.clone(),
+                stage: target_stage.to_string(),
+                progress_percent: if v_status == VerificationStatus::Verified {
+                    Some(100)
+                } else {
+                    None
+                },
+                progress_indeterminate: Some(false),
+                session_id: rec.session_id.clone(),
+                youtube_video_id: rec.observed_video_id.clone(),
+                youtube_video_url: rec.observed_video_url.clone(),
+                error_code: if v_status == VerificationStatus::VerificationFailed {
+                    Some("VERIFICATION_FAILED".to_string())
+                } else {
+                    None
+                },
+                error_message: if v_status != VerificationStatus::Verified {
+                    Some(format!(
+                        "Upload verification ended with status '{}'",
+                        v_status.as_str()
+                    ))
+                } else {
+                    None
+                },
+                message: Some(format!(
+                    "Verification recorded: {} (Video ID: {})",
+                    v_status.as_str(),
+                    rec.observed_video_id.as_deref().unwrap_or("unavailable")
+                )),
+                event_name: Some("UPLOAD_VERIFIED".to_string()),
+            },
+        )
+        .await?
+    } else {
+        repo::get_task_v4_view(ctx.db.pool(), &task.id).await?.unwrap()
+    };
+
+    if v_status == VerificationStatus::Verified {
+        ctx.events.emit(
+            "UPLOAD_COMPLETED",
+            json!({
+                "task_id": task.id,
+                "channel_id": task.channel_id,
+                "youtube_video_id": rec.observed_video_id,
+                "youtube_video_url": rec.observed_video_url,
+                "message": format!("Upload completed and verified (Video ID: {})", rec.observed_video_id.as_deref().unwrap_or("N/A"))
+            }),
+        );
+    }
+
+    Ok((updated, rec))
+}
+
+pub async fn record_upload_artifact(
+    ctx: &AppContext,
+    input: RecordArtifactInput,
+) -> Result<UploadArtifactRecord, ServiceError> {
+    if !matches!(
+        input.artifact_type.as_str(),
+        "screenshot" | "page_snapshot" | "selector_diagnostic"
+    ) {
+        return Err(ServiceError::Validation(format!(
+            "Invalid artifact_type: '{}'",
+            input.artifact_type
+        )));
+    }
+    let rec = UploadArtifactRecord {
+        id: Uuid::new_v4().to_string(),
+        task_id: input.task_id,
+        session_id: input.session_id,
+        artifact_type: input.artifact_type,
+        file_path: input.file_path,
+        stage: input.stage,
+        note: input.note,
+        created_at: Utc::now().to_rfc3339(),
+    };
+    repo::insert_artifact(ctx.db.pool(), &rec).await?;
+    Ok(rec)
+}
+
+/// Evaluates all prior sessions & attempts for an interrupted/failed task to prevent duplicate uploads.
+pub async fn inspect_interrupted_upload(
+    ctx: &AppContext,
+    task_id: &str,
+) -> Result<RecoveryAssessment, ServiceError> {
+    let task = repo::get_task_v4_view(ctx.db.pool(), task_id)
+        .await?
+        .ok_or_else(|| ServiceError::NotFound(format!("Upload task not found: {task_id}")))?;
+    let attempts = repo::list_attempts(ctx.db.pool(), task_id).await?;
+
+    let known_vid = task.youtube_video_id.clone().or_else(|| {
+        attempts
+            .iter()
+            .find_map(|a| a.youtube_video_id.clone())
+    });
+
+    let log_states: Vec<(Option<String>, Option<String>)> = sqlx::query_as(
+        "SELECT from_state, to_state FROM upload_logs WHERE task_id = ?",
+    )
+    .bind(task_id)
+    .fetch_all(ctx.db.pool())
+    .await?;
+
+    let any_past_file_pick = attempts.iter().any(|a| {
+        UploadStage::from_str(&a.ended_stage)
+            .map(|s| s.may_have_remote_upload())
+            .unwrap_or(false)
+    }) || log_states.iter().any(|(fs, ts)| {
+        [fs.as_deref(), ts.as_deref()]
+            .into_iter()
+            .flatten()
+            .any(|st| {
+                UploadStage::from_str(st)
+                    .map(|s| s.may_have_remote_upload())
+                    .unwrap_or(false)
+            })
+    });
+
+    let (recommendation, explanation) = if let Some(ref vid) = known_vid {
+        (
+            "resume_existing_video_id",
+            format!(
+                "YouTube Video ID '{vid}' was already recorded. Do NOT re-upload the video file; resume metadata/visibility/verification directly on this Studio video."
+            ),
+        )
+    } else if any_past_file_pick {
+        (
+            "inspect_remote_studio_required",
+            "Previous attempt reached file upload/processing without confirming a YouTube Video ID. Inspect YouTube Studio Content for an existing draft before retrying to prevent duplicate uploads.".to_string(),
+        )
+    } else {
+        (
+            "safe_fresh_retry",
+            "Previous attempt stopped before video file selection. Safe to retry from beginning."
+                .to_string(),
+        )
+    };
+
+    ctx.events.emit(
+        "UPLOAD_RECOVERY_STARTED",
+        json!({ "task_id": task_id, "recommendation": recommendation }),
+    );
+
+    Ok(RecoveryAssessment {
+        task_id: task.id,
+        current_stage: task.upload_stage,
+        known_youtube_video_id: known_vid,
+        known_youtube_video_url: task.youtube_video_url,
+        attempt_count: attempts.len(),
+        recommendation: recommendation.to_string(),
+        explanation,
+        attempts,
+    })
+}
+
+/// Safely queues a retry ONLY when recovery assessment confirms no duplicate risk (or user explicitly resolved remote check).
+pub async fn retry_upload_task(
+    ctx: &AppContext,
+    task_id: &str,
+    remote_check_confirmed: bool,
+    resolved_video_id: Option<String>,
+    resolved_video_url: Option<String>,
+) -> Result<UploadTaskV4View, ServiceError> {
+    let assessment = inspect_interrupted_upload(ctx, task_id).await?;
+    if assessment.recommendation == "inspect_remote_studio_required" && !remote_check_confirmed {
+        return Err(ServiceError::Conflict(
+            "Duplicate-upload safety guard: previous attempt reached upload stage without a confirmed YouTube Video ID. Inspect YouTube Studio first or pass remote_check_confirmed=true after verifying no duplicate draft exists.".to_string(),
+        ));
+    }
+
+    let now = Utc::now().to_rfc3339();
+    sqlx::query(
+        "UPDATE upload_tasks
+         SET state = 'pending',
+             upload_stage = 'queued',
+             retry_count = retry_count + 1,
+             youtube_video_id = COALESCE(?, youtube_video_id),
+             youtube_video_url = COALESCE(?, youtube_video_url),
+             lock_owner = NULL,
+             locked_at = NULL,
+             error_code = NULL,
+             error_message = NULL,
+             updated_at = ?
+         WHERE id = ?",
+    )
+    .bind(&resolved_video_id)
+    .bind(&resolved_video_url)
+    .bind(&now)
+    .bind(task_id)
+    .execute(ctx.db.pool())
+    .await?;
+
+    ctx.events.emit(
+        "UPLOAD_RECOVERY_COMPLETED",
+        json!({
+            "task_id": task_id,
+            "new_stage": "queued",
+            "resolved_video_id": resolved_video_id
+        }),
+    );
+
+    repo::get_task_v4_view(ctx.db.pool(), task_id)
+        .await?
+        .ok_or_else(|| ServiceError::NotFound(format!("Upload task not found: {task_id}")))
+}
+
+/// Resolves an attention-required upload task (`retry_queued`, `attach_existing_video`, `cancel`).
+pub async fn resolve_upload_attention_item(
+    ctx: &AppContext,
+    task_id: &str,
+    action: &str,
+    youtube_video_id: Option<String>,
+    youtube_video_url: Option<String>,
+    note: Option<String>,
+) -> Result<UploadTaskV4View, ServiceError> {
+    match action {
+        "retry_queued" => {
+            retry_upload_task(ctx, task_id, true, youtube_video_id, youtube_video_url).await
+        }
+        "cancel" => {
+            update_upload_stage(
+                ctx,
+                UpdateUploadStageInput {
+                    task_id: task_id.to_string(),
+                    stage: "cancelled".to_string(),
+                    progress_percent: None,
+                    progress_indeterminate: Some(false),
+                    session_id: None,
+                    youtube_video_id: None,
+                    youtube_video_url: None,
+                    error_code: None,
+                    error_message: note,
+                    message: Some("Cancelled by user while resolving attention item".to_string()),
+                    event_name: None,
+                },
+            )
+            .await
+        }
+        "mark_verified_manual" => {
+            let (updated, _) = record_upload_verification(
+                ctx,
+                RecordVerificationInput {
+                    task_id: task_id.to_string(),
+                    session_id: None,
+                    overall_status: "verified".to_string(),
+                    file_upload_verified: true,
+                    video_record_verified: youtube_video_id.is_some(),
+                    metadata_verified: true,
+                    thumbnail_verified: true,
+                    visibility_verified: true,
+                    schedule_verified: true,
+                    observed_video_id: youtube_video_id,
+                    observed_video_url: youtube_video_url,
+                    observed_title: None,
+                    observed_visibility: None,
+                    observed_schedule_text: None,
+                    limitations: vec!["Manually confirmed by user".to_string()],
+                    details_json: json!({ "manual_note": note }).to_string(),
+                    ..Default::default()
+                },
+            )
+            .await?;
+            Ok(updated)
+        }
+        other => Err(ServiceError::Validation(format!(
+            "Unsupported attention resolution action: '{other}'"
+        ))),
+    }
+}
+
+/// Phase 3 -> Phase 4 Bridge (Module O):
+/// Converts due `execution_pending` scheduled publications into idempotent Phase 4 upload tasks.
+pub async fn dispatch_due_scheduled_publications(
+    ctx: &AppContext,
+    limit: i64,
+) -> Result<serde_json::Value, ServiceError> {
+    let (due_pubs, _) = sched_repo::list_publication_views(
+        ctx.db.pool(),
+        None,
+        Some("execution_pending"),
+        None,
+        None,
+        None,
+        None,
+        limit.clamp(1, 100),
+        0,
+    )
+    .await?;
+
+    let mut dispatched: Vec<UploadTaskV4View> = Vec::new();
+    let mut blocked: Vec<serde_json::Value> = Vec::new();
+    let now = Utc::now().to_rfc3339();
+
+    for pub_view in due_pubs {
+        // Idempotency check: if upload task already exists for this scheduled_publication_id, do not duplicate
+        if let Some(existing) =
+            repo::find_task_by_scheduled_publication(ctx.db.pool(), &pub_view.id).await?
+        {
+            dispatched.push(existing);
+            continue;
+        }
+
+        let vis = if pub_view.publishing_mode == "scheduled" {
+            "scheduled".to_string()
+        } else {
+            pub_view.visibility.clone()
+        };
+
+        match create_upload_task_v4(
+            ctx,
+            CreateUploadTaskV4Input {
+                video_id: pub_view.video_id.clone(),
+                channel_id: pub_view.channel_id.clone(),
+                scheduled_publication_id: Some(pub_view.id.clone()),
+                description_version_id: pub_view.description_version_id.clone(),
+                thumbnail_asset_id: None,
+                title: Some(pub_view.title.clone()),
+                description: None,
+                visibility: Some(vis),
+                scheduled_publish_utc: Some(pub_view.scheduled_at_utc.clone()),
+                scheduled_timezone: Some(pub_view.timezone.clone()),
+                audience_setting: None,
+                tags: None,
+                playlist_name: None,
+                confirmation_mode: None,
+                is_simulated: false,
+                allow_reupload: true,
+                max_retries: 3,
+                ..Default::default()
+            },
+        )
+        .await
+        {
+            Ok(task) => {
+                let _ = sqlx::query(
+                    "UPDATE scheduled_publications SET status = 'executing', updated_at = ? WHERE id = ?",
+                )
+                .bind(&now)
+                .bind(&pub_view.id)
+                .execute(ctx.db.pool())
+                .await;
+                dispatched.push(task);
+            }
+            Err(err) => {
+                let _ = sqlx::query(
+                    "UPDATE scheduled_publications SET status = 'requires_attention', updated_at = ? WHERE id = ?",
+                )
+                .bind(&now)
+                .bind(&pub_view.id)
+                .execute(ctx.db.pool())
+                .await;
+                blocked.push(json!({
+                    "publication_id": pub_view.id,
+                    "error": err.to_string()
+                }));
+            }
+        }
+    }
+
+    Ok(json!({
+        "dispatched": dispatched,
+        "blocked": blocked
+    }))
+}
+
+pub async fn get_upload_report_summary(
+    ctx: &AppContext,
+) -> Result<UploadReportSummary, ServiceError> {
+    let pool = ctx.db.pool();
+    let (all_tasks, total) =
+        repo::list_tasks_v4(pool, None, None, None, None, None, None, None, true, 500, 0).await?;
+
+    let real_uploads = all_tasks.iter().filter(|t| !t.is_simulated).count() as i64;
+    let simulated_uploads = all_tasks.iter().filter(|t| t.is_simulated).count() as i64;
+    let completed_verified = all_tasks
+        .iter()
+        .filter(|t| t.upload_stage == "completed" && (t.verification_status == "verified" || t.is_simulated))
+        .count() as i64;
+    let scheduled_verified = all_tasks
+        .iter()
+        .filter(|t| t.upload_stage == "completed" && t.visibility == "scheduled")
+        .count() as i64;
+    let failed_uploads = all_tasks
+        .iter()
+        .filter(|t| t.upload_stage == "failed")
+        .count() as i64;
+    let requires_attention = all_tasks
+        .iter()
+        .filter(|t| t.upload_stage == "requires_attention")
+        .count() as i64;
+    let cancelled_uploads = all_tasks
+        .iter()
+        .filter(|t| t.upload_stage == "cancelled")
+        .count() as i64;
+    let total_retries: i64 = all_tasks.iter().map(|t| t.retry_count).sum();
+
+    let by_channel = repo::channel_upload_report_rows(pool).await?;
+    let by_day = repo::daily_upload_report_rows(pool).await?;
+
+    Ok(UploadReportSummary {
+        generated_at: Utc::now().to_rfc3339(),
+        total_uploads: total,
+        real_uploads,
+        simulated_uploads,
+        completed_verified,
+        scheduled_verified,
+        failed_uploads,
+        requires_attention,
+        cancelled_uploads,
+        total_retries,
+        by_channel,
+        by_day,
+        recent_uploads: all_tasks.into_iter().take(100).collect(),
+    })
+}

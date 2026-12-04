@@ -1,7 +1,7 @@
 {
-  "executed_at_utc": "2026-11-30T07:56:24.784027+00:00",
-  "setup_exe": "YTBatchStudio-1.0.0-win64-setup-UNSIGNED.exe",
-  "setup_size_mb": 133.2,
+  "executed_at_utc": "2026-12-04T09:12:13.022208+00:00",
+  "setup_exe": "YTBatchStudio-1.0.2-win64-setup-UNSIGNED.exe",
+  "setup_size_mb": 133.31,
   "signed": false,
   "steps": {
     "fresh_silent_install": "PASS",

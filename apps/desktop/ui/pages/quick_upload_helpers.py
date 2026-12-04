@@ -222,11 +222,14 @@ def resolve_item_effective(
             srt_override_raw = (item.get("srt_override") or "").strip() or None
             effective_srt_path = srt_override_raw or item.get("matched_srt")
             srt_text = str(item.get("srt_text") or "")
-            if not srt_text and effective_srt_path and Path(effective_srt_path).is_file():
+            cached_srt_src = item.get("_srt_text_source")
+            if (not srt_text or cached_srt_src != effective_srt_path) and effective_srt_path and Path(effective_srt_path).is_file():
                 try:
                     srt_text = extract_srt_plain_text(
                         Path(effective_srt_path).read_text(encoding="utf-8", errors="replace")
                     )
+                    item["srt_text"] = srt_text
+                    item["_srt_text_source"] = effective_srt_path
                 except Exception:
                     srt_text = ""
             rendered, err = render_quick_template(

@@ -160,34 +160,6 @@ class StudioHomePage(BaseStudioPage):
         try:
             await self.page.evaluate(
                 """() => {
-                    const selectors = [
-                        "ytcp-video-share-dialog #close-button button",
-                        "ytcp-video-share-dialog #close-button",
-                        "ytcp-uploads-post-publish-dialog #close-button button",
-                        "ytcp-uploads-post-publish-dialog #close-button",
-                        "ytcp-uploads-still-processing-dialog #close-button button",
-                        "ytcp-uploads-still-processing-dialog #close-button",
-                        "ytcp-uploads-still-processing-dialog button[aria-label='Close']",
-                        "ytcp-uploads-mini-indicator #close-button button",
-                        "ytcp-uploads-mini-indicator #close-button"
-                    ];
-                    for (const sel of selectors) {
-                        document.querySelectorAll(sel).forEach(el => {
-                            const r = el.getBoundingClientRect();
-                            if (r.width > 0 || r.height > 0) {
-                                const btn = el.querySelector("button") || el;
-                                btn.click();
-                            }
-                        });
-                    }
-                    document.querySelectorAll(
-                        "ytcp-video-share-dialog tp-yt-paper-dialog, " +
-                        "ytcp-uploads-post-publish-dialog tp-yt-paper-dialog, " +
-                        "ytcp-uploads-still-processing-dialog tp-yt-paper-dialog"
-                    ).forEach(dlg => {
-                        if (typeof dlg.close === "function") dlg.close();
-                    });
-                    // Close post-publish summary dialogs that show only a Close button (no visible #done-button/#next-button)
                     const isVis = (el) => {
                         if (!el) return false;
                         const r = el.getBoundingClientRect();
@@ -195,32 +167,83 @@ class StudioHomePage(BaseStudioPage):
                         const cs = window.getComputedStyle(el);
                         return cs.display !== "none" && cs.visibility !== "hidden" && cs.opacity !== "0";
                     };
-                    document.querySelectorAll("tp-yt-paper-dialog").forEach(dlg => {
+                    const norm = (s) => (s || "").replace(/[\\u2018\\u2019\\u02bc]/g, "'").replace(/\\s+/g, " ").trim().toLowerCase();
+                    const selectors = [
+                        "ytcp-video-share-dialog #close-button button",
+                        "ytcp-video-share-dialog #close-button",
+                        "ytcp-uploads-post-publish-dialog #close-button button",
+                        "ytcp-uploads-post-publish-dialog #close-button",
+                        "ytcp-uploads-still-processing-dialog #close-button button",
+                        "ytcp-uploads-still-processing-dialog #close-button",
+                        "ytcp-uploads-still-processing-dialog #got-it-button button",
+                        "ytcp-uploads-still-processing-dialog #got-it-button",
+                        "ytcp-uploads-still-processing-dialog button[aria-label='Close']",
+                        "ytcp-uploads-mini-indicator #close-button button",
+                        "ytcp-uploads-mini-indicator #close-button"
+                    ];
+                    for (const sel of selectors) {
+                        document.querySelectorAll(sel).forEach(el => {
+                            if (isVis(el)) {
+                                const btn = el.querySelector("button") || el;
+                                btn.click();
+                            }
+                        });
+                    }
+                    // Close post-publish summary dialogs ('Close') and leftover 'still checking -> Got it' notices
+                    // without ever pressing Escape (which could revert an open upload wizard to Draft).
+                    const dismissPhrases = [
+                        "processing will begin shortly", "upload complete",
+                        "video published", "video scheduled",
+                        "still checking", "checking your content", "checking your video",
+                        "we recommend taking another look", "come back before your video is published",
+                        "处理即将开始", "上传完毕", "仍在检查", "仍在檢查", "正在检查", "正在檢查"
+                    ];
+                    const dismissLabels = new Set([
+                        "close", "关闭", "關閉", "got it", "知道了", "我知道了", "了解"
+                    ]);
+                    document.querySelectorAll(
+                        "tp-yt-paper-dialog, ytcp-dialog, ytcp-uploads-still-processing-dialog, " +
+                        "ytcp-confirmation-dialog, [role='dialog'], [aria-modal='true']"
+                    ).forEach(dlg => {
                         if (!isVis(dlg)) return;
                         const hasVisWizard = Array.from(
                             dlg.querySelectorAll("#done-button, #next-button, #title-textarea")
                         ).some(isVis);
                         if (hasVisWizard) return;
-                        const txt = (dlg.innerText || "").toLowerCase();
-                        if (
-                            txt.includes("processing will begin shortly") ||
-                            txt.includes("upload complete") ||
-                            txt.includes("video published") ||
-                            txt.includes("video scheduled") ||
-                            txt.includes("处理即将开始") ||
-                            txt.includes("上传完毕")
-                        ) {
-                            const closeBtn = Array.from(dlg.querySelectorAll("#close-button, button, ytcp-button")).find(b => {
+                        const txt = norm(dlg.innerText || dlg.textContent || "");
+                        if (dismissPhrases.some((p) => txt.includes(p))) {
+                            const actionBtn = Array.from(
+                                dlg.querySelectorAll(
+                                    "#close-button button, #close-button, #got-it-button button, #got-it-button, " +
+                                    "#confirm-button button, #ok-button button, ytcp-button-shape button, " +
+                                    "ytcp-button button, button, ytcp-button, ytcp-button-shape, [role='button']"
+                                )
+                            ).find(b => {
                                 if (!isVis(b)) return false;
-                                const t = (b.innerText || b.getAttribute("aria-label") || "").trim().toLowerCase();
-                                return b.id === "close-button" || t === "close" || t === "关闭" || t === "關閉";
+                                const t = norm(b.innerText || b.getAttribute("aria-label") || "");
+                                return (
+                                    b.id === "close-button" ||
+                                    b.id === "got-it-button" ||
+                                    dismissLabels.has(t) ||
+                                    t.includes("got it") ||
+                                    t.includes("知道了") ||
+                                    t.includes("我知道了") ||
+                                    t.includes("了解")
+                                );
                             });
-                            if (closeBtn) {
-                                (closeBtn.querySelector("button") || closeBtn).click();
+                            if (actionBtn) {
+                                (actionBtn.querySelector("button") || actionBtn).click();
                             } else if (typeof dlg.close === "function") {
                                 dlg.close();
                             }
                         }
+                    });
+                    document.querySelectorAll(
+                        "ytcp-video-share-dialog tp-yt-paper-dialog, " +
+                        "ytcp-uploads-post-publish-dialog tp-yt-paper-dialog, " +
+                        "ytcp-uploads-still-processing-dialog tp-yt-paper-dialog"
+                    ).forEach(dlg => {
+                        if (isVis(dlg) && typeof dlg.close === "function") dlg.close();
                     });
                     const mockConf = document.querySelector("[data-testid='upload-confirmation-dialog']");
                     if (mockConf) mockConf.style.display = "none";

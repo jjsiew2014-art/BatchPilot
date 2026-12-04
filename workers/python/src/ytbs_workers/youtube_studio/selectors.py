@@ -342,7 +342,7 @@ STUDIO_SELECTORS: dict[str, list[LocatorSpec]] = {
     "schedule_date_input": [
         LocatorSpec("testid", "schedule-date-input"),
         LocatorSpec("css", "ytcp-date-picker input"),
-        LocatorSpec("css", "#datepicker-trigger"),
+        LocatorSpec("css", "ytcp-date-picker tp-yt-paper-input input"),
         LocatorSpec("label", "Schedule date"),
     ],
     "schedule_time_input": [

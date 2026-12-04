@@ -475,5 +475,66 @@ async fn quick_upload_templates_playlists_drafts_and_idempotent_submission() {
     assert_eq!(tasks_none.len(), 1);
     assert!(tasks_none[0]["description_version_id"].is_null());
     assert_eq!(tasks_none[0]["subtitle_enabled"], false);
+    assert!(tasks_none[0]["scheduled_publication_id"].as_str().is_some());
+    let pubs_none = res_none["scheduled_publications"].as_array().unwrap();
+    assert_eq!(pubs_none.len(), 1);
+    assert_eq!(pubs_none[0]["publishing_mode"], "immediate_handoff");
+    assert_eq!(pubs_none[0]["visibility"], "private");
+    assert_eq!(pubs_none[0]["status"], "execution_pending");
+
+    // Verify direct-publish completion updates the Publishing Calendar entry to 'handed_off'
+    let task_id_none = tasks_none[0]["id"].as_str().unwrap().to_string();
+    let pub_id_none = pubs_none[0]["id"].as_str().unwrap().to_string();
+    for st in ["preparing", "browser_starting", "authenticating", "verifying"] {
+        ytbs_core::upload::service::update_upload_stage(
+            &ctx,
+            ytbs_core::upload::models::UpdateUploadStageInput {
+                task_id: task_id_none.clone(),
+                stage: st.to_string(),
+                progress_percent: None,
+                progress_indeterminate: Some(false),
+                session_id: None,
+                youtube_video_id: Some("DIRECTPUB001".to_string()),
+                youtube_video_url: Some("https://youtu.be/DIRECTPUB001".to_string()),
+                error_code: None,
+                error_message: None,
+                message: Some(format!("Stage {st}")),
+                event_name: None,
+            },
+        )
+        .await
+        .unwrap();
+    }
+    ytbs_core::upload::service::record_upload_verification(
+        &ctx,
+        ytbs_core::upload::models::RecordVerificationInput {
+            task_id: task_id_none,
+            session_id: None,
+            overall_status: "verified".to_string(),
+            file_upload_verified: true,
+            video_record_verified: true,
+            metadata_verified: true,
+            thumbnail_verified: true,
+            visibility_verified: true,
+            schedule_verified: true,
+            subtitle_verified: false,
+            observed_video_id: Some("DIRECTPUB001".to_string()),
+            observed_video_url: Some("https://youtu.be/DIRECTPUB001".to_string()),
+            observed_title: Some("Track None Desc".to_string()),
+            observed_visibility: Some("private".to_string()),
+            observed_schedule_text: None,
+            limitations: vec![],
+            details_json: "{}".to_string(),
+        },
+    )
+    .await
+    .unwrap();
+    let cal_pub = ytbs_core::scheduler::repo::get_publication_view(ctx.db.pool(), &pub_id_none)
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(cal_pub.status, "handed_off");
+    assert_eq!(cal_pub.publishing_mode, "immediate_handoff");
+    assert_eq!(cal_pub.visibility, "private");
     let _ = Utc::now();
 }

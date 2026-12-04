@@ -2,7 +2,7 @@
 
 from __future__ import annotations
 
-from datetime import datetime
+from datetime import date, datetime
 from pathlib import Path
 import re
 from typing import Any
@@ -761,50 +761,134 @@ class VisibilityPage(BaseStudioPage):
         except Exception:
             pass
 
-        # 2. Real YouTube Studio: open #datepicker-trigger -> ytcp-date-picker dialog
         try:
+            target_date = datetime.strptime((date_str or "").strip(), "%Y-%m-%d").date()
+        except ValueError as exc:
+            raise BrowserError(
+                "SCHEDULE_INVALID_DATETIME",
+                f"Invalid scheduled date '{date_str}'; expected YYYY-MM-DD.",
+                channel_id=self.channel_id,
+            ) from exc
+
+        target_hm = _parse_studio_time_text(time_str)
+        locale_hint = ""
+        try:
+            locale_hint = str(
+                await self.page.evaluate(
+                    "() => (document.documentElement && document.documentElement.lang) || navigator.language || ''"
+                )
+                or ""
+            ).strip()
+        except Exception:
+            locale_hint = ""
+
+        async def _read_datepicker_trigger_text() -> str:
+            try:
+                trg = self.page.locator("#datepicker-trigger").first
+                if await trg.count() > 0:
+                    raw = await trg.evaluate(
+                        """(el) => {
+                            const lbl = el.querySelector('.label-text, .dropdown-trigger-text, #text, span');
+                            const txt = (lbl ? lbl.innerText : '') || el.innerText || el.textContent || '';
+                            return txt.replace(/arrow_drop_down/gi, '').trim();
+                        }"""
+                    )
+                    return _extract_first_nonempty_line(str(raw or ""))
+            except Exception:
+                pass
+            return ""
+
+        async def _ensure_date_picker_open() -> Any:
             dp_input = self.page.locator("ytcp-date-picker input").first
             if await dp_input.count() == 0 or not await dp_input.is_visible():
                 trigger = self.page.locator("#datepicker-trigger").first
                 if await trigger.count() > 0 and await trigger.is_visible():
                     await self.safe_click(trigger, timeout_ms=5000)
-        except Exception:
-            pass
+                    try:
+                        await dp_input.wait_for(state="visible", timeout=3000)
+                    except Exception:
+                        await self.safe_click(trigger, timeout_ms=5000)
+                        try:
+                            await dp_input.wait_for(state="visible", timeout=2500)
+                        except Exception:
+                            pass
+            return await self.find("schedule_date_input", stage="visibility_configuring", timeout_ms=4000)
 
-        trigger_text = ""
-        try:
-            trg = self.page.locator("#datepicker-trigger").first
-            if await trg.count() > 0:
-                trigger_text = (await trg.inner_text()).strip()
-        except Exception:
-            pass
-
-        d_loc = await self.find("schedule_date_input", stage="visibility_configuring", timeout_ms=4000)
+        # 2. Real YouTube Studio: open #datepicker-trigger -> wait for ytcp-date-picker input
+        trigger_text = await _read_datepicker_trigger_text()
+        d_loc = await _ensure_date_picker_open()
         initial_val = await _read_editable(d_loc)
-        candidates = _candidate_studio_date_strings(date_str, trigger_text or initial_val)
+        sample_hint = trigger_text or initial_val
+        candidates = _candidate_studio_date_strings(date_str, sample_hint, locale_hint)
 
         date_applied = False
         for cand in candidates:
+            d_loc = await _ensure_date_picker_open()
             await _clear_and_fill_input(d_loc, cand)
             try:
                 await d_loc.press("Enter")
             except Exception:
                 pass
-            await self.page.wait_for_timeout(150)
+            await self.page.wait_for_timeout(180)
 
-            if not await self._has_schedule_picker_error("ytcp-date-picker"):
-                date_applied = True
-                break
+            if await self._has_schedule_picker_error("ytcp-date-picker"):
+                continue
+
+            obs_trigger = await _read_datepicker_trigger_text()
+            obs_input = ""
+            try:
+                if await d_loc.is_visible():
+                    obs_input = await _read_editable(d_loc)
+            except Exception:
+                pass
+
+            if not obs_trigger and obs_input:
+                # Some Polymer date inputs commit on blur rather than Enter
+                try:
+                    await d_loc.evaluate("el => { if (typeof el.blur === 'function') el.blur(); }")
+                    await self.page.wait_for_timeout(120)
+                    obs_trigger = await _read_datepicker_trigger_text()
+                except Exception:
+                    pass
+
+            if obs_trigger:
+                parsed_trg = _parse_studio_date_text(
+                    obs_trigger, locale_hint=locale_hint, sample_hint=sample_hint
+                )
+                if parsed_trg == target_date:
+                    date_applied = True
+                    break
+            elif obs_input:
+                parsed_inp = _parse_studio_date_text(
+                    obs_input, locale_hint=locale_hint, sample_hint=sample_hint
+                )
+                if parsed_inp == target_date:
+                    date_applied = True
+                    break
 
         if not date_applied:
+            final_trg = await _read_datepicker_trigger_text()
             raise BrowserError(
                 "SCHEDULE_INVALID_DATETIME",
-                f"YouTube Studio rejected scheduled date '{date_str}' (tried formats: {candidates}).",
+                f"YouTube Studio rejected or reverted scheduled date '{date_str}' "
+                f"(observed trigger='{final_trg}', tried formats: {candidates}).",
                 channel_id=self.channel_id,
             )
 
         # Close ONLY ytcp-date-picker overlay (NEVER press Escape, which dismisses ytcp-uploads-dialog into Draft!)
         await self._dismiss_date_picker()
+
+        final_trigger = await _read_datepicker_trigger_text()
+        if final_trigger:
+            parsed_final = _parse_studio_date_text(
+                final_trigger, locale_hint=locale_hint, sample_hint=sample_hint
+            )
+            if parsed_final != target_date:
+                raise BrowserError(
+                    "SCHEDULE_INVALID_DATETIME",
+                    f"YouTube Studio scheduled date remained '{final_trigger}' instead of '{date_str}'.",
+                    channel_id=self.channel_id,
+                )
 
         t_loc = await self.find("schedule_time_input", stage="visibility_configuring", timeout_ms=4000)
         in_date_picker = await t_loc.evaluate("el => !!el.closest('ytcp-date-picker')")
@@ -816,40 +900,154 @@ class VisibilityPage(BaseStudioPage):
             )
 
         initial_time = await _read_editable(t_loc)
-        time_candidates = _candidate_studio_time_strings(time_str, initial_time)
         time_applied = False
-        for t_cand in time_candidates:
-            await _clear_and_fill_input(t_loc, t_cand)
+
+        # Strategy 1: Open the time-of-day dropdown and click the matching time option directly
+        # (avoids Polymer listbox resetting typed values back to 12:00 AM on Enter).
+        if target_hm is not None:
             try:
-                await t_loc.press("Enter")
+                await t_loc.click(timeout=4000)
+                await self.page.wait_for_timeout(160)
+                raw_options = await self.page.evaluate(
+                    """() => {
+                        document.querySelectorAll('[data-ytbs-time-idx]').forEach(el => el.removeAttribute('data-ytbs-time-idx'));
+                        const selectors = [
+                            '#time-of-day-container tp-yt-paper-item',
+                            '#time-of-day-container [role="option"]',
+                            'ytcp-time-of-day-picker tp-yt-paper-item',
+                            'ytcp-time-of-day-picker [role="option"]',
+                            'tp-yt-iron-dropdown tp-yt-paper-item',
+                            'tp-yt-iron-dropdown [role="option"]',
+                            'ytcp-text-menu tp-yt-paper-item',
+                            'ytcp-text-menu [role="option"]'
+                        ];
+                        const seen = new Set();
+                        const out = [];
+                        let idx = 0;
+                        for (const sel of selectors) {
+                            for (const el of document.querySelectorAll(sel)) {
+                                if (seen.has(el)) continue;
+                                seen.add(el);
+                                const r = el.getBoundingClientRect();
+                                const cs = window.getComputedStyle(el);
+                                if (r.width === 0 || r.height === 0 || cs.display === 'none' || cs.visibility === 'hidden') continue;
+                                const txt = (el.innerText || el.textContent || '').trim();
+                                if (!txt) continue;
+                                el.setAttribute('data-ytbs-time-idx', String(idx));
+                                out.push({ idx, text: txt });
+                                idx += 1;
+                            }
+                        }
+                        return out;
+                    }"""
+                )
+                matched_idx: int | None = None
+                for opt in raw_options or []:
+                    if _parse_studio_time_text(str(opt.get("text") or "")) == target_hm:
+                        matched_idx = int(opt["idx"])
+                        break
+                if matched_idx is not None:
+                    opt_loc = self.page.locator(f"[data-ytbs-time-idx='{matched_idx}']").first
+                    if await opt_loc.count() > 0:
+                        try:
+                            await opt_loc.scroll_into_view_if_needed()
+                        except Exception:
+                            pass
+                        await opt_loc.click(timeout=4000)
+                        await self.page.wait_for_timeout(160)
+                        obs_after_pick = await _read_editable(t_loc)
+                        if (
+                            _parse_studio_time_text(obs_after_pick) == target_hm
+                            and not await self._has_schedule_picker_error("#time-of-day-container, ytcp-time-of-day-picker")
+                        ):
+                            time_applied = True
             except Exception:
                 pass
-            await self.page.wait_for_timeout(140)
-            if not await self._has_schedule_picker_error("#time-of-day-container, ytcp-time-of-day-picker"):
-                time_applied = True
-                break
+            finally:
+                try:
+                    await self.page.evaluate(
+                        "() => document.querySelectorAll('[data-ytbs-time-idx]').forEach(el => el.removeAttribute('data-ytbs-time-idx'))"
+                    )
+                except Exception:
+                    pass
 
-        # Blur time input & close ONLY inner time-picker dropdown (NEVER press Escape!)
-        try:
-            await t_loc.evaluate(
-                """(el) => {
-                    const inp = (el.matches("input, textarea") ? el : el.querySelector("input, textarea")) || el;
-                    if (inp && typeof inp.blur === "function") inp.blur();
-                    document.querySelectorAll(
-                        "ytcp-time-of-day-picker tp-yt-paper-dialog, ytcp-time-of-day-picker tp-yt-iron-dropdown, #time-of-day-container tp-yt-paper-dialog, #time-of-day-container tp-yt-iron-dropdown"
-                    ).forEach(dlg => {
-                        if (typeof dlg.close === "function") dlg.close();
-                    });
-                }"""
-            )
-        except Exception:
-            pass
+        async def _close_time_dropdown_and_blur() -> None:
+            try:
+                await t_loc.evaluate(
+                    """(el) => {
+                        const inp = (el.matches("input, textarea") ? el : el.querySelector("input, textarea")) || el;
+                        if (inp && typeof inp.blur === "function") inp.blur();
+                        const dlgSelectors = [
+                            "ytcp-time-of-day-picker tp-yt-paper-dialog",
+                            "ytcp-time-of-day-picker tp-yt-iron-dropdown",
+                            "#time-of-day-container tp-yt-paper-dialog",
+                            "#time-of-day-container tp-yt-iron-dropdown",
+                            "ytcp-time-of-day-picker ytcp-text-menu"
+                        ].join(", ");
+                        document.querySelectorAll(dlgSelectors).forEach(dlg => {
+                            if (typeof dlg.close === "function") dlg.close();
+                            else if (dlg.style) dlg.style.display = "none";
+                        });
+                    }"""
+                )
+            except Exception:
+                pass
+
+        # Strategy 2: Typed input fallback (used for non-15m times or simplified mocks without dropdowns)
+        if not time_applied:
+            time_candidates = _candidate_studio_time_strings(time_str, initial_time, locale_hint)
+            for t_cand in time_candidates:
+                await _clear_and_fill_input(t_loc, t_cand)
+                await _close_time_dropdown_and_blur()
+                await self.page.wait_for_timeout(140)
+                obs_t = await _read_editable(t_loc)
+                has_err = await self._has_schedule_picker_error(
+                    "#time-of-day-container, ytcp-time-of-day-picker"
+                )
+                if not has_err and (target_hm is None or _parse_studio_time_text(obs_t) == target_hm):
+                    time_applied = True
+                    break
+                # Only try Enter if no dropdown list is currently visible
+                try:
+                    has_open_list = await self.page.evaluate(
+                        """() => {
+                            const items = document.querySelectorAll(
+                                '#time-of-day-container tp-yt-paper-item, ytcp-time-of-day-picker tp-yt-paper-item'
+                            );
+                            for (const it of items) {
+                                const r = it.getBoundingClientRect();
+                                if (r.width > 0 && r.height > 0) return true;
+                            }
+                            return false;
+                        }"""
+                    )
+                    if not has_open_list:
+                        await t_loc.press("Enter")
+                        await self.page.wait_for_timeout(140)
+                        obs_t = await _read_editable(t_loc)
+                        has_err = await self._has_schedule_picker_error(
+                            "#time-of-day-container, ytcp-time-of-day-picker"
+                        )
+                        if not has_err and (target_hm is None or _parse_studio_time_text(obs_t) == target_hm):
+                            time_applied = True
+                            break
+                except Exception:
+                    pass
+
+        await _close_time_dropdown_and_blur()
         await self.page.wait_for_timeout(150)
 
-        if not time_applied or await self._has_schedule_picker_error("#time-of-day-container, #schedule-type, ytcp-date-picker"):
+        final_time = await _read_editable(t_loc)
+        final_hm = _parse_studio_time_text(final_time)
+        if (
+            not time_applied
+            or (target_hm is not None and final_hm != target_hm)
+            or await self._has_schedule_picker_error("#time-of-day-container, #schedule-type, ytcp-date-picker")
+        ):
             raise BrowserError(
                 "SCHEDULE_INVALID_DATETIME",
-                f"YouTube Studio reported an invalid scheduled date/time for '{date_str} {time_str}'.",
+                f"YouTube Studio reported an invalid or mismatched scheduled date/time for "
+                f"'{date_str} {time_str}' (observed time: '{final_time}').",
                 channel_id=self.channel_id,
             )
 
@@ -996,7 +1194,8 @@ class VisibilityPage(BaseStudioPage):
             await self.safe_click(btn, timeout_ms=6000)
 
         # Real YouTube Studio sends an async Save/Publish RPC and may show a secondary
-        # 'Checks still running -> Publish anyway' confirmation dialog, a 'Video published' share modal,
+        # 'Checks still running -> Publish anyway' confirmation dialog, a post-schedule
+        # "We're still checking your content -> Got it" warning modal, a 'Video published' share modal,
         # or a post-schedule 'Upload complete ... Processing will begin shortly' + 'Close' summary modal.
         confirm_sel = (
             "[data-testid='upload-confirmation-dialog'], "
@@ -1008,6 +1207,7 @@ class VisibilityPage(BaseStudioPage):
             "tp-yt-paper-dialog:has-text('Video scheduled'), "
             "tp-yt-paper-dialog:has-text('Scheduled'), "
             "tp-yt-paper-dialog:has-text('Your video is set to'), "
+            "tp-yt-paper-dialog:has-text('Share a link'), "
             "tp-yt-paper-dialog:has-text('Processing will begin shortly'), "
             "tp-yt-paper-dialog:has-text('Upload complete'), "
             "tp-yt-paper-dialog:has-text('已发布'), "
@@ -1021,21 +1221,179 @@ class VisibilityPage(BaseStudioPage):
         secondary_sel = (
             "ytcp-uploads-still-processing-dialog #publish-button button, "
             "ytcp-uploads-still-processing-dialog #publish-button, "
+            "ytcp-uploads-still-processing-dialog #got-it-button button, "
+            "ytcp-uploads-still-processing-dialog #got-it-button, "
             "ytcp-uploads-still-processing-dialog ytcp-button:has-text('Publish'), "
             "ytcp-uploads-still-processing-dialog button:has-text('Publish'), "
             "ytcp-uploads-still-processing-dialog button:has-text('Schedule'), "
             "ytcp-uploads-still-processing-dialog button:has-text('Save'), "
+            "ytcp-uploads-still-processing-dialog button:has-text('Got it'), "
             "tp-yt-paper-dialog:has-text('still checking') button:has-text('Publish'), "
+            "tp-yt-paper-dialog:has-text('still checking') button:has-text('Got it'), "
+            "tp-yt-paper-dialog:has-text('checking your content') button:has-text('Got it'), "
+            "button:has-text('Got it'), "
             "button:has-text('Publish anyway'), "
             "button:has-text('Schedule anyway'), "
+            "ytcp-button:has-text('知道了'), "
+            "button:has-text('知道了'), "
+            "ytcp-button:has-text('了解'), "
+            "button:has-text('了解'), "
             "ytcp-button:has-text('仍然发布'), "
             "ytcp-button:has-text('照常发布'), "
             "button:has-text('仍然发布'), "
             "button:has-text('仍要發布')"
         )
 
+        blocking_secondary_js = """(markTarget) => {
+            if (markTarget) {
+                document.querySelectorAll('[data-ytbs-sec-btn]').forEach(el => el.removeAttribute('data-ytbs-sec-btn'));
+            }
+            const isVis = (el) => {
+                if (!el) return false;
+                const r = el.getBoundingClientRect();
+                if (r.width === 0 || r.height === 0) return false;
+                const cs = window.getComputedStyle(el);
+                return cs.display !== "none" && cs.visibility !== "hidden" && cs.opacity !== "0";
+            };
+            const norm = (s) => (s || "").replace(/[\\u2018\\u2019\\u02bc]/g, "'").replace(/\\s+/g, " ").trim().toLowerCase();
+            const noticePhrases = [
+                "still checking", "checking your content", "checking your video",
+                "we recommend taking another look", "come back before your video is published",
+                "checks are still running",
+                "仍在检查", "仍在檢查", "正在检查", "正在檢查", "检查尚未完成", "檢查尚未完成"
+            ];
+            const excludedLabels = new Set(["cancel", "close", "back", "取消", "关闭", "關閉", "返回"]);
+            const subLabels = [
+                "got it", "publish anyway", "schedule anyway",
+                "仍然发布", "照常发布", "仍要發布", "知道了", "我知道了", "了解"
+            ];
+            const exactLabels = new Set([
+                "publish", "schedule", "save", "ok", "continue", "proceed",
+                "好的", "确定", "確定"
+            ]);
+            const actionIds = new Set(["publish-button", "got-it-button", "confirm-button", "ok-button"]);
+            const isBlockingAction = (el) => {
+                if (!isVis(el)) return false;
+                const id = (el.id || "").trim();
+                const txt = norm(el.innerText || el.textContent || "");
+                const aria = norm(el.getAttribute("aria-label") || "");
+                const combined = txt || aria;
+                if (!id && !combined) return false;
+                if (excludedLabels.has(txt) || (aria && excludedLabels.has(aria) && !txt)) return false;
+                if (actionIds.has(id)) return true;
+                if (subLabels.some((p) => txt.includes(p) || aria.includes(p))) return true;
+                if (exactLabels.has(txt) || exactLabels.has(aria)) return true;
+                return false;
+            };
+
+            const containers = document.querySelectorAll(
+                "ytcp-uploads-still-processing-dialog, ytcp-confirmation-dialog, ytcp-dialog, " +
+                "tp-yt-paper-dialog, [role='dialog'], [aria-modal='true']"
+            );
+            for (const dlg of containers) {
+                if (!isVis(dlg)) continue;
+                const tag = (dlg.tagName || "").toLowerCase();
+                const isExplicitSecondaryTag = (
+                    tag === "ytcp-uploads-still-processing-dialog" ||
+                    tag === "ytcp-confirmation-dialog"
+                );
+                if (!isExplicitSecondaryTag) {
+                    const hasWizardControls = Array.from(
+                        dlg.querySelectorAll(
+                            "#done-button, #next-button, #title-textarea, " +
+                            "[data-testid='done-publish-button'], [data-testid='next-step-button']"
+                        )
+                    ).some(isVis);
+                    if (hasWizardControls) continue;
+                }
+                const dlgTxt = norm(dlg.innerText || dlg.textContent || "");
+                const matchesNotice = isExplicitSecondaryTag || noticePhrases.some((p) => dlgTxt.includes(p));
+                if (!matchesNotice) continue;
+
+                const btnCands = dlg.querySelectorAll(
+                    "#publish-button button, #publish-button, " +
+                    "#got-it-button button, #got-it-button, " +
+                    "#confirm-button button, #confirm-button, " +
+                    "#ok-button button, #ok-button, " +
+                    "ytcp-button-shape button, ytcp-button button, " +
+                    "button, ytcp-button, ytcp-button-shape, [role='button']"
+                );
+                for (const cand of btnCands) {
+                    if (!isBlockingAction(cand)) continue;
+                    const innerBtn = cand.matches("button")
+                        ? cand
+                        : (cand.querySelector("button") || cand);
+                    const target = isVis(innerBtn) ? innerBtn : cand;
+                    if (markTarget) {
+                        target.setAttribute("data-ytbs-sec-btn", "1");
+                    }
+                    return true;
+                }
+            }
+            return false;
+        }"""
+
+        async def _has_blocking_secondary_dialog() -> bool:
+            try:
+                if hasattr(self.page, "evaluate"):
+                    return bool(await self.page.evaluate(blocking_secondary_js, False))
+                sec = self.page.locator(secondary_sel).first
+                return await sec.count() > 0 and await sec.is_visible()
+            except Exception:
+                return False
+
+        async def _click_secondary_publish_dialog_action() -> bool:
+            if hasattr(self.page, "evaluate"):
+                try:
+                    found = bool(await self.page.evaluate(blocking_secondary_js, True))
+                    if not found:
+                        return False
+                    target = self.page.locator("[data-ytbs-sec-btn='1']").first
+                    clicked = False
+                    if await target.count() > 0:
+                        try:
+                            await self.safe_click(target, timeout_ms=5000)
+                            clicked = True
+                        except Exception:
+                            try:
+                                clicked = bool(
+                                    await target.evaluate(
+                                        "(el) => { el.click(); return true; }"
+                                    )
+                                )
+                            except Exception:
+                                clicked = False
+                    try:
+                        await self.page.evaluate(
+                            "() => document.querySelectorAll('[data-ytbs-sec-btn]').forEach(el => el.removeAttribute('data-ytbs-sec-btn'))"
+                        )
+                    except Exception:
+                        pass
+                    if clicked:
+                        await self.page.wait_for_timeout(300)
+                        return True
+                except Exception:
+                    try:
+                        await self.page.evaluate(
+                            "() => document.querySelectorAll('[data-ytbs-sec-btn]').forEach(el => el.removeAttribute('data-ytbs-sec-btn'))"
+                        )
+                    except Exception:
+                        pass
+
+            try:
+                sec = self.page.locator(secondary_sel).first
+                if await sec.count() > 0 and await sec.is_visible():
+                    await self.safe_click(sec, timeout_ms=5000)
+                    await self.page.wait_for_timeout(300)
+                    return True
+            except Exception:
+                pass
+            return False
+
         async def _is_confirm_visible() -> bool:
             try:
+                if await _has_blocking_secondary_dialog():
+                    return False
                 if hasattr(self.page, "evaluate"):
                     return bool(
                         await self.page.evaluate(
@@ -1046,6 +1404,35 @@ class VisibilityPage(BaseStudioPage):
                                     if (r.width === 0 || r.height === 0) return false;
                                     const cs = window.getComputedStyle(el);
                                     return cs.display !== "none" && cs.visibility !== "hidden" && cs.opacity !== "0";
+                                };
+                                const norm = (s) => (s || "").replace(/[\\u2018\\u2019\\u02bc]/g, "'").replace(/\\s+/g, " ").trim().toLowerCase();
+                                const hasSecondaryActionIn = (root) => {
+                                    if (!root) return false;
+                                    return Array.from(
+                                        root.querySelectorAll(
+                                            "#publish-button, #got-it-button, #confirm-button, #ok-button, " +
+                                            "ytcp-button-shape button, ytcp-button button, button, ytcp-button, [role='button']"
+                                        )
+                                    ).some((b) => {
+                                        if (!isVis(b)) return false;
+                                        const id = (b.id || "").trim();
+                                        const t = norm(b.innerText || b.getAttribute("aria-label") || "");
+                                        return (
+                                            id === "publish-button" ||
+                                            id === "got-it-button" ||
+                                            id === "confirm-button" ||
+                                            id === "ok-button" ||
+                                            t.includes("got it") ||
+                                            t.includes("知道了") ||
+                                            t.includes("我知道了") ||
+                                            t.includes("了解") ||
+                                            t.includes("publish") ||
+                                            t.includes("schedule") ||
+                                            t.includes("仍然发布") ||
+                                            t.includes("照常发布") ||
+                                            t.includes("仍要發布")
+                                        );
+                                    });
                                 };
                                 const direct = document.querySelectorAll(
                                     "[data-testid='upload-confirmation-dialog'], " +
@@ -1058,25 +1445,11 @@ class VisibilityPage(BaseStudioPage):
                                     if (isVis(el)) return true;
                                 }
                                 // Post-schedule/post-publish 'Video processing / Processing will begin shortly' dialog
-                                // (distinct from the secondary 'Checks still running -> Publish anyway' warning).
+                                // (distinct from the secondary 'Checks still running -> Publish anyway / Got it' warning).
                                 const stillProc = document.querySelector("ytcp-uploads-still-processing-dialog");
                                 if (stillProc) {
                                     const spDlg = stillProc.querySelector("tp-yt-paper-dialog") || stillProc;
-                                    const hasSecondaryAction = Array.from(
-                                        stillProc.querySelectorAll("#publish-button, button, ytcp-button")
-                                    ).some((b) => {
-                                        if (!isVis(b)) return false;
-                                        const t = (b.innerText || "").toLowerCase();
-                                        return (
-                                            b.id === "publish-button" ||
-                                            t.includes("publish") ||
-                                            t.includes("schedule") ||
-                                            t.includes("仍然发布") ||
-                                            t.includes("照常发布") ||
-                                            t.includes("仍要發布")
-                                        );
-                                    });
-                                    if (isVis(spDlg) && !hasSecondaryAction) return true;
+                                    if (isVis(spDlg) && !hasSecondaryActionIn(stillProc)) return true;
                                 }
                                 const phrases = [
                                     "video published", "video scheduled", "scheduled",
@@ -1096,13 +1469,33 @@ class VisibilityPage(BaseStudioPage):
                                         )
                                     ).some(isVis);
                                     if (hasWizardControls) continue;
+                                    const txt = norm(dlg.innerText || "");
+                                    if (
+                                        txt.includes("still checking your content") ||
+                                        txt.includes("we recommend taking another look") ||
+                                        txt.includes("come back before your video is published") ||
+                                        txt.includes("仍在检查") ||
+                                        txt.includes("仍在檢查")
+                                    ) {
+                                        if (hasSecondaryActionIn(dlg)) continue;
+                                    }
                                     const hasSecondary = Array.from(
-                                        dlg.querySelectorAll("#publish-button, button, ytcp-button")
+                                        dlg.querySelectorAll(
+                                            "#publish-button, #got-it-button, #confirm-button, " +
+                                            "ytcp-button-shape button, button, ytcp-button"
+                                        )
                                     ).some((b) => {
                                         if (!isVis(b)) return false;
-                                        const t = (b.innerText || "").toLowerCase();
+                                        const id = (b.id || "").trim();
+                                        const t = norm(b.innerText || b.getAttribute("aria-label") || "");
                                         return (
-                                            b.id === "publish-button" ||
+                                            id === "publish-button" ||
+                                            id === "got-it-button" ||
+                                            id === "confirm-button" ||
+                                            t.includes("got it") ||
+                                            t.includes("知道了") ||
+                                            t.includes("我知道了") ||
+                                            t.includes("了解") ||
                                             t.includes("publish anyway") ||
                                             t.includes("schedule anyway") ||
                                             t.includes("仍然发布") ||
@@ -1110,7 +1503,6 @@ class VisibilityPage(BaseStudioPage):
                                         );
                                     });
                                     if (hasSecondary) continue;
-                                    const txt = (dlg.innerText || "").toLowerCase();
                                     if (phrases.some((p) => txt.includes(p))) return true;
                                 }
                                 return false;
@@ -1124,6 +1516,8 @@ class VisibilityPage(BaseStudioPage):
 
         async def _is_done_button_gone_cleanly() -> bool:
             """Return True when #done-button and #next-button are gone and no error/secondary warning is shown."""
+            if await _has_blocking_secondary_dialog():
+                return False
             if not hasattr(self.page, "evaluate"):
                 return False
             try:
@@ -1149,7 +1543,10 @@ class VisibilityPage(BaseStudioPage):
                             for (const err of errors) {
                                 if (isVis(err) && (err.innerText || "").trim()) return false;
                             }
-                            const secBtn = document.querySelector("ytcp-uploads-still-processing-dialog #publish-button");
+                            const secBtn = document.querySelector(
+                                "ytcp-uploads-still-processing-dialog #publish-button, " +
+                                "ytcp-uploads-still-processing-dialog #got-it-button"
+                            );
                             if (isVis(secBtn)) return false;
                             return true;
                         }"""
@@ -1158,18 +1555,12 @@ class VisibilityPage(BaseStudioPage):
             except Exception:
                 return False
 
-        clicked_secondary = False
+        secondary_clicks = 0
         for _ in range(80):  # up to 20s
-            if not clicked_secondary:
-                try:
-                    sec = self.page.locator(secondary_sel).first
-                    if await sec.count() > 0 and await sec.is_visible():
-                        await self.safe_click(sec, timeout_ms=5000)
-                        clicked_secondary = True
-                        await self.page.wait_for_timeout(300)
-                        continue
-                except Exception:
-                    pass
+            if secondary_clicks < 3:
+                if await _click_secondary_publish_dialog_action():
+                    secondary_clicks += 1
+                    continue
 
             if await _is_confirm_visible():
                 await self.page.wait_for_timeout(400)
@@ -1182,23 +1573,35 @@ class VisibilityPage(BaseStudioPage):
 
             await self.page.wait_for_timeout(250)
 
-        # Fallback: if upload dialog is STILL open and unsubmitted in real Studio, retry click once
+        # Fallback: first dismiss any late-appearing secondary dialog ('Got it' / 'Publish anyway'),
+        # and only retry #done-button if the wizard modal is still open and unsubmitted.
+        if await _has_blocking_secondary_dialog():
+            await _click_secondary_publish_dialog_action()
+            await self.page.wait_for_timeout(1500)
+
         if saw_uploads_dlg:
-            try:
-                if await btn.is_visible():
-                    await self.safe_click(btn, timeout_ms=6000)
-                    await self.page.wait_for_timeout(2500)
-            except Exception:
-                pass
             still_open = await self.is_uploads_dialog_open()
             conf_vis = await _is_confirm_visible()
             done_gone = await _is_done_button_gone_cleanly()
             if still_open and not conf_vis and not done_gone:
-                raise BrowserError(
-                    "PUBLISH_SAVE_DID_NOT_COMPLETE",
-                    "YouTube Studio upload dialog stayed open after clicking Save/Publish (video may still be a Draft).",
-                    channel_id=self.channel_id,
-                )
+                try:
+                    if await btn.is_visible():
+                        await self.safe_click(btn, timeout_ms=6000)
+                        await self.page.wait_for_timeout(2500)
+                        if await _has_blocking_secondary_dialog():
+                            await _click_secondary_publish_dialog_action()
+                            await self.page.wait_for_timeout(1000)
+                except Exception:
+                    pass
+                still_open = await self.is_uploads_dialog_open()
+                conf_vis = await _is_confirm_visible()
+                done_gone = await _is_done_button_gone_cleanly()
+                if still_open and not conf_vis and not done_gone:
+                    raise BrowserError(
+                        "PUBLISH_SAVE_DID_NOT_COMPLETE",
+                        "YouTube Studio upload dialog stayed open after clicking Save/Publish (video may still be a Draft).",
+                        channel_id=self.channel_id,
+                    )
             return True
         return True
 
@@ -1392,7 +1795,111 @@ class ContentPage(BaseStudioPage):
         return items
 
 
-def _candidate_studio_date_strings(iso_date: str, observed_sample: str = "") -> list[str]:
+def _extract_first_nonempty_line(text: str) -> str:
+    """Return the first non-empty trimmed line from a potentially multiline UI label."""
+    for line in str(text or "").splitlines():
+        cleaned = line.strip()
+        if cleaned:
+            return cleaned
+    return ""
+
+
+def _parse_studio_date_text(
+    raw: str,
+    *,
+    locale_hint: str = "",
+    sample_hint: str = "",
+) -> date | None:
+    """Parse localized YouTube Studio date display/input text into a `date`."""
+    clean = _extract_first_nonempty_line(raw)
+    if not clean:
+        return None
+
+    m_iso = re.match(r"^(\d{4})-(\d{1,2})-(\d{1,2})$", clean)
+    if m_iso:
+        try:
+            return date(int(m_iso.group(1)), int(m_iso.group(2)), int(m_iso.group(3)))
+        except ValueError:
+            return None
+
+    m_cjk = re.match(r"^(\d{4})\s*年\s*(\d{1,2})\s*月\s*(\d{1,2})\s*日$", clean)
+    if m_cjk:
+        try:
+            return date(int(m_cjk.group(1)), int(m_cjk.group(2)), int(m_cjk.group(3)))
+        except ValueError:
+            return None
+
+    m_kr = re.match(r"^(\d{4})\.\s*(\d{1,2})\.\s*(\d{1,2})\.?$", clean)
+    if m_kr:
+        try:
+            return date(int(m_kr.group(1)), int(m_kr.group(2)), int(m_kr.group(3)))
+        except ValueError:
+            return None
+
+    m_ymds = re.match(r"^(\d{4})/(\d{1,2})/(\d{1,2})$", clean)
+    if m_ymds:
+        try:
+            return date(int(m_ymds.group(1)), int(m_ymds.group(2)), int(m_ymds.group(3)))
+        except ValueError:
+            return None
+
+    m_dmy_word = re.match(r"^(\d{1,2})\s+([A-Za-z]+)\.?\s+(\d{4})$", clean)
+    if m_dmy_word:
+        day_num, mon_word, year_num = m_dmy_word.group(1), m_dmy_word.group(2), m_dmy_word.group(3)
+        for fmt in ("%d %b %Y", "%d %B %Y"):
+            try:
+                return datetime.strptime(f"{int(day_num)} {mon_word} {year_num}", fmt).date()
+            except ValueError:
+                continue
+
+    m_mdy_word = re.match(r"^([A-Za-z]+)\.?\s+(\d{1,2}),\s*(\d{4})$", clean)
+    if m_mdy_word:
+        mon_word, day_num, year_num = m_mdy_word.group(1), m_mdy_word.group(2), m_mdy_word.group(3)
+        for fmt in ("%b %d %Y", "%B %d %Y"):
+            try:
+                return datetime.strptime(f"{mon_word} {int(day_num)} {year_num}", fmt).date()
+            except ValueError:
+                continue
+
+    m_dot_dmy = re.match(r"^(\d{1,2})\.(\d{1,2})\.(\d{4})$", clean)
+    if m_dot_dmy:
+        try:
+            return date(int(m_dot_dmy.group(3)), int(m_dot_dmy.group(2)), int(m_dot_dmy.group(1)))
+        except ValueError:
+            return None
+
+    m_slash = re.match(r"^(\d{1,2})/(\d{1,2})/(\d{4})$", clean)
+    if m_slash:
+        p1, p2, yr = int(m_slash.group(1)), int(m_slash.group(2)), int(m_slash.group(3))
+        if p1 > 12 and p2 <= 12:
+            prefer_mdy = False
+        elif p2 > 12 and p1 <= 12:
+            prefer_mdy = True
+        else:
+            sample_clean = _extract_first_nonempty_line(sample_hint)
+            ms_hint = re.match(r"^(\d{1,2})/(\d{1,2})/(\d{4})$", sample_clean)
+            if ms_hint and int(ms_hint.group(1)) > 12:
+                prefer_mdy = False
+            elif ms_hint and int(ms_hint.group(2)) > 12:
+                prefer_mdy = True
+            else:
+                prefer_mdy = locale_hint.strip().lower().startswith("en-us")
+        try:
+            return date(yr, p1, p2) if prefer_mdy else date(yr, p2, p1)
+        except ValueError:
+            try:
+                return date(yr, p2, p1) if prefer_mdy else date(yr, p1, p2)
+            except ValueError:
+                return None
+
+    return None
+
+
+def _candidate_studio_date_strings(
+    iso_date: str,
+    observed_sample: str = "",
+    locale_hint: str = "",
+) -> list[str]:
     """Order date format candidates to match YouTube Studio's localized date picker first."""
     clean = (iso_date or "").strip()
     try:
@@ -1401,20 +1908,50 @@ def _candidate_studio_date_strings(iso_date: str, observed_sample: str = "") -> 
         return [clean] if clean else []
 
     d_mon_yyyy = f"{dt.day} {dt.strftime('%b %Y')}"
+    d_mon_yyyy_pad = f"{dt.day:02d} {dt.strftime('%b %Y')}"
     mon_d_yyyy = f"{dt.strftime('%b')} {dt.day}, {dt.year}"
+    mon_d_yyyy_pad = f"{dt.strftime('%b')} {dt.day:02d}, {dt.year}"
+    cjk_ymd = f"{dt.year}年{dt.month}月{dt.day}日"
+    cjk_ymd_pad = f"{dt.year}年{dt.month:02d}月{dt.day:02d}日"
+    kr_ymd = f"{dt.year}. {dt.month}. {dt.day}."
+    slash_ymd = f"{dt.year}/{dt.month}/{dt.day}"
+    slash_ymd_pad = f"{dt.year}/{dt.month:02d}/{dt.day:02d}"
+    dot_dmy = dt.strftime("%d.%m.%Y")
+    dot_dmy_short = f"{dt.day}.{dt.month}.{dt.year}"
     slash_mdy = dt.strftime("%m/%d/%Y")
+    slash_mdy_short = f"{dt.month}/{dt.day}/{dt.year}"
     slash_dmy = dt.strftime("%d/%m/%Y")
+    slash_dmy_short = f"{dt.day}/{dt.month}/{dt.year}"
 
-    sample = (observed_sample or "").strip()
+    sample = _extract_first_nonempty_line(observed_sample)
+    loc_low = (locale_hint or "").strip().lower()
     ordered: list[str] = []
-    if re.match(r"^\d{1,2}\s+[A-Za-z]{3,9}\s+\d{4}$", sample):
-        ordered = [d_mon_yyyy, clean, mon_d_yyyy, slash_dmy, slash_mdy]
-    elif re.match(r"^[A-Za-z]{3,9}\s+\d{1,2},\s*\d{4}$", sample):
-        ordered = [mon_d_yyyy, d_mon_yyyy, clean, slash_mdy, slash_dmy]
-    elif "/" in sample:
-        ordered = [slash_mdy, slash_dmy, clean, d_mon_yyyy, mon_d_yyyy]
+    if re.match(r"^\d{4}\s*年\s*\d{1,2}\s*月\s*\d{1,2}\s*日$", sample):
+        ordered = [cjk_ymd, cjk_ymd_pad, slash_ymd, clean, d_mon_yyyy, mon_d_yyyy]
+    elif re.match(r"^\d{4}\.\s*\d{1,2}\.\s*\d{1,2}\.?$", sample):
+        ordered = [kr_ymd, clean, cjk_ymd, d_mon_yyyy, mon_d_yyyy]
+    elif re.match(r"^\d{4}/\d{1,2}/\d{1,2}$", sample):
+        ordered = [slash_ymd, slash_ymd_pad, clean, cjk_ymd, d_mon_yyyy, mon_d_yyyy]
+    elif re.match(r"^\d{1,2}\s+[A-Za-z]{3,9}\.?\s+\d{4}$", sample):
+        ordered = [d_mon_yyyy, d_mon_yyyy_pad, clean, mon_d_yyyy, slash_dmy, slash_mdy, cjk_ymd]
+    elif re.match(r"^[A-Za-z]{3,9}\.?\s+\d{1,2},\s*\d{4}$", sample):
+        ordered = [mon_d_yyyy, mon_d_yyyy_pad, d_mon_yyyy, clean, slash_mdy, slash_dmy, cjk_ymd]
+    elif re.match(r"^\d{1,2}\.\d{1,2}\.\d{4}$", sample):
+        ordered = [dot_dmy, dot_dmy_short, clean, d_mon_yyyy, mon_d_yyyy]
+    elif re.match(r"^\d{1,2}/\d{1,2}/\d{4}$", sample):
+        m_sl = re.match(r"^(\d{1,2})/(\d{1,2})/(\d{4})$", sample)
+        p1, p2 = (int(m_sl.group(1)), int(m_sl.group(2))) if m_sl else (0, 0)
+        prefer_mdy = (p2 > 12 and p1 <= 12) or (p1 <= 12 and p2 <= 12 and loc_low.startswith("en-us"))
+        if prefer_mdy:
+            ordered = [slash_mdy, slash_mdy_short, slash_dmy, slash_dmy_short, clean, mon_d_yyyy, d_mon_yyyy]
+        else:
+            ordered = [slash_dmy, slash_dmy_short, slash_mdy, slash_mdy_short, clean, d_mon_yyyy, mon_d_yyyy]
+    elif loc_low.startswith("zh"):
+        ordered = [clean, cjk_ymd, slash_ymd, d_mon_yyyy, mon_d_yyyy]
+    elif loc_low.startswith("en-us"):
+        ordered = [clean, mon_d_yyyy, d_mon_yyyy, slash_mdy, slash_dmy]
     else:
-        ordered = [clean, d_mon_yyyy, mon_d_yyyy, slash_mdy, slash_dmy]
+        ordered = [clean, d_mon_yyyy, mon_d_yyyy, slash_dmy, slash_mdy, cjk_ymd]
 
     out: list[str] = []
     for item in ordered:
@@ -1423,8 +1960,57 @@ def _candidate_studio_date_strings(iso_date: str, observed_sample: str = "") -> 
     return out
 
 
-def _candidate_studio_time_strings(hhmm: str, observed_sample: str = "") -> list[str]:
-    """Order 24-hour and 12-hour AM/PM candidates to match YouTube Studio's localized time input."""
+def _parse_studio_time_text(raw: str) -> tuple[int, int] | None:
+    """Parse 24-hour, English 12-hour, or CJK/Korean 12-hour time text into `(hour24, minute)`."""
+    clean = str(raw or "").strip().replace("：", ":")
+    if not clean:
+        return None
+
+    m_cjk = re.match(
+        r"^(上午|下午|午前|午後|오전|오후|凌晨|早上|中午|晚上)\s*(\d{1,2}):(\d{2})$",
+        clean,
+    )
+    if m_cjk:
+        mer, h, m = m_cjk.group(1), int(m_cjk.group(2)), int(m_cjk.group(3))
+        if m > 59 or h > 23:
+            return None
+        if mer in ("下午", "午後", "오후", "晚上"):
+            if h < 12:
+                h += 12
+        elif mer == "中午":
+            if 1 <= h <= 11:
+                h += 12
+        else:
+            if h == 12:
+                h = 0
+        return (h, m) if 0 <= h <= 23 else None
+
+    m_ampm = re.match(r"^(\d{1,2}):(\d{2})\s*([AaPp][Mm])$", clean)
+    if m_ampm:
+        h, m, mer = int(m_ampm.group(1)), int(m_ampm.group(2)), m_ampm.group(3).upper()
+        if not (1 <= h <= 12) or m > 59:
+            return None
+        if mer == "AM":
+            h = 0 if h == 12 else h
+        else:
+            h = h if h == 12 else h + 12
+        return (h, m)
+
+    m_24 = re.match(r"^(\d{1,2}):(\d{2})$", clean)
+    if m_24:
+        h, m = int(m_24.group(1)), int(m_24.group(2))
+        if 0 <= h <= 23 and 0 <= m <= 59:
+            return (h, m)
+
+    return None
+
+
+def _candidate_studio_time_strings(
+    hhmm: str,
+    observed_sample: str = "",
+    locale_hint: str = "",
+) -> list[str]:
+    """Order 24-hour, 12-hour AM/PM, and CJK time candidates to match YouTube Studio's time input."""
     clean = (hhmm or "").strip()
     try:
         dt = datetime.strptime(clean, "%H:%M")
@@ -1437,9 +2023,31 @@ def _candidate_studio_time_strings(hhmm: str, observed_sample: str = "") -> list
     h12_short = f"{hour12}:{dt.minute:02d} {ampm}"
     h12_padded = f"{hour12:02d}:{dt.minute:02d} {ampm}"
 
-    sample_up = (observed_sample or "").strip().upper()
-    if "AM" in sample_up or "PM" in sample_up:
+    zh_mer = "上午" if dt.hour < 12 else "下午"
+    zh_short_sp = f"{zh_mer} {hour12}:{dt.minute:02d}"
+    zh_short = f"{zh_mer}{hour12}:{dt.minute:02d}"
+    zh_pad_sp = f"{zh_mer} {hour12:02d}:{dt.minute:02d}"
+    zh_pad = f"{zh_mer}{hour12:02d}:{dt.minute:02d}"
+
+    jp_mer = "午前" if dt.hour < 12 else "午後"
+    jp_short = f"{jp_mer}{hour12}:{dt.minute:02d}"
+    kr_mer = "오전" if dt.hour < 12 else "오후"
+    kr_short = f"{kr_mer} {hour12}:{dt.minute:02d}"
+
+    sample = (observed_sample or "").strip()
+    sample_up = sample.upper()
+    loc_low = (locale_hint or "").strip().lower()
+
+    if "上午" in sample or "下午" in sample:
+        ordered = [zh_short_sp, zh_short, zh_pad_sp, zh_pad, h24, h12_short, h12_padded]
+    elif "午前" in sample or "午後" in sample:
+        ordered = [jp_short, h24, h12_short]
+    elif "오전" in sample or "오후" in sample:
+        ordered = [kr_short, h24, h12_short]
+    elif "AM" in sample_up or "PM" in sample_up:
         ordered = [h12_short, h12_padded, h24]
+    elif loc_low.startswith("zh"):
+        ordered = [h24, zh_short_sp, zh_short, h12_short, h12_padded]
     else:
         ordered = [h24, h12_short, h12_padded]
 

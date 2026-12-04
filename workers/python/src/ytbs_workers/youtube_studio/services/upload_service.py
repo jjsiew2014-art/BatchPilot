@@ -5,10 +5,10 @@ from __future__ import annotations
 import asyncio
 import json
 import logging
-from datetime import datetime, timezone
+from datetime import datetime, timedelta, timezone
 from pathlib import Path
 from typing import Any, Callable
-from zoneinfo import ZoneInfo
+from zoneinfo import ZoneInfo, ZoneInfoNotFoundError
 
 from pydantic import BaseModel
 
@@ -64,12 +64,25 @@ class StudioUploadOutcome(BaseModel):
     error_message: str | None = None
 
 
-def convert_utc_to_studio_local_parts(utc_rfc3339: str, tz_name: str) -> tuple[str, str]:
+def convert_utc_to_studio_local_parts(
+    utc_rfc3339: str,
+    tz_name: str,
+    *,
+    fallback_offset_minutes: int | None = None,
+) -> tuple[str, str]:
     """Convert UTC timestamp once into (YYYY-MM-DD, HH:MM) in target IANA timezone without double conversion."""
     dt = datetime.fromisoformat(utc_rfc3339.replace("Z", "+00:00"))
     if dt.tzinfo is None:
         dt = dt.replace(tzinfo=timezone.utc)
-    local_dt = dt.astimezone(ZoneInfo(tz_name))
+    target_tz: Any
+    try:
+        target_tz = ZoneInfo(tz_name)
+    except (ZoneInfoNotFoundError, KeyError, ValueError):
+        if fallback_offset_minutes is not None:
+            target_tz = timezone(timedelta(minutes=fallback_offset_minutes))
+        else:
+            raise
+    local_dt = dt.astimezone(target_tz)
     return (local_dt.strftime("%Y-%m-%d"), local_dt.strftime("%H:%M"))
 
 
@@ -208,6 +221,8 @@ class YouTubeStudioUploadService:
                     account_group=account_group,
                 )
                 page = await bm.get_or_create_page(channel_id)
+                if hasattr(bm, "ensure_page_timezone"):
+                    await bm.ensure_page_timezone(channel_id, page, tz_name)
                 _check_cancel()
 
                 # 3. Live Channel Identity Verification (navigating directly to /channel/UC... or switching via Studio menu)
@@ -520,9 +535,54 @@ class YouTubeStudioUploadService:
                 sched_date_local: str | None = None
                 sched_time_local: str | None = None
                 if visibility == "scheduled" and task.get("scheduled_publish_utc"):
+                    sched_utc_raw = str(task["scheduled_publish_utc"])
+                    effective_tz = tz_name
+                    fallback_offset_min: int | None = None
+                    if hasattr(page, "evaluate"):
+                        try:
+                            dt_utc = datetime.fromisoformat(sched_utc_raw.replace("Z", "+00:00"))
+                            if dt_utc.tzinfo is None:
+                                dt_utc = dt_utc.replace(tzinfo=timezone.utc)
+                            utc_ms = int(dt_utc.timestamp() * 1000)
+                            tz_probe = await page.evaluate(
+                                """(ms) => {
+                                    const tz = (Intl.DateTimeFormat().resolvedOptions().timeZone || '').trim();
+                                    const offsetMin = -new Date(ms).getTimezoneOffset();
+                                    return { tz, offsetMin };
+                                }""",
+                                utc_ms,
+                            )
+                            if isinstance(tz_probe, dict):
+                                page_tz = str(tz_probe.get("tz") or "").strip()
+                                raw_off = tz_probe.get("offsetMin")
+                                if isinstance(raw_off, (int, float)):
+                                    fallback_offset_min = int(raw_off)
+                                if page_tz and page_tz != tz_name:
+                                    try:
+                                        ZoneInfo(page_tz)
+                                        logger.warning(
+                                            "Browser page timezone '%s' differs from task scheduled_timezone '%s'; "
+                                            "converting UTC schedule '%s' to browser timezone '%s' so YouTube Studio publishes at the exact intended instant.",
+                                            page_tz,
+                                            tz_name,
+                                            sched_utc_raw,
+                                            page_tz,
+                                        )
+                                        effective_tz = page_tz
+                                    except (ZoneInfoNotFoundError, KeyError, ValueError):
+                                        if fallback_offset_min is not None:
+                                            logger.warning(
+                                                "Browser page timezone '%s' is not a valid ZoneInfo; falling back to observed UTC offset %+d min.",
+                                                page_tz,
+                                                fallback_offset_min,
+                                            )
+                                            effective_tz = "__offset__"
+                        except Exception:
+                            pass
                     sched_date_local, sched_time_local = convert_utc_to_studio_local_parts(
-                        str(task["scheduled_publish_utc"]),
-                        tz_name,
+                        sched_utc_raw,
+                        effective_tz,
+                        fallback_offset_minutes=fallback_offset_min,
                     )
 
                 async def _apply_visibility_and_schedule() -> None:

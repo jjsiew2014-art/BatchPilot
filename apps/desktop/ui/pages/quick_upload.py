@@ -8,8 +8,21 @@ import uuid
 from pathlib import Path
 from typing import Any
 
-from PySide6.QtCore import QDate, QEvent, QItemSelectionModel, QObject, QRect, QSize, Qt, QTime, QTimer
-from PySide6.QtGui import QColor, QImageReader, QPainter, QPalette, QPen, QPixmap, QTextCharFormat
+from PySide6.QtCore import (
+    QDate,
+    QEvent,
+    QItemSelectionModel,
+    QObject,
+    QRect,
+    QRunnable,
+    QSize,
+    Qt,
+    QThreadPool,
+    QTime,
+    QTimer,
+    Signal,
+)
+from PySide6.QtGui import QColor, QImage, QImageReader, QPainter, QPalette, QPen, QPixmap, QTextCharFormat
 from PySide6.QtWidgets import (
     QButtonGroup,
     QCalendarWidget,
@@ -81,6 +94,7 @@ _COMMON_TIMEZONES = [
     "UTC",
     "Asia/Kuala_Lumpur",
     "Asia/Singapore",
+    "Asia/Shanghai",
     "Asia/Tokyo",
     "Asia/Seoul",
     "America/New_York",
@@ -260,6 +274,65 @@ class _ScheduleDateEdit(QDateEdit):
         painter.end()
 
 
+class _ThumbBatchDecodeSignals(QObject):
+    batch_ready = Signal(int, object)  # (generation, list[tuple[str, QImage]])
+    finished = Signal(int)
+
+
+class _ThumbBatchDecodeRunnable(QRunnable):
+    """Low-priority off-thread thumbnail decoder so large folders never stutter the UI thread."""
+
+    def __init__(
+        self,
+        generation: int,
+        paths: list[str],
+        is_current_fn,
+    ) -> None:
+        super().__init__()
+        self._generation = generation
+        self._paths = paths
+        self._is_current = is_current_fn
+        self.signals = _ThumbBatchDecodeSignals()
+
+    def run(self) -> None:
+        batch: list[tuple[str, QImage]] = []
+        try:
+            for tp in self._paths:
+                if not self._is_current(self._generation):
+                    return
+                try:
+                    reader = QImageReader(tp)
+                    reader.setAutoTransform(True)
+                    sz = reader.size()
+                    if sz.isValid() and sz.width() > 0 and sz.height() > 0:
+                        scaled_sz = sz.scaled(
+                            QSize(64, 36), Qt.AspectRatioMode.KeepAspectRatioByExpanding
+                        )
+                        reader.setScaledSize(scaled_sz)
+                    img = reader.read()
+                    if not img.isNull():
+                        img = img.scaled(
+                            32,
+                            18,
+                            Qt.AspectRatioMode.KeepAspectRatioByExpanding,
+                            Qt.TransformationMode.SmoothTransformation,
+                        )
+                    batch.append((tp, img))
+                except Exception:
+                    batch.append((tp, QImage()))
+
+                if len(batch) >= 8:
+                    if not self._is_current(self._generation):
+                        return
+                    self.signals.batch_ready.emit(self._generation, batch)
+                    batch = []
+
+            if batch and self._is_current(self._generation):
+                self.signals.batch_ready.emit(self._generation, batch)
+        finally:
+            self.signals.finished.emit(self._generation)
+
+
 class QuickUploadPage(QWidget):
     """Streamlined Quick Upload V3 workstation coordinating Rust Core & Python Workers."""
 
@@ -312,6 +385,9 @@ class QuickUploadPage(QWidget):
         self._inspector_collapsed = False
         self._draft_subtitle_required = False
         self._draft_default_subtitle_language = ""
+        self._thumb_decode_gen = 0
+        self._active_thumb_runnables: set[_ThumbBatchDecodeRunnable] = set()
+        self._thumb_labels_by_path: dict[str, list[QLabel]] = {}
 
         self._build_ui()
         self.refresh()
@@ -2149,7 +2225,7 @@ class QuickUploadPage(QWidget):
         self._refresh_schedule_preview()
         self._update_sticky_review()
 
-    def scan_folder_async(self, folder_path: str | None = None, *, stability_ms: int = 200) -> None:
+    def scan_folder_async(self, folder_path: str | None = None, *, stability_ms: int = 120) -> None:
         """Scan folder on a background thread so large video folders never freeze the UI."""
         path_str = (folder_path if folder_path is not None else self.folder_path_edit.text()).strip()
         if not path_str:
@@ -3348,55 +3424,67 @@ class QuickUploadPage(QWidget):
         lay.addWidget(badge)
         return wrap
 
-    _THUMB_PIXMAP_CACHE: dict[tuple[str, int], QPixmap] = {}
+    _THUMB_PIXMAP_CACHE: dict[str, QPixmap] = {}
+    _INSP_THUMB_CACHE: dict[tuple[str, int], QPixmap] = {}
 
     @classmethod
-    def _load_small_thumb_pixmap(cls, thumb_path: str) -> QPixmap:
+    def _load_inspector_thumb_pixmap(cls, thumb_path: str) -> QPixmap:
         try:
             st = Path(thumb_path).stat()
             cache_key = (thumb_path, st.st_mtime_ns)
         except OSError:
             return QPixmap()
-        cached = cls._THUMB_PIXMAP_CACHE.get(cache_key)
+        cached = cls._INSP_THUMB_CACHE.get(cache_key)
         if cached is not None:
             return cached
         reader = QImageReader(thumb_path)
         reader.setAutoTransform(True)
         sz = reader.size()
         if sz.isValid() and sz.width() > 0 and sz.height() > 0:
-            scaled_sz = sz.scaled(QSize(64, 36), Qt.AspectRatioMode.KeepAspectRatioByExpanding)
+            scaled_sz = sz.scaled(QSize(384, 216), Qt.AspectRatioMode.KeepAspectRatio)
             reader.setScaledSize(scaled_sz)
         img = reader.read()
         pm = (
             QPixmap.fromImage(img).scaled(
-                32,
-                18,
-                Qt.AspectRatioMode.KeepAspectRatioByExpanding,
+                192,
+                108,
+                Qt.AspectRatioMode.KeepAspectRatio,
                 Qt.TransformationMode.SmoothTransformation,
             )
             if not img.isNull()
             else QPixmap()
         )
-        if len(cls._THUMB_PIXMAP_CACHE) > 256:
-            cls._THUMB_PIXMAP_CACHE.clear()
-        cls._THUMB_PIXMAP_CACHE[cache_key] = pm
+        if len(cls._INSP_THUMB_CACHE) > 64:
+            cls._INSP_THUMB_CACHE.clear()
+        cls._INSP_THUMB_CACHE[cache_key] = pm
         return pm
 
-    @classmethod
-    def _make_thumb_cell(cls, thumb_path: str | None, thumb_status: str) -> QWidget:
+    def _make_thumb_cell(
+        self,
+        thumb_path: str | None,
+        thumb_status: str,
+        pending_paths: list[str] | None = None,
+    ) -> QWidget:
         wrap = QWidget()
         lay = QHBoxLayout(wrap)
         lay.setContentsMargins(4, 2, 4, 2)
         lay.setSpacing(6)
 
-        if thumb_path and Path(thumb_path).is_file():
-            pm = cls._load_small_thumb_pixmap(thumb_path)
-            if not pm.isNull():
-                img = QLabel()
-                img.setFixedSize(32, 18)
-                img.setPixmap(pm)
-                img.setStyleSheet("border: 1px solid #343E4D; border-radius: 3px;")
+        if thumb_path:
+            img = QLabel()
+            img.setObjectName("ThumbPreviewLabel")
+            img.setFixedSize(32, 18)
+            img.setStyleSheet("border: 1px solid #343E4D; border-radius: 3px;")
+            cached = self._THUMB_PIXMAP_CACHE.get(thumb_path)
+            if cached is not None:
+                if not cached.isNull():
+                    img.setPixmap(cached)
+                    lay.addWidget(img)
+            else:
                 lay.addWidget(img)
+                self._thumb_labels_by_path.setdefault(thumb_path, []).append(img)
+                if pending_paths is not None:
+                    pending_paths.append(thumb_path)
 
         lbl = QLabel(thumb_status)
         if thumb_status == "Ambiguous":
@@ -3409,6 +3497,48 @@ class QuickUploadPage(QWidget):
             lbl.setStyleSheet("font-size: 11px; color: #758398;")
         lay.addWidget(lbl, 1)
         return wrap
+
+    def _schedule_async_thumb_decode(self, paths: list[str]) -> None:
+        unique_paths = list(dict.fromkeys(p for p in paths if p and p not in self._THUMB_PIXMAP_CACHE))
+        if not unique_paths:
+            return
+        self._thumb_decode_gen += 1
+        gen = self._thumb_decode_gen
+        runnable = _ThumbBatchDecodeRunnable(
+            gen,
+            unique_paths,
+            lambda g: g == self._thumb_decode_gen,
+        )
+        self._active_thumb_runnables.add(runnable)
+
+        def _on_batch(batch_gen: int, decoded_list: list[tuple[str, QImage]]) -> None:
+            try:
+                _ = self.isVisible()
+            except RuntimeError:
+                return
+            if batch_gen != self._thumb_decode_gen:
+                return
+            for tp, img in decoded_list:
+                pm = QPixmap.fromImage(img) if not img.isNull() else QPixmap()
+                if len(self._THUMB_PIXMAP_CACHE) > 512:
+                    self._THUMB_PIXMAP_CACHE.clear()
+                self._THUMB_PIXMAP_CACHE[tp] = pm
+                labels = self._thumb_labels_by_path.pop(tp, [])
+                for lbl in labels:
+                    try:
+                        if not pm.isNull():
+                            lbl.setPixmap(pm)
+                        else:
+                            lbl.setVisible(False)
+                    except RuntimeError:
+                        pass
+
+        def _on_done(_done_gen: int) -> None:
+            self._active_thumb_runnables.discard(runnable)
+
+        runnable.signals.batch_ready.connect(_on_batch)
+        runnable.signals.finished.connect(_on_done)
+        QThreadPool.globalInstance().start(runnable)
 
     def _refresh_batch_table(self) -> None:
         vbar = self.preview_table.verticalScrollBar()
@@ -3433,9 +3563,12 @@ class QuickUploadPage(QWidget):
 
             if not can_update_in_place:
                 # Clear existing rows & cell widgets first when row count or ordering changes
+                self._thumb_decode_gen += 1
+                self._thumb_labels_by_path.clear()
                 self.preview_table.setRowCount(0)
                 self.preview_table.setRowCount(len(self._items))
 
+            pending_thumb_paths: list[str] = []
             selected_row = -1
             for i, (raw, eff) in enumerate(zip(self._items, self._resolved_items)):
                 if raw["item_key"] == self._focused_item_key:
@@ -3517,7 +3650,9 @@ class QuickUploadPage(QWidget):
                 thumb_sig = (eff_thumb_path, eff_thumb_status)
                 existing_thumb = self.preview_table.cellWidget(i, 3) if can_update_in_place else None
                 if existing_thumb is None or existing_thumb.property("ytbs_thumb_sig") != thumb_sig:
-                    thumb_w = self._make_thumb_cell(eff_thumb_path, eff_thumb_status)
+                    thumb_w = self._make_thumb_cell(
+                        eff_thumb_path, eff_thumb_status, pending_paths=pending_thumb_paths
+                    )
                     if is_short:
                         thumb_w.setToolTip("YouTube Shorts skip custom thumbnail upload on desktop Studio.")
                     thumb_w.setProperty("ytbs_thumb_sig", thumb_sig)
@@ -3597,6 +3732,8 @@ class QuickUploadPage(QWidget):
             hbar.setValue(min(prev_h, hbar.maximum()))
             self.preview_table.setUpdatesEnabled(True)
             self._updating_ui = False
+        if pending_thumb_paths:
+            self._schedule_async_thumb_decode(pending_thumb_paths)
 
     def _toggle_item_selection(self, item_key: str, checked: bool) -> None:
         item = next((i for i in self._items if i["item_key"] == item_key), None)
@@ -3824,19 +3961,12 @@ class QuickUploadPage(QWidget):
                 bool(item.get("duplicate_in_library") or item.get("duplicate_in_folder"))
             )
 
-            # Thumbnail preview
+            # Thumbnail preview (scaled via QImageReader so 4K/8K thumbnails never freeze low-end PCs)
             tp = (item.get("thumbnail_override") or item.get("matched_thumbnail") or "").strip()
             if tp and Path(tp).is_file():
-                pm = QPixmap(tp)
+                pm = self._load_inspector_thumb_pixmap(tp)
                 if not pm.isNull():
-                    self._insp_thumb_img.setPixmap(
-                        pm.scaled(
-                            192,
-                            108,
-                            Qt.AspectRatioMode.KeepAspectRatio,
-                            Qt.TransformationMode.SmoothTransformation,
-                        )
-                    )
+                    self._insp_thumb_img.setPixmap(pm)
                 else:
                     self._insp_thumb_img.setPixmap(QPixmap())
                     self._insp_thumb_img.setText(Path(tp).name)
@@ -4411,6 +4541,11 @@ class QuickUploadPage(QWidget):
     # --- Batch Submission & Live Worker Execution ---
     def _build_submit_batch_request(self) -> tuple[QuickBatchConfig, dict[str, Any]] | None:
         cfg = self.current_config()
+        if cfg.visibility == "scheduled" and (
+            not self._schedule_preview
+            or self._schedule_preview.get("timezone") != cfg.timezone
+        ):
+            self._refresh_schedule_preview()
         ch = self._current_channel_record()
         ok, blocking, _ = validate_quick_batch(
             self._resolved_items, cfg, ch, self._schedule_preview
@@ -4446,7 +4581,7 @@ class QuickUploadPage(QWidget):
                     "subtitle_language": eff["subtitle_language"],
                     "visibility": cfg.visibility,
                     "scheduled_publish_utc": srow["utc_rfc3339"] if srow else None,
-                    "scheduled_timezone": cfg.timezone,
+                    "scheduled_timezone": str(srow.get("timezone") or cfg.timezone) if srow else cfg.timezone,
                     "scheduled_local_datetime": srow["local_datetime"] if srow else None,
                     "is_simulated": False,
                     "allow_reupload": eff["allow_reupload"],

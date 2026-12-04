@@ -326,6 +326,152 @@ pub async fn create_publication(
     Ok((view, outcome))
 }
 
+/// Records a direct/immediate publication (`public`, `unlisted`, or `private`, non-scheduled)
+/// in `scheduled_publications` with `publishing_mode = 'immediate_handoff'` so Publishing
+/// Calendar tracks every published video without applying future-slot scheduling constraints.
+#[allow(clippy::too_many_arguments)]
+pub async fn create_immediate_publication(
+    ctx: &AppContext,
+    video_id: &str,
+    channel_id: &str,
+    title: Option<&str>,
+    visibility: &str,
+    timezone: Option<&str>,
+    notes: &str,
+    allow_duplicate: bool,
+    initial_status: &str,
+) -> Result<ScheduledPublicationView, ServiceError> {
+    let video = video_repo::find_by_id(ctx.db.pool(), video_id)
+        .await?
+        .ok_or_else(|| ServiceError::NotFound(format!("Video not found: {video_id}")))?;
+    let _ch = channel_repo::get_by_id(ctx.db.pool(), channel_id)
+        .await?
+        .ok_or_else(|| ServiceError::NotFound(format!("Channel not found: {channel_id}")))?;
+
+    if !allow_duplicate
+        && repo::has_active_duplicate(ctx.db.pool(), video_id, channel_id, None).await?
+    {
+        return Err(ServiceError::Conflict(
+            "Duplicate active publication already exists for this video and channel".to_string(),
+        ));
+    }
+
+    let now_utc = Utc::now();
+    let now = now_utc.to_rfc3339();
+    let profile = repo::get_channel_profile(ctx.db.pool(), channel_id)
+        .await?
+        .unwrap_or_else(|| ChannelScheduleProfile::default_for_channel(channel_id, &now));
+
+    let tz_candidate = timezone
+        .map(str::trim)
+        .filter(|s| !s.is_empty() && *s != "CHANNEL_DEFAULT")
+        .unwrap_or(&profile.timezone);
+    let (resolved_tz, tz_parsed) = match parse_iana_timezone(tz_candidate) {
+        Ok(tz) => (tz.name().to_string(), tz),
+        Err(_) => match parse_iana_timezone(&profile.timezone) {
+            Ok(tz) => (tz.name().to_string(), tz),
+            Err(_) => ("UTC".to_string(), chrono_tz::UTC),
+        },
+    };
+    let intended_local = now_utc
+        .with_timezone(&tz_parsed)
+        .format("%Y-%m-%dT%H:%M")
+        .to_string();
+
+    let desc_opt = description_v2_repo::get_view_by_video_channel(
+        ctx.db.pool(),
+        video_id,
+        channel_id,
+    )
+    .await?;
+    let resolved_title = title
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(ToString::to_string)
+        .or_else(|| {
+            desc_opt
+                .as_ref()
+                .and_then(|d| if d.title_input.trim().is_empty() { None } else { Some(d.title_input.clone()) })
+        })
+        .unwrap_or(video.filename);
+
+    let clean_vis = match visibility.trim().to_ascii_lowercase().as_str() {
+        "public" => "public",
+        "unlisted" => "unlisted",
+        _ => "private",
+    }
+    .to_string();
+    let clean_status = match initial_status.trim().to_ascii_lowercase().as_str() {
+        "handed_off" => "handed_off",
+        "ready" => "ready",
+        "scheduled" => "scheduled",
+        _ => "execution_pending",
+    }
+    .to_string();
+
+    let pub_id = Uuid::new_v4().to_string();
+    let rec = ScheduledPublicationRecord {
+        id: pub_id.clone(),
+        video_id: video_id.to_string(),
+        channel_id: channel_id.to_string(),
+        plan_id: None,
+        rule_id: None,
+        description_id: desc_opt.as_ref().map(|d| d.id.clone()),
+        description_version_id: desc_opt
+            .as_ref()
+            .and_then(|d| d.approved_version_id.clone().or_else(|| d.current_version_id.clone())),
+        title: resolved_title,
+        visibility: clean_vis,
+        publishing_mode: "immediate_handoff".to_string(),
+        scheduled_at_utc: now.clone(),
+        timezone: resolved_tz,
+        intended_local_datetime: intended_local,
+        dst_resolution_note: None,
+        status: clean_status.clone(),
+        validation_status: "pass".to_string(),
+        is_manually_modified: false,
+        allow_duplicate_nonce: if allow_duplicate {
+            Uuid::new_v4().to_string()
+        } else {
+            String::new()
+        },
+        lock_owner: None,
+        locked_at: None,
+        last_validated_at: Some(now.clone()),
+        due_detected_at: None,
+        notes: notes.to_string(),
+        created_at: now.clone(),
+        updated_at: now.clone(),
+    };
+
+    let mut tx = ctx.db.pool().begin().await?;
+    repo::insert_publication_tx(&mut tx, &rec).await?;
+    repo::insert_log_tx(
+        &mut tx,
+        &ScheduleExecutionLogRecord {
+            id: Uuid::new_v4().to_string(),
+            publication_id: pub_id.clone(),
+            event_type: "CREATED".to_string(),
+            from_status: None,
+            to_status: Some(clean_status),
+            message: format!("Direct publication ({}) recorded for {}", rec.visibility, rec.scheduled_at_utc),
+            details_json: "{}".to_string(),
+            created_at: now,
+        },
+    )
+    .await?;
+    tx.commit().await?;
+
+    ctx.events.emit(
+        "SCHEDULE_CREATED",
+        json!({ "publication_id": pub_id, "scheduled_at_utc": rec.scheduled_at_utc }),
+    );
+
+    repo::get_publication_view(ctx.db.pool(), &pub_id)
+        .await?
+        .ok_or_else(|| ServiceError::NotFound("Publication view missing".to_string()))
+}
+
 /// Updates or moves (calendar drag-and-drop or channel transfer) a scheduled publication
 /// transactionally after recalculating UTC, running conflict detection, and validating rules.
 /// Never silently reuses a Description approved for a different channel when channel changes.
@@ -511,6 +657,35 @@ pub async fn validate_publication(
     let existing = repo::get_publication(ctx.db.pool(), id)
         .await?
         .ok_or_else(|| ServiceError::NotFound(format!("Scheduled publication not found: {id}")))?;
+
+    if existing.status == "handed_off" {
+        let now = Utc::now().to_rfc3339();
+        let mut updated = existing.clone();
+        updated.validation_status = "pass".to_string();
+        updated.last_validated_at = Some(now.clone());
+        updated.updated_at = now.clone();
+
+        let outcome = ValidationOutcome {
+            overall_status: "pass".to_string(),
+            checks: vec![],
+            conflicts: vec![],
+        };
+        let mut tx = ctx.db.pool().begin().await?;
+        repo::update_publication_tx(&mut tx, &updated).await?;
+        repo::replace_validations_tx(&mut tx, &updated.id, &outcome.checks).await?;
+        repo::replace_conflicts_tx(&mut tx, &updated.id, &outcome.conflicts).await?;
+        tx.commit().await?;
+
+        ctx.events.emit(
+            "SCHEDULE_VALIDATED",
+            json!({ "publication_id": updated.id, "validation_status": updated.validation_status }),
+        );
+        let view = repo::get_publication_view(ctx.db.pool(), &updated.id)
+            .await?
+            .ok_or_else(|| ServiceError::NotFound("Publication view missing".to_string()))?;
+        return Ok((view, outcome));
+    }
+
     let utc_dt = DateTime::parse_from_rfc3339(&existing.scheduled_at_utc)
         .map_err(|e| ServiceError::Validation(e.to_string()))?
         .with_timezone(&Utc);

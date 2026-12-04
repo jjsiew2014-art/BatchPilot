@@ -109,9 +109,267 @@ pub fn scan_directory(dir: &Path, recursive: bool) -> Result<(Vec<PathBuf>, Vec<
     Ok((videos, captions))
 }
 
-/// Best-effort optional FFprobe metadata extractor.
+/// Fast pure-Rust ISO-BMFF (`.mp4`, `.mov`, `.m4v`) header parser that reads `moov/mvhd`
+/// (duration) and `moov/trak` (`tkhd` dimensions + rotation matrix + `mdia/hdlr` == `vide`)
+/// while seeking directly over `mdat` payload bytes. Takes < 1ms and spawns zero subprocesses.
+pub fn extract_mp4_mov_metadata_fast(path: &Path) -> Option<VideoMetadata> {
+    use std::fs::File;
+    use std::io::{Read, Seek, SeekFrom};
+
+    let ext = path
+        .extension()
+        .and_then(|e| e.to_str())
+        .map(|e| e.to_ascii_lowercase())?;
+    if !matches!(ext.as_str(), "mp4" | "mov" | "m4v") {
+        return None;
+    }
+
+    let mut file = File::open(path).ok()?;
+    let file_len = file.metadata().ok()?.len();
+    if file_len < 32 {
+        return None;
+    }
+
+    // Locate top-level `moov` box by seeking over `mdat` and other boxes.
+    let mut pos: u64 = 0;
+    let mut moov_range: Option<(u64, u64)> = None;
+    let mut header = [0u8; 8];
+    for _ in 0..512 {
+        if pos + 8 > file_len {
+            break;
+        }
+        file.seek(SeekFrom::Start(pos)).ok()?;
+        file.read_exact(&mut header).ok()?;
+        let size32 = u32::from_be_bytes([header[0], header[1], header[2], header[3]]) as u64;
+        let box_type = [header[4], header[5], header[6], header[7]];
+        let (box_size, hdr_len) = if size32 == 1 {
+            if pos + 16 > file_len {
+                break;
+            }
+            let mut ext_sz = [0u8; 8];
+            file.read_exact(&mut ext_sz).ok()?;
+            let sz64 = u64::from_be_bytes(ext_sz);
+            if sz64 < 16 {
+                break;
+            }
+            (sz64, 16u64)
+        } else if size32 == 0 {
+            (file_len - pos, 8u64)
+        } else {
+            if size32 < 8 {
+                break;
+            }
+            (size32, 8u64)
+        };
+
+        let box_end = pos.saturating_add(box_size).min(file_len);
+        if &box_type == b"moov" {
+            moov_range = Some((pos + hdr_len, box_end));
+            break;
+        }
+        if box_end <= pos {
+            break;
+        }
+        pos = box_end;
+    }
+
+    let (moov_start, moov_end) = moov_range?;
+    let moov_len = moov_end.saturating_sub(moov_start);
+    // Cap in-memory `moov` read at 16 MiB so low-RAM machines never allocate excessively
+    if moov_len == 0 || moov_len > 16 * 1024 * 1024 {
+        return None;
+    }
+
+    let mut moov_buf = vec![0u8; moov_len as usize];
+    file.seek(SeekFrom::Start(moov_start)).ok()?;
+    file.read_exact(&mut moov_buf).ok()?;
+
+    fn next_box(buf: &[u8], offset: usize) -> Option<([u8; 4], usize, usize)> {
+        if offset + 8 > buf.len() {
+            return None;
+        }
+        let size32 = u32::from_be_bytes([
+            buf[offset],
+            buf[offset + 1],
+            buf[offset + 2],
+            buf[offset + 3],
+        ]) as usize;
+        let btype = [
+            buf[offset + 4],
+            buf[offset + 5],
+            buf[offset + 6],
+            buf[offset + 7],
+        ];
+        let (box_size, hdr_len) = if size32 == 1 {
+            if offset + 16 > buf.len() {
+                return None;
+            }
+            let sz64 = u64::from_be_bytes([
+                buf[offset + 8],
+                buf[offset + 9],
+                buf[offset + 10],
+                buf[offset + 11],
+                buf[offset + 12],
+                buf[offset + 13],
+                buf[offset + 14],
+                buf[offset + 15],
+            ]);
+            let sz = usize::try_from(sz64).ok()?;
+            if sz < 16 {
+                return None;
+            }
+            (sz, 16)
+        } else if size32 == 0 {
+            (buf.len() - offset, 8)
+        } else {
+            if size32 < 8 {
+                return None;
+            }
+            (size32, 8)
+        };
+        let end = offset.saturating_add(box_size).min(buf.len());
+        if end <= offset + hdr_len {
+            return Some((btype, offset + hdr_len, end));
+        }
+        Some((btype, offset + hdr_len, end))
+    }
+
+    fn read_u32_be(b: &[u8], off: usize) -> Option<u32> {
+        let s = b.get(off..off + 4)?;
+        Some(u32::from_be_bytes([s[0], s[1], s[2], s[3]]))
+    }
+
+    fn read_i32_be(b: &[u8], off: usize) -> Option<i32> {
+        let s = b.get(off..off + 4)?;
+        Some(i32::from_be_bytes([s[0], s[1], s[2], s[3]]))
+    }
+
+    fn read_u64_be(b: &[u8], off: usize) -> Option<u64> {
+        let s = b.get(off..off + 8)?;
+        Some(u64::from_be_bytes([
+            s[0], s[1], s[2], s[3], s[4], s[5], s[6], s[7],
+        ]))
+    }
+
+    let mut meta = VideoMetadata {
+        format_name: Some(ext),
+        ..Default::default()
+    };
+    let mut fallback_dims: Option<(i64, i64)> = None;
+
+    let mut cur = 0usize;
+    while let Some((btype, body_start, box_end)) = next_box(&moov_buf, cur) {
+        let body = &moov_buf[body_start..box_end];
+        if &btype == b"mvhd" && !body.is_empty() {
+            let version = body[0];
+            if version == 0 {
+                if let (Some(ts), Some(dur)) = (read_u32_be(body, 12), read_u32_be(body, 16)) {
+                    if ts > 0 && dur > 0 {
+                        meta.duration_seconds = Some(dur as f64 / ts as f64);
+                    }
+                }
+            } else if version == 1 {
+                if let (Some(ts), Some(dur)) = (read_u32_be(body, 20), read_u64_be(body, 24)) {
+                    if ts > 0 && dur > 0 {
+                        meta.duration_seconds = Some(dur as f64 / ts as f64);
+                    }
+                }
+            }
+        } else if &btype == b"trak" && meta.width.is_none() {
+            let mut tk_dims: Option<(i64, i64)> = None;
+            let mut is_video_track = false;
+            let mut tcur = 0usize;
+            while let Some((ttype, tbody_start, tend)) = next_box(body, tcur) {
+                let tbody = &body[tbody_start..tend];
+                if &ttype == b"tkhd" && !tbody.is_empty() {
+                    let version = tbody[0];
+                    let matrix_off = if version == 1 { 52 } else { 40 };
+                    let dims_off = matrix_off + 36;
+                    if let (Some(w_fp), Some(h_fp)) =
+                        (read_u32_be(tbody, dims_off), read_u32_be(tbody, dims_off + 4))
+                    {
+                        let mut w = (w_fp >> 16) as i64;
+                        let mut h = (h_fp >> 16) as i64;
+                        if w > 0 && h > 0 {
+                            // Check 90/270-degree rotation matrix (a, b, u, c, d, v, x, y, w)
+                            if let (Some(a), Some(b), Some(c), Some(d)) = (
+                                read_i32_be(tbody, matrix_off),
+                                read_i32_be(tbody, matrix_off + 4),
+                                read_i32_be(tbody, matrix_off + 12),
+                                read_i32_be(tbody, matrix_off + 16),
+                            ) {
+                                if a == 0 && d == 0 && (b != 0 || c != 0) {
+                                    std::mem::swap(&mut w, &mut h);
+                                }
+                            }
+                            tk_dims = Some((w, h));
+                        }
+                    }
+                } else if &ttype == b"mdia" {
+                    let mut mcur = 0usize;
+                    while let Some((mtype, mbody_start, mend)) = next_box(tbody, mcur) {
+                        if &mtype == b"hdlr" {
+                            let mbody = &tbody[mbody_start..mend];
+                            if mbody.len() >= 12 && &mbody[8..12] == b"vide" {
+                                is_video_track = true;
+                            }
+                            break;
+                        }
+                        if mend <= mcur {
+                            break;
+                        }
+                        mcur = mend;
+                    }
+                }
+                if tend <= tcur {
+                    break;
+                }
+                tcur = tend;
+            }
+            if let Some((w, h)) = tk_dims {
+                if is_video_track {
+                    meta.width = Some(w);
+                    meta.height = Some(h);
+                } else if fallback_dims.is_none() {
+                    fallback_dims = Some((w, h));
+                }
+            }
+        }
+        if box_end <= cur {
+            break;
+        }
+        cur = box_end;
+    }
+
+    if meta.width.is_none() {
+        if let Some((w, h)) = fallback_dims {
+            meta.width = Some(w);
+            meta.height = Some(h);
+        }
+    }
+
+    if meta.duration_seconds.is_some() && meta.width.is_some() && meta.height.is_some() {
+        Some(meta)
+    } else {
+        None
+    }
+}
+
+/// Best-effort optional video metadata extractor.
+/// Uses the fast pure-Rust MP4/MOV header parser first (<1ms, zero subprocesses) and only falls
+/// back to `ffprobe` for other containers (`.mkv`, `.webm`, `.avi`) or incomplete headers.
 /// Never fails video import if `ffprobe` is absent, errors out, or receives a synthetic test file.
 pub fn extract_video_metadata_optional(path: &Path) -> VideoMetadata {
+    // Skip tiny placeholder files (< 256 bytes cannot hold a valid media container)
+    if std::fs::metadata(path).map(|m| m.len()).unwrap_or(0) < 256 {
+        return VideoMetadata::default();
+    }
+
+    // Fast path: pure-Rust MP4/MOV container header parse (no ffprobe process spawn!)
+    if let Some(fast_meta) = extract_mp4_mov_metadata_fast(path) {
+        return fast_meta;
+    }
+
     static FFPROBE_AVAILABLE: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
     let available = *FFPROBE_AVAILABLE.get_or_init(|| {
         let mut cmd = Command::new("ffprobe");
@@ -128,10 +386,6 @@ pub fn extract_video_metadata_optional(path: &Path) -> VideoMetadata {
     if !available {
         return VideoMetadata::default();
     }
-    // Skip spawning ffprobe on tiny placeholder files (< 256 bytes cannot hold a valid media container)
-    if std::fs::metadata(path).map(|m| m.len()).unwrap_or(0) < 256 {
-        return VideoMetadata::default();
-    }
 
     let mut probe_cmd = Command::new("ffprobe");
     probe_cmd
@@ -140,8 +394,14 @@ pub fn extract_video_metadata_optional(path: &Path) -> VideoMetadata {
             "quiet",
             "-print_format",
             "json",
-            "-show_format",
-            "-show_streams",
+            "-select_streams",
+            "v:0",
+            "-show_entries",
+            "stream=codec_type,width,height:format=duration,format_name",
+            "-probesize",
+            "500000",
+            "-analyzeduration",
+            "500000",
         ])
         .arg(path);
     #[cfg(windows)]
@@ -385,5 +645,66 @@ mod tests {
         bin.write_all(&[0x00, 0xFF, 0x80, 0x00, 0xFE]).unwrap();
         let parsed_bin = parse_caption_file(bin.path());
         assert!(parsed_bin.is_invalid);
+    }
+
+    fn mp4_box(btype: &[u8; 4], payload: &[u8]) -> Vec<u8> {
+        let len = (8 + payload.len()) as u32;
+        let mut out = Vec::with_capacity(len as usize);
+        out.extend_from_slice(&len.to_be_bytes());
+        out.extend_from_slice(btype);
+        out.extend_from_slice(payload);
+        out
+    }
+
+    #[test]
+    fn fast_mp4_parser_reads_duration_dimensions_and_rotation_skipping_mdat() {
+        let dir = tempfile::TempDir::new().unwrap();
+        let mp4_path = dir.path().join("short_rotated.mp4");
+
+        // ftyp + 64 KiB mdat + moov(mvhd + trak(tkhd rotated 90 deg + mdia(hdlr vide)))
+        let ftyp = mp4_box(b"ftyp", b"isom\x00\x00\x02\x00isommp41");
+        let mdat = mp4_box(b"mdat", &vec![0u8; 65536]);
+
+        // mvhd v0: version(1)+flags(3)+creation(4)+mod(4)+timescale(4=1000)+duration(4=45000 => 45.0s)
+        let mut mvhd_body = vec![0u8; 100];
+        mvhd_body[12..16].copy_from_slice(&1000u32.to_be_bytes());
+        mvhd_body[16..20].copy_from_slice(&45000u32.to_be_bytes());
+        let mvhd = mp4_box(b"mvhd", &mvhd_body);
+
+        // tkhd v0: matrix at offset 40 (90 deg rotation: a=0, b=0x00010000, c=-0x00010000, d=0),
+        // raw width=1920, height=1080 -> rotated should be 1080x1920!
+        let mut tkhd_body = vec![0u8; 84];
+        tkhd_body[40..44].copy_from_slice(&0i32.to_be_bytes()); // a
+        tkhd_body[44..48].copy_from_slice(&0x0001_0000i32.to_be_bytes()); // b
+        tkhd_body[52..56].copy_from_slice(&(-0x0001_0000i32).to_be_bytes()); // c
+        tkhd_body[56..60].copy_from_slice(&0i32.to_be_bytes()); // d
+        tkhd_body[76..80].copy_from_slice(&(1920u32 << 16).to_be_bytes());
+        tkhd_body[80..84].copy_from_slice(&(1080u32 << 16).to_be_bytes());
+        let tkhd = mp4_box(b"tkhd", &tkhd_body);
+
+        let mut hdlr_body = vec![0u8; 24];
+        hdlr_body[8..12].copy_from_slice(b"vide");
+        let mdia = mp4_box(b"mdia", &mp4_box(b"hdlr", &hdlr_body));
+
+        let mut trak_payload = Vec::new();
+        trak_payload.extend_from_slice(&tkhd);
+        trak_payload.extend_from_slice(&mdia);
+        let trak = mp4_box(b"trak", &trak_payload);
+
+        let mut moov_payload = Vec::new();
+        moov_payload.extend_from_slice(&mvhd);
+        moov_payload.extend_from_slice(&trak);
+        let moov = mp4_box(b"moov", &moov_payload);
+
+        let mut file_bytes = Vec::new();
+        file_bytes.extend_from_slice(&ftyp);
+        file_bytes.extend_from_slice(&mdat);
+        file_bytes.extend_from_slice(&moov);
+        std::fs::write(&mp4_path, &file_bytes).unwrap();
+
+        let meta = extract_mp4_mov_metadata_fast(&mp4_path).expect("should parse MP4 fast");
+        assert_eq!(meta.duration_seconds, Some(45.0));
+        assert_eq!(meta.width, Some(1080));
+        assert_eq!(meta.height, Some(1920));
     }
 }

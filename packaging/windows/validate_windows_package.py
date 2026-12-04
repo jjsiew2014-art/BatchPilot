@@ -1,7 +1,7 @@
 """Automated validation of the packaged Windows release & installer (Milestone 12).
 
 Tests:
-1. Fresh silent install of YTBatchStudio-1.0.0-win64-setup-UNSIGNED.exe
+1. Fresh silent install of YTBatchStudio-1.0.2-win64-setup-UNSIGNED.exe
 2. Installed Rust Core binary (`bin/ytbs-core.exe`) startup, IPC, channel persistence & DB integrity
 3. Packaged frozen desktop (`YTBatchStudio.exe`) headless startup smoke launch without import/crash errors
 4. In-place upgrade preserving existing SQLite user data
@@ -35,7 +35,7 @@ from services import CoreClient  # noqa: E402
 
 def main() -> int:
     dist_dir = REPO_ROOT / "dist" / "windows"
-    setup_exe = dist_dir / "YTBatchStudio-1.0.0-win64-setup-UNSIGNED.exe"
+    setup_exe = dist_dir / "YTBatchStudio-1.0.2-win64-setup-UNSIGNED.exe"
     if not setup_exe.is_file():
         raise FileNotFoundError(f"Packaged setup executable not found: {setup_exe}")
 
@@ -70,7 +70,7 @@ def main() -> int:
         assert core_exe.is_file(), f"Missing {core_exe}"
         assert uninstall_exe.is_file(), f"Missing {uninstall_exe}"
         manifest = json.loads(manifest_path.read_text(encoding="utf-8"))
-        assert manifest["version"] == "1.0.0"
+        assert manifest["version"] == "1.0.2"
         assert manifest["upgraded"] is False
         steps["fresh_silent_install"] = "PASS"
 
@@ -84,7 +84,7 @@ def main() -> int:
         try:
             assert core.call("PING", {})["pong"] is True
             info = core.call("GET_SYSTEM_INFO", {})
-            assert info["app_version"] == "1.0.0"
+            assert info["app_version"] == "1.0.2"
             assert info["db_migration_version"] >= 13
             ch = core.call("CREATE_CHANNEL", {"name": "Packaged Smoke Channel"})
             assert core.call("CHECK_DATABASE_INTEGRITY", {})["integrity_ok"] is True

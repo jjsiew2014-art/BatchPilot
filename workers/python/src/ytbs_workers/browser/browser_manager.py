@@ -251,6 +251,7 @@ class BrowserSessionInfo(BaseModel):
     browser_version: str = ""
     playwright_version: str = ""
     browser_channel: str = "chromium"
+    timezone_id: str | None = None
 
 
 class NativeLoginResult(BaseModel):
@@ -715,9 +716,25 @@ class BrowserManager:
         )
         resolved.mkdir(parents=True, exist_ok=True)
 
+        req_tz = (timezone_id or "").strip()
         async with self._lock_for_channel(channel_id):
             if channel_id in self._contexts:
-                return self._sessions[channel_id]
+                existing_sess = self._sessions.get(channel_id)
+                if req_tz and existing_sess is not None and (existing_sess.timezone_id or "").strip() != req_tz:
+                    logger.info(
+                        "Reopening browser context for channel %s due to timezone change (%s -> %s)",
+                        channel_id,
+                        existing_sess.timezone_id,
+                        req_tz,
+                    )
+                    ctx_to_close = self._contexts[channel_id]
+                    shared_cids = [
+                        cid for cid, c in list(self._contexts.items()) if c is ctx_to_close
+                    ]
+                    for cid in shared_cids:
+                        await self.close_channel_context(cid)
+                else:
+                    return self._sessions[channel_id]
 
             # If another channel in the same shared Google account group already has this exact profile open,
             # reuse that live persistent Chromium context directly instead of hitting SingletonLock!
@@ -729,6 +746,19 @@ class BrowserManager:
                     and (account_group or "").strip()
                 ):
                     shared_ctx = self._contexts[other_cid]
+                    if req_tz and (other_sess.timezone_id or "").strip() != req_tz:
+                        logger.info(
+                            "Reopening shared browser context for channel %s due to timezone change (%s -> %s)",
+                            channel_id,
+                            other_sess.timezone_id,
+                            req_tz,
+                        )
+                        shared_cids = [
+                            cid for cid, c in list(self._contexts.items()) if c is shared_ctx
+                        ]
+                        for cid in shared_cids:
+                            await self.close_channel_context(cid)
+                        break
                     info = BrowserSessionInfo(
                         channel_id=channel_id,
                         profile_dir=str(resolved),
@@ -738,6 +768,7 @@ class BrowserManager:
                         browser_version=other_sess.browser_version,
                         playwright_version=other_sess.playwright_version,
                         browser_channel=other_sess.browser_channel,
+                        timezone_id=other_sess.timezone_id,
                     )
                     self._contexts[channel_id] = shared_ctx
                     self._sessions[channel_id] = info
@@ -896,6 +927,7 @@ class BrowserManager:
                 browser_version=browser_ver or engine_channel,
                 playwright_version=get_playwright_version(),
                 browser_channel=engine_channel,
+                timezone_id=timezone_id,
             )
             self._contexts[channel_id] = context
             self._sessions[channel_id] = info
@@ -999,6 +1031,81 @@ class BrowserManager:
         page = pages[0] if pages else await context.new_page()
         await self._enforce_page_light_mode(context, page)
         return page
+
+    async def ensure_page_timezone(
+        self,
+        channel_id: str,
+        page: Any,
+        timezone_id: str,
+    ) -> str:
+        """Verify and, if needed, override the live page's IANA timezone via CDP.
+
+        Essential when reusing an already-open persistent Chromium context across
+        tasks or channels whose `scheduled_timezone` differs from the initial launch.
+        """
+        target_tz = (timezone_id or "").strip()
+        observed_tz = ""
+        if hasattr(page, "evaluate"):
+            try:
+                observed_tz = str(
+                    await page.evaluate(
+                        "() => Intl.DateTimeFormat().resolvedOptions().timeZone || ''"
+                    )
+                    or ""
+                ).strip()
+            except Exception:
+                observed_tz = ""
+
+        if not target_tz:
+            return observed_tz
+
+        if observed_tz != target_tz:
+            context = self._contexts.get(channel_id)
+            if context is not None and hasattr(context, "new_cdp_session"):
+                cdp = None
+                try:
+                    cdp = await context.new_cdp_session(page)
+                    await cdp.send(
+                        "Emulation.setTimezoneOverride",
+                        {"timezoneId": target_tz},
+                    )
+                except Exception as exc:
+                    if "already in effect" in str(exc).lower():
+                        logger.debug(
+                            "Timezone override already active on page for channel %s (%s): %s",
+                            channel_id,
+                            target_tz,
+                            exc,
+                        )
+                    else:
+                        logger.warning(
+                            "Could not override browser timezone to '%s' for channel %s: %s",
+                            target_tz,
+                            channel_id,
+                            exc,
+                        )
+                finally:
+                    if cdp is not None:
+                        try:
+                            await cdp.detach()
+                        except Exception:
+                            pass
+
+            if hasattr(page, "evaluate"):
+                try:
+                    observed_tz = str(
+                        await page.evaluate(
+                            "() => Intl.DateTimeFormat().resolvedOptions().timeZone || ''"
+                        )
+                        or ""
+                    ).strip()
+                except Exception:
+                    pass
+
+        sess = self._sessions.get(channel_id)
+        if sess is not None:
+            sess.timezone_id = observed_tz or target_tz
+        return observed_tz or target_tz
 
     async def capture_diagnostic_screenshot(
         self,

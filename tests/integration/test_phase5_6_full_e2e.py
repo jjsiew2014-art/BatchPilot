@@ -100,7 +100,7 @@ def test_phase5_6_full_end_to_end_acceptance(qtbot, tmp_path: Path) -> None:
             ping = core.call("PING", {})
             assert ping["pong"] is True
             sys_info = core.call("GET_SYSTEM_INFO", {})
-            assert sys_info["app_version"] == "1.0.0"
+            assert sys_info["app_version"] == "1.0.1"
             assert sys_info["db_migration_version"] == 13
             integ = core.call("CHECK_DATABASE_INTEGRITY", {})
             assert integ["integrity_ok"] is True

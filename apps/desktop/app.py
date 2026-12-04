@@ -10,7 +10,7 @@ from PySide6.QtWidgets import QApplication
 
 from bootstrap import configure_logging, resolve_app_data_dir
 from services import CoreClient, EventListener, WorkerManager
-from ui.components import load_app_icon, resolve_app_icon_path
+from ui.components import load_app_icon, resolve_app_ico_path, resolve_app_icon_path
 from ui.main_window import MainWindow
 from ui.styles.theme_manager import apply_theme, load_dark_stylesheet
 from ytbs_workers.notifications import (
@@ -39,14 +39,16 @@ def create_application(
     if sys.platform.startswith("win"):
         try:
             import ctypes
+            from ctypes import wintypes
 
-            ctypes.windll.shell32.SetCurrentProcessExplicitAppUserModelID(
-                WINDOWS_APP_USER_MODEL_ID
-            )
+            set_aumid = ctypes.windll.shell32.SetCurrentProcessExplicitAppUserModelID
+            set_aumid.argtypes = [wintypes.LPCWSTR]
+            set_aumid.restype = ctypes.c_long
+            set_aumid(WINDOWS_APP_USER_MODEL_ID)
             ensure_windows_aumid_registered(
                 WINDOWS_APP_USER_MODEL_ID,
                 APP_DISPLAY_NAME,
-                resolve_app_icon_path(),
+                resolve_app_ico_path() or resolve_app_icon_path(),
             )
         except Exception:
             pass

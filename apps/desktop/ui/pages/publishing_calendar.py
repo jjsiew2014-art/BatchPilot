@@ -39,11 +39,13 @@ MIME_PUB_TYPE = "application/x-ytbs-publication"
 
 
 def _status_accent(status: str, val_status: str) -> str:
+    if status == "handed_off":
+        return "#38C998"
     if val_status == "blocked" or status in ("requires_attention", "execution_failed"):
         return "#F16D75"
     if val_status == "warning" or status == "paused":
         return "#F0AD55"
-    if status in ("ready", "handed_off"):
+    if status == "ready":
         return "#38C998"
     if status == "execution_pending":
         return "#60A5FA"
@@ -1138,9 +1140,11 @@ class PublishingCalendarPage(QWidget):
             )
             ds = str(p.get("description_status", "not_generated"))
             self.list_table.setCellWidget(r, 4, self._wrap_badge(ds.replace("_", " ").title(), ds))
-            vs = str(p.get("validation_status", "warning"))
-            self.list_table.setCellWidget(r, 5, self._wrap_badge(vs.upper(), vs))
             st = str(p.get("status", "scheduled"))
+            vs = str(p.get("validation_status", "warning"))
+            if st == "handed_off" and vs == "warning":
+                vs = "pass"
+            self.list_table.setCellWidget(r, 5, self._wrap_badge(vs.upper(), vs))
             self.list_table.setCellWidget(r, 6, self._wrap_badge(st.replace("_", " ").title(), st))
 
     @staticmethod
@@ -1197,10 +1201,18 @@ class PublishingCalendarPage(QWidget):
         )
         st = str(pub.get("status", "scheduled"))
         vs = str(pub.get("validation_status", "warning"))
+        if st == "handed_off" and vs == "warning":
+            vs = "pass"
         self.det_status_badge.set_status(st.replace("_", " ").title(), st)
         self.det_val_badge.set_status(f"Val: {vs.upper()}", vs)
         self.det_issues.setStyleSheet("font-size: 11px; color: #8B95A5;")
         self.det_issues.setText("Checking validation & conflicts...")
+
+        if st == "handed_off":
+            self.det_issues.setStyleSheet("font-size: 11px; color: #38C998;")
+            self.det_issues.setText("Uploaded / handed off to YouTube Studio.")
+            self.btn_resolve.setEnabled(False)
+            return
 
         self._core.call_async(
             "DETECT_SCHEDULE_CONFLICTS",
@@ -1213,10 +1225,12 @@ class PublishingCalendarPage(QWidget):
         checks = list(res.get("validations") or [])
         lines = []
         for c in conflicts:
-            lines.append(f"[{c.get('severity', '').upper()}] {c.get('message', '')}")
+            sev = str(c.get("severity") or "").upper()
+            lines.append(f"[{sev}] {c.get('message', '')}")
         for ck in checks:
-            if ck.get("severity") in ("warning", "blocked"):
-                msg = f"[{ck.get('severity', '').upper()}] {ck.get('message', '')}"
+            sev_low = str(ck.get("severity") or "").lower()
+            if sev_low in ("warning", "blocked"):
+                msg = f"[{sev_low.upper()}] {ck.get('message', '')}"
                 if msg not in lines:
                     lines.append(msg)
         if lines:

@@ -151,7 +151,7 @@ def test_phase5_desktop_ui_all_14_pages_recovery_watch_history_reports_settings(
         assert not hasattr(win.sidebar, "_conn_label")
         sidebar_texts = [lbl.text() for lbl in win.sidebar.findChildren(QLabel)]
         assert "BatchPilot" in sidebar_texts
-        assert "v1.0.0" in sidebar_texts
+        assert "v1.0.1" in sidebar_texts
         assert all(
             "Rust Core Connected" not in txt
             and "YT Batch Studio" not in txt
@@ -179,7 +179,7 @@ def test_phase5_desktop_ui_all_14_pages_recovery_watch_history_reports_settings(
 
         # Verify redesigned Settings cards: About, System Notifications (trimmed), General (Appearance + Language), removed Export/AI defaults
         assert set_page._about_title_label.text() == "BatchPilot"
-        assert set_page._about_version_label.text() == "v1.0.0"
+        assert set_page._about_version_label.text() == "v1.0.1"
         assert set_page._about_tagline_label.text() == "Take Control of your every upload."
         assert set_page._about_author_label.text() == "Developed by jjsiew-2014-art"
         assert not hasattr(set_page, "_ai_provider")
@@ -216,7 +216,7 @@ def test_phase5_desktop_ui_all_14_pages_recovery_watch_history_reports_settings(
         win._on_core_reconnected()
         assert set_page._core_status_label.text() == "Rust Core Connected"
 
-        qtbot.waitUntil(lambda: "App Version: 1.0.0" in set_page._sys_info_label.text(), timeout=5000)
+        qtbot.waitUntil(lambda: "App Version: 1.0.1" in set_page._sys_info_label.text(), timeout=5000)
         set_page.set_section("diagnostics")
         qtbot.waitUntil(lambda: "Schema" in set_page._diag_sys_label.text(), timeout=5000)
         set_page.set_section("general")

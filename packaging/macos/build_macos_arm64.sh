@@ -1,12 +1,12 @@
 #!/usr/bin/env bash
-# macOS Apple Silicon (ARM64) Production Build Script for YT Batch Studio 1.0.0
+# macOS Apple Silicon (ARM64) Production Build Script for YT Batch Studio 1.0.2
 # Must be executed natively on macOS (arm64) with Xcode Command Line Tools, Rustup target aarch64-apple-darwin,
 # and the project Python virtual environment containing PySide6, Playwright, and PyInstaller.
 set -euo pipefail
 
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 REPO_ROOT="$(cd "${SCRIPT_DIR}/../.." && pwd)"
-VERSION="1.0.0"
+VERSION="1.0.2"
 DIST_DIR="${REPO_ROOT}/dist/macos-arm64"
 BUILD_DIR="${REPO_ROOT}/build/macos-arm64"
 PYTHON_BIN="${YTBS_PYTHON_BIN:-python3}"

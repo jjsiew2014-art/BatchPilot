@@ -198,6 +198,9 @@ class MainWindow(QMainWindow):
         super().showEvent(event)
         if not self._win_taskbar_icon_applied:
             self._win_taskbar_icon_applied = True
+            wh = self.windowHandle()
+            if wh is not None and not self.windowIcon().isNull():
+                wh.setIcon(self.windowIcon())
             apply_windows_taskbar_icon(self)
 
     def closeEvent(self, event) -> None:  # noqa: N802

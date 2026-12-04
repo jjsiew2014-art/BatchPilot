@@ -1054,21 +1054,74 @@ pub async fn update_upload_stage(
 
     // Sync back to linked Phase 3 scheduled_publication if terminal/attention
     if let Some(ref pub_id) = task.scheduled_publication_id {
-        let sched_target = match to {
-            UploadStage::Completed => Some("handed_off"),
-            UploadStage::Failed => Some("execution_failed"),
-            UploadStage::RequiresAttention => Some("requires_attention"),
-            _ => None,
-        };
-        if let Some(st) = sched_target {
-            let _ = sqlx::query(
-                "UPDATE scheduled_publications SET status = ?, updated_at = ? WHERE id = ?",
-            )
-            .bind(st)
-            .bind(&now)
-            .bind(pub_id)
-            .execute(ctx.db.pool())
-            .await;
+        if to == UploadStage::Completed {
+            if let Ok(Some(pub_rec)) = crate::scheduler::repo::get_publication(ctx.db.pool(), pub_id).await {
+                if pub_rec.publishing_mode == "immediate_handoff" {
+                    let now_utc = Utc::now();
+                    let tz = crate::scheduler::timezone::parse_iana_timezone(&pub_rec.timezone)
+                        .unwrap_or(chrono_tz::UTC);
+                    let local_dt = now_utc.with_timezone(&tz).format("%Y-%m-%dT%H:%M").to_string();
+                    let _ = sqlx::query(
+                        "UPDATE scheduled_publications
+                         SET status = 'handed_off',
+                             validation_status = 'pass',
+                             scheduled_at_utc = ?,
+                             intended_local_datetime = ?,
+                             updated_at = ?
+                         WHERE id = ?",
+                    )
+                    .bind(&now)
+                    .bind(&local_dt)
+                    .bind(&now)
+                    .bind(pub_id)
+                    .execute(ctx.db.pool())
+                    .await;
+                } else {
+                    let _ = sqlx::query(
+                        "UPDATE scheduled_publications
+                         SET status = 'handed_off', validation_status = 'pass', updated_at = ?
+                         WHERE id = ?",
+                    )
+                    .bind(&now)
+                    .bind(pub_id)
+                    .execute(ctx.db.pool())
+                    .await;
+                }
+            } else {
+                let _ = sqlx::query(
+                    "UPDATE scheduled_publications
+                     SET status = 'handed_off', validation_status = 'pass', updated_at = ?
+                     WHERE id = ?",
+                )
+                .bind(&now)
+                .bind(pub_id)
+                .execute(ctx.db.pool())
+                .await;
+            }
+            let _ = sqlx::query("DELETE FROM schedule_conflicts WHERE publication_id = ?")
+                .bind(pub_id)
+                .execute(ctx.db.pool())
+                .await;
+            let _ = sqlx::query("DELETE FROM schedule_validation_results WHERE publication_id = ?")
+                .bind(pub_id)
+                .execute(ctx.db.pool())
+                .await;
+        } else {
+            let sched_target = match to {
+                UploadStage::Failed => Some("execution_failed"),
+                UploadStage::RequiresAttention => Some("requires_attention"),
+                _ => None,
+            };
+            if let Some(st) = sched_target {
+                let _ = sqlx::query(
+                    "UPDATE scheduled_publications SET status = ?, updated_at = ? WHERE id = ?",
+                )
+                .bind(st)
+                .bind(&now)
+                .bind(pub_id)
+                .execute(ctx.db.pool())
+                .await;
+            }
         }
     }
 
@@ -1186,6 +1239,36 @@ pub async fn record_upload_verification(
     .bind(&task.id)
     .execute(ctx.db.pool())
     .await?;
+
+    // Ensure direct-publish tasks (public/unlisted/private created outside Quick Upload)
+    // are also recorded in Publishing Calendar once verified.
+    if v_status == VerificationStatus::Verified
+        && task.scheduled_publication_id.is_none()
+        && task.visibility != "scheduled"
+    {
+        if let Ok(pub_view) = crate::scheduler::service::create_immediate_publication(
+            ctx,
+            &task.video_id,
+            &task.channel_id,
+            Some(&task.title),
+            &task.visibility,
+            Some(&task.scheduled_timezone),
+            "Direct publish via Upload Task",
+            true,
+            "handed_off",
+        )
+        .await
+        {
+            let _ = sqlx::query(
+                "UPDATE upload_tasks SET scheduled_publication_id = ?, updated_at = ? WHERE id = ?",
+            )
+            .bind(&pub_view.id)
+            .bind(&now)
+            .bind(&task.id)
+            .execute(ctx.db.pool())
+            .await;
+        }
+    }
 
     let target_stage = match v_status {
         VerificationStatus::Verified => "completed",

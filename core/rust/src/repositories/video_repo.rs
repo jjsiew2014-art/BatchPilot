@@ -51,6 +51,45 @@ pub async fn find_by_sha256(
         .await
 }
 
+/// Lightweight projection for fast batch duplicate & metadata lookup during folder scans.
+#[derive(Debug, Clone, sqlx::FromRow)]
+pub struct VideoDuplicateCandidate {
+    pub id: String,
+    pub file_path: String,
+    pub file_size: i64,
+    pub sha256: String,
+    pub duration_seconds: Option<f64>,
+    pub width: Option<i64>,
+    pub height: Option<i64>,
+}
+
+/// Fetch existing library videos matching any of the provided byte sizes in batched queries.
+/// Allows Quick Upload scanning to skip SHA-256 hashing for videos whose size has no possible match.
+pub async fn find_duplicate_candidates_by_sizes(
+    pool: &SqlitePool,
+    sizes: &[i64],
+) -> Result<Vec<VideoDuplicateCandidate>, sqlx::Error> {
+    if sizes.is_empty() {
+        return Ok(Vec::new());
+    }
+    let mut results = Vec::new();
+    // Chunk below SQLite's 999 bind parameter limit
+    for chunk in sizes.chunks(500) {
+        let placeholders = vec!["?"; chunk.len()].join(", ");
+        let sql = format!(
+            "SELECT id, file_path, file_size, sha256, duration_seconds, width, height \
+             FROM videos WHERE file_size IN ({placeholders})"
+        );
+        let mut q = sqlx::query_as::<_, VideoDuplicateCandidate>(&sql);
+        for &sz in chunk {
+            q = q.bind(sz);
+        }
+        let mut batch = q.fetch_all(pool).await?;
+        results.append(&mut batch);
+    }
+    Ok(results)
+}
+
 pub async fn find_by_id(
     pool: &SqlitePool,
     id: &str,

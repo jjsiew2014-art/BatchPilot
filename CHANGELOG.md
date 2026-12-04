@@ -1,5 +1,38 @@
 # Changelog
 
+## [1.0.2] — Build 102 (Schedule Sync, Post-Schedule "Got it" Modal, Direct Publish Calendar Tracking & Taskbar Icon Fixes)
+
+### Fixed
+- **Schedule Date/Time & Browser Timezone Sync (`video_details_page.py`, `selectors.py`, `browser_manager.py`, `upload_service.py`, `quick_upload.py`):**
+  - Removed `#datepicker-trigger` from `STUDIO_SELECTORS["schedule_date_input"]` and waited for `ytcp-date-picker input` to become visible before filling, preventing premature target mismatch.
+  - Added multi-locale date/time parsing & formatting (English, CJK `YYYY年M月D日`, `上午/下午`, `YYYY/M/D`, `DD.MM.YYYY`, `DD/MM/YYYY` vs `MM/DD/YYYY`), direct 15-minute time dropdown item selection, and strict readback verification.
+  - Reopened reused browser contexts when `timezone_id` changes and probed live page `Intl.DateTimeFormat().resolvedOptions().timeZone` before scheduling so YouTube Studio receives the exact intended wall-clock time. Added `Asia/Shanghai` to Quick Upload's common timezone list.
+- **Post-Schedule `"We're still checking your content"` (`Got it`) Blocking Modal (`video_details_page.py`, `base_page.py`, `studio_home_page.py`):**
+  - Automatically detects and clicks **`Got it`** (`知道了` / `我知道了` / `了解`) when YouTube Studio displays `"We're still checking your content"` over `ytcp-uploads-dialog` during HD processing/checks, without ever pressing `Escape` or short-circuiting prematurely, allowing batch uploads to proceed uninterrupted.
+- **Direct Publish (`public` / `unlisted` / `private`) Recording in Publishing Calendar (`scheduler/service.rs`, `quick_upload/service.rs`, `upload/service.rs`):**
+  - Recorded non-scheduled direct-publish uploads in `scheduled_publications` (`publishing_mode = 'immediate_handoff'`) so `public`, `unlisted`, and `private` uploads appear in Publishing Calendar and transition cleanly to `handed_off` upon completion.
+- **Windows 64-bit Taskbar Icon Display (`app_icon.py`, `app.py`, `main_window.py`):**
+  - Declared explicit 64-bit `ctypes.wintypes` (`HWND`, `HANDLE`, `WPARAM`, `LPARAM`) signatures for `LoadImageW`, `SendMessageW`, and `SetClassLongPtrW`, bound both `WM_SETICON` and `GCLP_HICON`/`GCLP_HICONSM` class icons, added `QIcon.availableSizes()` PNG fallback, and registered `.ico` in Windows `AppUserModelId`.
+- **Batch Launcher Path Resolution (`apps/desktop/main.py`):**
+  - Added `workers/python/src` directly to `sys.path` on source launches so `launch_yt_batch_studio.bat` works reliably even if the workspace directory is moved or renamed.
+
+## [1.0.1] — Build 101 (Quick Upload Scan Optimization & Publishing Calendar Fixes)
+
+### Improved
+- **Quick Upload Folder Scanning (`core/rust/src/quick_upload/scanner.rs`, `file_scanner/mod.rs`, `video_repo.rs`):**
+  - Added size-grouped lazy SHA-256 hashing and 128 KiB head/tail quick fingerprinting so unique-sized videos skip full-file hashing during folder scan.
+  - Added a pure-Rust MP4/MOV header parser (`extract_mp4_mov_metadata_fast`) that skips `mdat` and extracts duration, resolution, and rotation matrix in `< 1 ms` without spawning `ffprobe.exe` per video.
+  - Added bounded in-memory scan caching, single-root canonicalization, and low-CPU/HDD-friendly worker concurrency (`clamp(cpus / 2, 1, 3)`).
+- **Low-Spec PC UI Responsiveness (`apps/desktop/ui/pages/quick_upload.py`, `quick_upload_helpers.py`):**
+  - Moved table thumbnail decoding to a background `_ThumbBatchDecodeRunnable` (8 thumbnails per batch) with generation cancellation and scaled `QImageReader` decoding in the Inspector.
+  - Cached parsed SRT text per item to eliminate redundant disk reads during UI refreshes.
+
+### Fixed
+- **Publishing Calendar Completed Status & Warning Display (`apps/desktop/ui/pages/publishing_calendar.py`, `core/rust/src/scheduler/`, `upload/service.rs`):**
+  - Prioritized `handed_off` (completed upload) status to render green (`#38C998`) in calendar cards and list badges instead of being overridden by pre-upload `warning` status.
+  - Fixed case-sensitive severity filtering (`"WARNING"` / `"BLOCKED"`) in `_render_selected_issues` so validation messages display properly in the details pane.
+  - Eliminated false `CAPTION_MISSING` warnings when an approved per-channel description already exists, and synced `validation_status = 'pass'` upon upload completion (`handed_off`).
+
 ## [1.0.0] — Build 100 (Phases 5 & 6: Reporting, Recovery, Automation, Testing & Release Packaging)
 
 ### Added

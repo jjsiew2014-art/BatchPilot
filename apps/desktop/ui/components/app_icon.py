@@ -46,7 +46,7 @@ _WIN_HICONS: tuple[int, int] | None = None
 
 
 def apply_windows_taskbar_icon(widget: object) -> None:
-    """Explicitly bind native Win32 BIG/SMALL HICONs to a window's HWND for the taskbar."""
+    """Explicitly bind native Win32 BIG/SMALL HICONs to a window's HWND and class for the taskbar."""
     if not sys.platform.startswith("win"):
         return
     ico_path = resolve_app_ico_path()
@@ -54,6 +54,7 @@ def apply_windows_taskbar_icon(widget: object) -> None:
         return
     try:
         import ctypes
+        from ctypes import wintypes
 
         win_id = getattr(widget, "winId", None)
         if win_id is None:
@@ -64,9 +65,27 @@ def apply_windows_taskbar_icon(widget: object) -> None:
 
         global _WIN_HICONS
         user32 = ctypes.windll.user32
+        user32.LoadImageW.argtypes = [
+            wintypes.HINSTANCE,
+            wintypes.LPCWSTR,
+            wintypes.UINT,
+            ctypes.c_int,
+            ctypes.c_int,
+            wintypes.UINT,
+        ]
+        user32.LoadImageW.restype = wintypes.HANDLE
+        user32.SendMessageW.argtypes = [
+            wintypes.HWND,
+            wintypes.UINT,
+            wintypes.WPARAM,
+            wintypes.LPARAM,
+        ]
+        user32.SendMessageW.restype = wintypes.LPARAM
+
         if _WIN_HICONS is None:
             IMAGE_ICON = 1
             LR_LOADFROMFILE = 0x0010
+            LR_DEFAULTSIZE = 0x0040
             SM_CXICON = 11
             SM_CYICON = 12
             SM_CXSMICON = 49
@@ -76,11 +95,25 @@ def apply_windows_taskbar_icon(widget: object) -> None:
             small_w = int(user32.GetSystemMetrics(SM_CXSMICON) or 16)
             small_h = int(user32.GetSystemMetrics(SM_CYSMICON) or 16)
             h_big = int(
-                user32.LoadImageW(None, str(ico_path), IMAGE_ICON, big_w, big_h, LR_LOADFROMFILE)
+                user32.LoadImageW(
+                    None,
+                    str(ico_path.resolve()),
+                    IMAGE_ICON,
+                    big_w,
+                    big_h,
+                    LR_LOADFROMFILE | LR_DEFAULTSIZE,
+                )
                 or 0
             )
             h_small = int(
-                user32.LoadImageW(None, str(ico_path), IMAGE_ICON, small_w, small_h, LR_LOADFROMFILE)
+                user32.LoadImageW(
+                    None,
+                    str(ico_path.resolve()),
+                    IMAGE_ICON,
+                    small_w,
+                    small_h,
+                    LR_LOADFROMFILE | LR_DEFAULTSIZE,
+                )
                 or 0
             )
             _WIN_HICONS = (h_big, h_small)
@@ -88,11 +121,24 @@ def apply_windows_taskbar_icon(widget: object) -> None:
         WM_SETICON = 0x0080
         ICON_SMALL = 0
         ICON_BIG = 1
+        GCLP_HICON = -14
+        GCLP_HICONSM = -34
         h_big, h_small = _WIN_HICONS
         if h_big:
             user32.SendMessageW(hwnd, WM_SETICON, ICON_BIG, h_big)
         if h_small:
             user32.SendMessageW(hwnd, WM_SETICON, ICON_SMALL, h_small)
+
+        set_class_long = getattr(user32, "SetClassLongPtrW", None) or getattr(
+            user32, "SetClassLongW", None
+        )
+        if set_class_long is not None:
+            set_class_long.argtypes = [wintypes.HWND, ctypes.c_int, ctypes.c_ssize_t]
+            set_class_long.restype = ctypes.c_ssize_t
+            if h_big:
+                set_class_long(hwnd, GCLP_HICON, h_big)
+            if h_small:
+                set_class_long(hwnd, GCLP_HICONSM, h_small)
     except Exception:
         pass
 
@@ -111,7 +157,7 @@ def load_app_icon() -> QIcon:
         ico_path = resolve_app_ico_path()
         if ico_path is not None:
             ico = QIcon(str(ico_path))
-            if not ico.isNull():
+            if not ico.isNull() and ico.availableSizes():
                 return ico
     src = _load_source_pixmap()
     if src.isNull():

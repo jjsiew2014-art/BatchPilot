@@ -431,36 +431,34 @@ pub async fn submit_quick_upload_batch(
             resolved_version_id = Some(ver.id);
         }
 
-        // 5. If scheduled visibility, persist linked Phase 3 ScheduledPublication first so calendar stays in sync
-        let mut scheduled_pub_id: Option<String> = None;
-        if item.visibility == "scheduled" {
-            // Supersede stale failed/requires_attention or orphaned Quick Upload schedule rows
-            // so retrying or re-submitting a removed task never triggers SQLite UNIQUE constraint 2067.
-            let now_sup = Utc::now().to_rfc3339();
-            sqlx::query(
-                "UPDATE scheduled_publications
-                 SET status = 'cancelled', updated_at = ?
-                 WHERE video_id = ?
-                   AND channel_id = ?
-                   AND status NOT IN ('cancelled')
-                   AND (
-                       status IN ('execution_failed', 'requires_attention')
-                       OR (
-                           notes LIKE 'Quick Upload batch %'
-                           AND NOT EXISTS (
-                               SELECT 1 FROM upload_tasks ut
-                               WHERE ut.scheduled_publication_id = scheduled_publications.id
-                                 AND ut.upload_stage NOT IN ('failed', 'cancelled')
-                           )
+        // 5. Persist linked Phase 3 ScheduledPublication for BOTH scheduled and direct-publish items
+        //    so Publishing Calendar stays in sync for every published video.
+        let now_sup = Utc::now().to_rfc3339();
+        sqlx::query(
+            "UPDATE scheduled_publications
+             SET status = 'cancelled', updated_at = ?
+             WHERE video_id = ?
+               AND channel_id = ?
+               AND status NOT IN ('cancelled')
+               AND (
+                   status IN ('execution_failed', 'requires_attention')
+                   OR (
+                       notes LIKE 'Quick Upload batch %'
+                       AND NOT EXISTS (
+                           SELECT 1 FROM upload_tasks ut
+                           WHERE ut.scheduled_publication_id = scheduled_publications.id
+                             AND ut.upload_stage NOT IN ('failed', 'cancelled')
                        )
-                   )",
-            )
-            .bind(&now_sup)
-            .bind(&video_rec.id)
-            .bind(&channel.id)
-            .execute(ctx.db.pool())
-            .await?;
+                   )
+               )",
+        )
+        .bind(&now_sup)
+        .bind(&video_rec.id)
+        .bind(&channel.id)
+        .execute(ctx.db.pool())
+        .await?;
 
+        let scheduled_pub_id: Option<String> = if item.visibility == "scheduled" {
             match sched_service::create_publication(
                 ctx,
                 CreatePublicationInput {
@@ -480,8 +478,8 @@ pub async fn submit_quick_upload_batch(
             .await
             {
                 Ok((pub_view, _outcome)) => {
-                    scheduled_pub_id = Some(pub_view.id.clone());
                     created_schedules.push(serde_json::to_value(&pub_view).unwrap());
+                    Some(pub_view.id)
                 }
                 Err(err) => {
                     item_errors.push(json!({
@@ -491,7 +489,34 @@ pub async fn submit_quick_upload_batch(
                     continue;
                 }
             }
-        }
+        } else {
+            let notes_str = format!("Quick Upload batch {}", input.quick_batch_id);
+            match sched_service::create_immediate_publication(
+                ctx,
+                &video_rec.id,
+                &channel.id,
+                Some(&item.title),
+                &item.visibility,
+                item.scheduled_timezone.as_deref(),
+                &notes_str,
+                item.allow_reupload,
+                "execution_pending",
+            )
+            .await
+            {
+                Ok(pub_view) => {
+                    created_schedules.push(serde_json::to_value(&pub_view).unwrap());
+                    Some(pub_view.id)
+                }
+                Err(err) => {
+                    item_errors.push(json!({
+                        "item_key": item.item_key,
+                        "error": format!("Failed to register calendar entry for '{}' on '{}': {}", video_rec.filename, channel.name, err)
+                    }));
+                    continue;
+                }
+            }
+        };
 
         // 6. Create authoritative Phase 4 Upload Task preserving all metadata, playlist, audience, tags & SRT
         let task = upload_service::create_upload_task_v4(

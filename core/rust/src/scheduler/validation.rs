@@ -181,11 +181,32 @@ pub async fn evaluate_candidate_with_profile(
         push_conflict(&mut conflicts, "VIDEO_FILE_MISSING", "BLOCKED", msg, Some("Select a valid video"));
     }
 
-    // 3. CAPTION POLICY CHECKS
+    // 3. CAPTION & PER-CHANNEL DESCRIPTION CHECKS
+    let desc_opt = description_v2_repo::get_view_by_video_channel(pool, cand.video_id, cand.channel_id).await?;
+    let has_approved_desc = desc_opt
+        .as_ref()
+        .map(|d| {
+            d.status == "approved"
+                && d.approved_content
+                    .as_deref()
+                    .map(|s| !s.trim().is_empty())
+                    .unwrap_or(false)
+        })
+        .unwrap_or(false);
+
     let cap_opt = caption_repo::get_by_video_id(pool, cand.video_id).await?;
     match cap_opt.as_ref().map(|c| c.status.as_str()) {
         None | Some("missing_caption") => {
-            if profile.missing_caption_policy != "ignore" {
+            if has_approved_desc {
+                push_check(
+                    &mut checks,
+                    "CAPTION",
+                    "CAPTION_NOT_REQUIRED",
+                    "PASS",
+                    "Approved channel description present; separate TXT caption not required".to_string(),
+                    None,
+                );
+            } else if profile.missing_caption_policy != "ignore" {
                 let sev = if profile.missing_caption_policy == "blocked" { "BLOCKED" } else { "WARNING" };
                 push_check(
                     &mut checks,
@@ -223,7 +244,6 @@ pub async fn evaluate_candidate_with_profile(
     }
 
     // 4. PER-CHANNEL DESCRIPTION APPROVAL CHECKS
-    let desc_opt = description_v2_repo::get_view_by_video_channel(pool, cand.video_id, cand.channel_id).await?;
     let req_sev = if profile.require_approved_description { "BLOCKED" } else { "WARNING" };
     match desc_opt {
         None => {

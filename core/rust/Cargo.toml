@@ -1,6 +1,6 @@
 [package]
 name = "ytbs-core"
-version = "1.0.0"
+version = "1.0.2"
 edition = "2021"
 description = "YT Batch Studio Rust Core Engine: SQLite state authority, file scanning, hashing, task state machine, and JSON Lines IPC."
 license = "Proprietary"

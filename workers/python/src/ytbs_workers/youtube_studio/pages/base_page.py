@@ -119,16 +119,28 @@ class BaseStudioPage:
                             "已发布", "已發布", "已安排", "已排程", "已设时间",
                             "上传完毕", "处理即将开始", "即將開始處理", "影片處理中"
                         ];
+                        const norm = (s) => (s || "").replace(/[\\u2018\\u2019\\u02bc]/g, "'").replace(/\\s+/g, " ").trim().toLowerCase();
                         const stillProc = document.querySelector("ytcp-uploads-still-processing-dialog");
                         if (stillProc) {
                             const spDlg = stillProc.querySelector("tp-yt-paper-dialog") || stillProc;
-                            const hasPublishAnyway = Array.from(
-                                stillProc.querySelectorAll("#publish-button, button, ytcp-button")
+                            const hasBlockingAction = Array.from(
+                                stillProc.querySelectorAll(
+                                    "#publish-button, #got-it-button, #confirm-button, #ok-button, " +
+                                    "ytcp-button-shape button, ytcp-button button, button, ytcp-button, [role='button']"
+                                )
                             ).some((b) => {
                                 if (!isVis(b)) return false;
-                                const t = (b.innerText || "").toLowerCase();
+                                const id = (b.id || "").trim();
+                                const t = norm(b.innerText || b.getAttribute("aria-label") || "");
                                 return (
-                                    b.id === "publish-button" ||
+                                    id === "publish-button" ||
+                                    id === "got-it-button" ||
+                                    id === "confirm-button" ||
+                                    id === "ok-button" ||
+                                    t.includes("got it") ||
+                                    t.includes("知道了") ||
+                                    t.includes("我知道了") ||
+                                    t.includes("了解") ||
                                     t.includes("publish") ||
                                     t.includes("schedule") ||
                                     t.includes("仍然发布") ||
@@ -136,7 +148,7 @@ class BaseStudioPage:
                                     t.includes("仍要發布")
                                 );
                             });
-                            if (isVis(spDlg) && !hasPublishAnyway) return false;
+                            if (isVis(spDlg) && !hasBlockingAction) return false;
                         }
 
                         const innerDlgs = u.querySelectorAll(

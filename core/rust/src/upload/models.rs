@@ -172,6 +172,7 @@ pub struct UploadTaskV4View {
     pub subtitle_language: String,
     pub subtitle_enabled: bool,
     pub subtitle_verified: bool,
+    pub set_as_premiere: bool,
     pub quick_batch_id: Option<String>,
     pub created_at: String,
     pub updated_at: String,
@@ -199,6 +200,8 @@ pub struct CreateUploadTaskV4Input {
     pub subtitle_language: Option<String>,
     #[serde(default)]
     pub subtitle_enabled: bool,
+    #[serde(default)]
+    pub set_as_premiere: bool,
     #[serde(default)]
     pub quick_batch_id: Option<String>,
     #[serde(default)]

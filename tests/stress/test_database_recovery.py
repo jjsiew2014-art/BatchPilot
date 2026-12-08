@@ -116,7 +116,7 @@ def test_backup_creation_and_restore_to_isolated_temp_location(tmp_path: Path) -
             {"backup_path": str(backup_path), "target_path": str(restored_db_path)},
         )
         assert res["restored_ok"] is True
-        assert res["schema_version"] == 13
+        assert res["schema_version"] == 15
         assert restored_db_path.is_file()
 
         # Live DB must still have both channels (untouched)
@@ -193,7 +193,7 @@ def test_v8_phase4_to_v10_phase5_non_destructive_upgrade_and_corruption_guard(tm
     core.start()
     try:
         sys_info = core.call("GET_SYSTEM_INFO", {})
-        assert sys_info["db_migration_version"] == 13
+        assert sys_info["db_migration_version"] == 15
         assert core.call("CHECK_DATABASE_INTEGRITY", {})["integrity_ok"] is True
 
         # Pre-migration backup exists

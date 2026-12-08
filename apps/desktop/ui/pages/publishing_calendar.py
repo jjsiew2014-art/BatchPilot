@@ -34,6 +34,7 @@ from PySide6.QtWidgets import (
 from services.core_client import CoreClient
 from ui.components import StatusBadge, make_icon, make_page_title_icon, make_vdivider
 from ui.dialogs import ConflictResolutionDialog, CreateScheduleDialog
+from ui.i18n import tr
 
 MIME_PUB_TYPE = "application/x-ytbs-publication"
 
@@ -920,7 +921,7 @@ class PublishingCalendarPage(QWidget):
 
     def _on_publications_loaded(self, res: dict[str, Any]) -> None:
         self._publications = list(res.get("publications") or [])
-        self._summary_chip.setText(f"{len(self._publications)} scheduled")
+        self._summary_chip.setText(tr(f"{len(self._publications)} scheduled"))
         self._render_current_view()
         if self._selected_pub:
             match = next((p for p in self._publications if p["id"] == self._selected_pub["id"]), None)
@@ -984,7 +985,7 @@ class PublishingCalendarPage(QWidget):
         try:
             self._clear_layout(self.month_grid)
             year, month = self._anchor_date.year, self._anchor_date.month
-            self.period_lbl.setText(f"{calendar.month_name[month]} {year}")
+            self.period_lbl.setText(tr(f"{calendar.month_name[month]} {year}"))
 
             today_dt = date.today()
             grouped = self._pubs_by_local_date()
@@ -1128,7 +1129,7 @@ class PublishingCalendarPage(QWidget):
             self.day_container.setUpdatesEnabled(True)
 
     def _render_list_view(self) -> None:
-        self.period_lbl.setText(f"Schedule List ({len(self._publications)})")
+        self.period_lbl.setText(tr(f"Schedule List ({len(self._publications)})"))
         self.list_table.setRowCount(0)
         self.list_table.setRowCount(len(self._publications))
         for r, p in enumerate(self._publications):
@@ -1192,12 +1193,14 @@ class PublishingCalendarPage(QWidget):
             f"\nDST Note: {pub['dst_resolution_note']}" if pub.get("dst_resolution_note") else ""
         )
         self.det_meta.setText(
-            f"Video: {pub.get('video_filename', '')}\n"
-            f"Channel: {pub.get('channel_name', '')}\n"
-            f"Local: {pub.get('intended_local_datetime', '')} ({pub.get('timezone', '')})\n"
-            f"UTC: {pub.get('scheduled_at_utc', '')}\n"
-            f"Visibility: {pub.get('visibility', '')} · Mode: {pub.get('publishing_mode', '')}\n"
-            f"Description: {pub.get('description_status', '')}{dst_line}"
+            tr(
+                f"Video: {pub.get('video_filename', '')}\n"
+                f"Channel: {pub.get('channel_name', '')}\n"
+                f"Local: {pub.get('intended_local_datetime', '')} ({pub.get('timezone', '')})\n"
+                f"UTC: {pub.get('scheduled_at_utc', '')}\n"
+                f"Visibility: {pub.get('visibility', '')} · Mode: {pub.get('publishing_mode', '')}\n"
+                f"Description: {pub.get('description_status', '')}{dst_line}"
+            )
         )
         st = str(pub.get("status", "scheduled"))
         vs = str(pub.get("validation_status", "warning"))
@@ -1206,11 +1209,11 @@ class PublishingCalendarPage(QWidget):
         self.det_status_badge.set_status(st.replace("_", " ").title(), st)
         self.det_val_badge.set_status(f"Val: {vs.upper()}", vs)
         self.det_issues.setStyleSheet("font-size: 11px; color: #8B95A5;")
-        self.det_issues.setText("Checking validation & conflicts...")
+        self.det_issues.setText(tr("Checking validation & conflicts..."))
 
         if st == "handed_off":
             self.det_issues.setStyleSheet("font-size: 11px; color: #38C998;")
-            self.det_issues.setText("Uploaded / handed off to YouTube Studio.")
+            self.det_issues.setText(tr("Uploaded / handed off to YouTube Studio."))
             self.btn_resolve.setEnabled(False)
             return
 

@@ -310,23 +310,40 @@ pub async fn has_active_duplicate(
 ) -> Result<bool, sqlx::Error> {
     let (cnt,): (i64,) = if let Some(ex) = exclude_publication_id {
         sqlx::query_as(
-            "SELECT COUNT(*) FROM scheduled_publications
-             WHERE video_id = ? AND channel_id = ? AND allow_duplicate_nonce = ''
-               AND status NOT IN ('cancelled') AND id != ?",
+            "SELECT COUNT(*)
+             FROM scheduled_publications sp
+             INNER JOIN videos v ON v.id = sp.video_id
+             WHERE sp.channel_id = ?
+               AND sp.allow_duplicate_nonce = ''
+               AND sp.status NOT IN ('cancelled', 'execution_failed')
+               AND sp.id != ?
+               AND (
+                   sp.video_id = ?
+                   OR (v.sha256 != '' AND v.sha256 = (SELECT sha256 FROM videos WHERE id = ?))
+               )",
         )
-        .bind(video_id)
         .bind(channel_id)
         .bind(ex)
+        .bind(video_id)
+        .bind(video_id)
         .fetch_one(pool)
         .await?
     } else {
         sqlx::query_as(
-            "SELECT COUNT(*) FROM scheduled_publications
-             WHERE video_id = ? AND channel_id = ? AND allow_duplicate_nonce = ''
-               AND status NOT IN ('cancelled')",
+            "SELECT COUNT(*)
+             FROM scheduled_publications sp
+             INNER JOIN videos v ON v.id = sp.video_id
+             WHERE sp.channel_id = ?
+               AND sp.allow_duplicate_nonce = ''
+               AND sp.status NOT IN ('cancelled', 'execution_failed')
+               AND (
+                   sp.video_id = ?
+                   OR (v.sha256 != '' AND v.sha256 = (SELECT sha256 FROM videos WHERE id = ?))
+               )",
         )
-        .bind(video_id)
         .bind(channel_id)
+        .bind(video_id)
+        .bind(video_id)
         .fetch_one(pool)
         .await?
     };

@@ -23,6 +23,7 @@ from collections.abc import Callable
 from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any
+from zoneinfo import ZoneInfo, ZoneInfoNotFoundError
 
 from pydantic import BaseModel
 
@@ -570,6 +571,8 @@ class BrowserManager:
         self._closing: set[str] = set()
         self._channel_locks: dict[str, asyncio.Lock] = {}
         self._native_login_procs: dict[str, subprocess.Popen[Any]] = {}
+        self._tz_cdp_sessions: dict[str, dict[int, Any]] = {}
+        self._tz_page_close_hooked: set[int] = set()
 
     def configure_engine(
         self,
@@ -1032,79 +1035,155 @@ class BrowserManager:
         await self._enforce_page_light_mode(context, page)
         return page
 
+    @staticmethod
+    def _timezone_matches(
+        observed_tz: str,
+        target_tz: str,
+        observed_offset_min: int | None,
+    ) -> bool:
+        obs = (observed_tz or "").strip()
+        tgt = (target_tz or "").strip()
+        if not tgt:
+            return True
+        expected_offset_min: int | None = None
+        try:
+            off = datetime.now(timezone.utc).astimezone(ZoneInfo(tgt)).utcoffset()
+            if off is not None:
+                expected_offset_min = int(round(off.total_seconds() / 60))
+        except (ZoneInfoNotFoundError, KeyError, ValueError):
+            expected_offset_min = None
+
+        if obs == tgt:
+            if observed_offset_min is not None and expected_offset_min is not None:
+                return observed_offset_min == expected_offset_min
+            return True
+
+        utc_aliases = {"utc", "etc/utc", "gmt", "etc/gmt"}
+        if obs.lower() in utc_aliases and tgt.lower() in utc_aliases:
+            return observed_offset_min is None or observed_offset_min == 0
+        return False
+
     async def ensure_page_timezone(
         self,
         channel_id: str,
         page: Any,
         timezone_id: str,
     ) -> str:
-        """Verify and, if needed, override the live page's IANA timezone via CDP.
+        """Verify and, if needed, override the live page's IANA timezone via a persistent CDP session.
 
-        Essential when reusing an already-open persistent Chromium context across
-        tasks or channels whose `scheduled_timezone` differs from the initial launch.
+        Note: The CDP session holding `Emulation.setTimezoneOverride` MUST remain attached for the
+        lifetime of the page/context; detaching it causes Chromium to revert to the host OS timezone.
         """
         target_tz = (timezone_id or "").strip()
-        observed_tz = ""
-        if hasattr(page, "evaluate"):
+
+        async def _probe_page_tz() -> tuple[str, int | None]:
+            if not hasattr(page, "evaluate"):
+                return ("", None)
             try:
-                observed_tz = str(
-                    await page.evaluate(
-                        "() => Intl.DateTimeFormat().resolvedOptions().timeZone || ''"
-                    )
-                    or ""
-                ).strip()
+                res = await page.evaluate(
+                    """() => ({
+                        tz: (Intl.DateTimeFormat().resolvedOptions().timeZone || '').trim(),
+                        offsetMin: -new Date().getTimezoneOffset(),
+                    })"""
+                )
+                if isinstance(res, dict):
+                    tz_val = str(res.get("tz") or "").strip()
+                    raw_off = res.get("offsetMin")
+                    off_val = int(raw_off) if isinstance(raw_off, (int, float)) else None
+                    return (tz_val, off_val)
             except Exception:
-                observed_tz = ""
+                pass
+            return ("", None)
+
+        observed_tz, observed_off = await _probe_page_tz()
 
         if not target_tz:
             return observed_tz
 
-        if observed_tz != target_tz:
+        if not self._timezone_matches(observed_tz, target_tz, observed_off):
             context = self._contexts.get(channel_id)
             if context is not None and hasattr(context, "new_cdp_session"):
-                cdp = None
-                try:
-                    cdp = await context.new_cdp_session(page)
-                    await cdp.send(
-                        "Emulation.setTimezoneOverride",
-                        {"timezoneId": target_tz},
-                    )
-                except Exception as exc:
-                    if "already in effect" in str(exc).lower():
-                        logger.debug(
-                            "Timezone override already active on page for channel %s (%s): %s",
-                            channel_id,
-                            target_tz,
-                            exc,
-                        )
-                    else:
-                        logger.warning(
-                            "Could not override browser timezone to '%s' for channel %s: %s",
-                            target_tz,
-                            channel_id,
-                            exc,
-                        )
-                finally:
-                    if cdp is not None:
-                        try:
-                            await cdp.detach()
-                        except Exception:
-                            pass
+                chan_cdp = self._tz_cdp_sessions.setdefault(channel_id, {})
+                page_key = id(page)
+                cdp = chan_cdp.get(page_key)
+                if cdp is None:
+                    try:
+                        cdp = await context.new_cdp_session(page)
+                        chan_cdp[page_key] = cdp
+                        if page_key not in self._tz_page_close_hooked and hasattr(page, "on"):
+                            self._tz_page_close_hooked.add(page_key)
 
-            if hasattr(page, "evaluate"):
-                try:
-                    observed_tz = str(
-                        await page.evaluate(
-                            "() => Intl.DateTimeFormat().resolvedOptions().timeZone || ''"
+                            def _cleanup_page_cdp(*_args: Any, cid: str = channel_id, pk: int = page_key) -> None:
+                                self._tz_page_close_hooked.discard(pk)
+                                cmap = self._tz_cdp_sessions.get(cid)
+                                if cmap is not None:
+                                    cmap.pop(pk, None)
+
+                            try:
+                                page.on("close", _cleanup_page_cdp)
+                            except Exception:
+                                pass
+                    except Exception as exc:
+                        logger.warning(
+                            "Could not create CDP session for timezone override '%s' on channel %s: %s",
+                            target_tz,
+                            channel_id,
+                            exc,
                         )
-                        or ""
-                    ).strip()
-                except Exception:
-                    pass
+                        cdp = None
+
+                if cdp is not None:
+                    try:
+                        await cdp.send(
+                            "Emulation.setTimezoneOverride",
+                            {"timezoneId": target_tz},
+                        )
+                    except Exception as exc:
+                        err_low = str(exc).lower()
+                        if "already in effect" in err_low:
+                            logger.debug(
+                                "Timezone override already active on page for channel %s (%s): %s",
+                                channel_id,
+                                target_tz,
+                                exc,
+                            )
+                        elif "closed" in err_low or "detached" in err_low or "target" in err_low:
+                            chan_cdp.pop(page_key, None)
+                            try:
+                                cdp = await context.new_cdp_session(page)
+                                chan_cdp[page_key] = cdp
+                                await cdp.send(
+                                    "Emulation.setTimezoneOverride",
+                                    {"timezoneId": target_tz},
+                                )
+                            except Exception as retry_exc:
+                                logger.warning(
+                                    "Could not override browser timezone to '%s' for channel %s: %s",
+                                    target_tz,
+                                    channel_id,
+                                    retry_exc,
+                                )
+                        else:
+                            logger.warning(
+                                "Could not override browser timezone to '%s' for channel %s: %s",
+                                target_tz,
+                                channel_id,
+                                exc,
+                            )
+
+            observed_tz, observed_off = await _probe_page_tz()
+            if not self._timezone_matches(observed_tz, target_tz, observed_off):
+                logger.warning(
+                    "Browser page timezone after Emulation.setTimezoneOverride('%s') is '%s' (offset=%s min) for channel %s.",
+                    target_tz,
+                    observed_tz,
+                    observed_off,
+                    channel_id,
+                )
 
         sess = self._sessions.get(channel_id)
-        if sess is not None:
-            sess.timezone_id = observed_tz or target_tz
+        if sess is not None and observed_tz:
+            sess.timezone_id = observed_tz
         return observed_tz or target_tz
 
     async def capture_diagnostic_screenshot(
@@ -1141,6 +1220,13 @@ class BrowserManager:
     async def close_channel_context(self, channel_id: str) -> None:
         self._closing.add(channel_id)
         try:
+            cdp_map = self._tz_cdp_sessions.pop(channel_id, {})
+            for pk, cdp in cdp_map.items():
+                self._tz_page_close_hooked.discard(pk)
+                try:
+                    await cdp.detach()
+                except Exception:
+                    pass
             context = self._contexts.pop(channel_id, None)
             still_shared = context is not None and any(
                 c is context for c in self._contexts.values()

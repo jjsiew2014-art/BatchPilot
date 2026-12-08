@@ -5,6 +5,7 @@ from __future__ import annotations
 from PySide6.QtCore import Qt
 from PySide6.QtWidgets import QLabel
 
+from ui.i18n import tr
 from ui.styles.theme_manager import is_light_theme
 
 
@@ -12,6 +13,13 @@ def badge_colors_for_status(status: str) -> tuple[str, str, str]:
     """Return (bg, border, text) hex colors for a given status key."""
     key = status.strip().lower()
     light = is_light_theme()
+    if key in (
+        "none",
+        "no_caption",
+        "matched_srt_found",
+        "cyan",
+    ):
+        return ("#ECFEFF", "#67E8F9", "#0E7490") if light else ("#112A32", "#1F6275", "#22D3EE")
     if key in (
         "matched",
         "manually_assigned",
@@ -115,18 +123,23 @@ def badge_colors_for_status(status: str) -> tuple[str, str, str]:
 class StatusBadge(QLabel):
     def __init__(self, text: str, status_key: str | None = None, parent=None) -> None:
         super().__init__(text, parent)
+        self._raw_text = text
         self._status_key = status_key or text
         self.setAlignment(Qt.AlignmentFlag.AlignCenter)
         self.set_status(text, self._status_key)
 
     def set_status(self, text: str, status_key: str | None = None) -> None:
+        self._raw_text = text
         self._status_key = status_key or text
-        self.setText(text)
+        self.setText(tr(text))
         bg, border, fg = badge_colors_for_status(self._status_key)
         self.setStyleSheet(
             f"background-color: {bg}; border: 1px solid {border}; color: {fg}; "
             f"border-radius: 10px; padding: 2px 9px; font-size: 11px; font-weight: 600;"
         )
 
+    def refresh_language(self) -> None:
+        self.set_status(self._raw_text, self._status_key)
+
     def refresh_theme(self) -> None:
-        self.set_status(self.text(), self._status_key)
+        self.set_status(self._raw_text, self._status_key)

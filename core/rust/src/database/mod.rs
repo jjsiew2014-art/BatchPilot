@@ -20,6 +20,8 @@ const MIGRATION_010: &str = include_str!("../../../../migrations/010_phase5_inde
 const MIGRATION_011: &str = include_str!("../../../../migrations/011_quick_upload_workspace.sql");
 const MIGRATION_012: &str = include_str!("../../../../migrations/012_quick_upload_indexes.sql");
 const MIGRATION_013: &str = include_str!("../../../../migrations/013_shared_google_accounts.sql");
+const MIGRATION_014: &str = include_str!("../../../../migrations/014_duplicate_detection_indexes.sql");
+const MIGRATION_015: &str = include_str!("../../../../migrations/015_upload_task_premiere.sql");
 
 struct MigrationSpec {
     version: i64,
@@ -92,6 +94,16 @@ const MIGRATIONS: &[MigrationSpec] = &[
         version: 13,
         name: "013_shared_google_accounts",
         sql: MIGRATION_013,
+    },
+    MigrationSpec {
+        version: 14,
+        name: "014_duplicate_detection_indexes",
+        sql: MIGRATION_014,
+    },
+    MigrationSpec {
+        version: 15,
+        name: "015_upload_task_premiere",
+        sql: MIGRATION_015,
     },
 ];
 

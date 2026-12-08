@@ -1,11 +1,11 @@
 #!/usr/bin/env bash
-# macOS Code Signing & Apple Notarization Script for YT Batch Studio 1.0.2 (ARM64)
+# macOS Code Signing & Apple Notarization Script for YT Batch Studio 1.0.4 (ARM64)
 # Requires valid Apple Developer ID Application certificate and notarytool keychain profile or credentials.
 set -euo pipefail
 
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 REPO_ROOT="$(cd "${SCRIPT_DIR}/../.." && pwd)"
-VERSION="1.0.2"
+VERSION="1.0.4"
 DIST_DIR="${REPO_ROOT}/dist/macos-arm64"
 APP_BUNDLE="${DIST_DIR}/YTBatchStudio.app"
 OUT_DMG="${DIST_DIR}/YTBatchStudio-${VERSION}-arm64.dmg"

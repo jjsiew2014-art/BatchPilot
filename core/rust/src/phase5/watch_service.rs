@@ -5,7 +5,7 @@ use crate::phase5::models::{
     CreateWatchFolderInput, UpdateWatchFolderInput, WatchFolderRecord, WatchedFileEventRecord,
 };
 use crate::phase5::repo as p5_repo;
-use crate::repositories::{channel_repo, video_repo};
+use crate::repositories::{channel_repo, task_repo, video_repo};
 use crate::services::{caption_service, AppContext, ServiceError};
 use crate::upload::models::{AssignThumbnailInput, CreateUploadTaskV4Input};
 use crate::upload::service as u_service;
@@ -425,22 +425,26 @@ pub async fn ingest_watched_file(
         return Ok(json!({ "status": "unsupported_extension", "event": ev }));
     }
 
-    // Exact path duplicate check
-    if let Some(existing) = video_repo::find_by_file_path(ctx.db.pool(), &abs_path).await? {
-        let ev = record_watch_event(
-            ctx,
-            watch_folder_id,
-            &abs_path,
-            "duplicate_skipped",
-            "duplicate_path",
-            &format!("Video path already imported (video_id={})", existing.id),
-            Some(existing.id),
-            None,
-            Some(existing.sha256),
-            existing.file_size,
-        )
-        .await?;
-        return Ok(json!({ "status": "duplicate_skipped", "event": ev }));
+    // Exact path check: skip only if file content is unchanged on disk; if overwritten, refresh in place
+    let existing_by_path = video_repo::find_by_file_path(ctx.db.pool(), &abs_path).await?;
+    if let Some(ref existing) = existing_by_path {
+        let disk_len = std::fs::metadata(&path).map(|m| m.len() as i64).unwrap_or(-1);
+        if disk_len == existing.file_size {
+            let ev = record_watch_event(
+                ctx,
+                watch_folder_id,
+                &abs_path,
+                "duplicate_skipped",
+                "duplicate_path",
+                &format!("Video path already imported (video_id={})", existing.id),
+                Some(existing.id.clone()),
+                None,
+                Some(existing.sha256.clone()),
+                existing.file_size,
+            )
+            .await?;
+            return Ok(json!({ "status": "duplicate_skipped", "event": ev }));
+        }
     }
 
     // Streaming SHA-256 (never loads file into RAM)
@@ -465,25 +469,150 @@ pub async fn ingest_watched_file(
         return Ok(json!({ "status": "invalid_empty_file", "event": ev }));
     }
 
-    let dup_by_hash = video_repo::find_by_sha256(ctx.db.pool(), &hash_res.sha256).await?;
-    if let Some(existing) = dup_by_hash.first() {
+    if let Some(existing) = existing_by_path {
+        if existing.sha256 == hash_res.sha256 {
+            let ev = record_watch_event(
+                ctx,
+                watch_folder_id,
+                &abs_path,
+                "duplicate_skipped",
+                "duplicate_path",
+                &format!("Video path already imported (video_id={})", existing.id),
+                Some(existing.id),
+                None,
+                Some(existing.sha256),
+                existing.file_size,
+            )
+            .await?;
+            return Ok(json!({ "status": "duplicate_skipped", "event": ev }));
+        }
+        // Content at same path changed -> update metadata in place
+        let meta_path = path.clone();
+        let meta = tokio::task::spawn_blocking(move || {
+            file_scanner::extract_video_metadata_optional(&meta_path)
+        })
+        .await
+        .unwrap_or_default();
+        video_repo::update_file_content_metadata(
+            ctx.db.pool(),
+            &existing.id,
+            hash_res.bytes_read as i64,
+            &hash_res.sha256,
+            meta.duration_seconds,
+            meta.width,
+            meta.height,
+            meta.format_name.as_deref(),
+            &now,
+        )
+        .await?;
+        let refreshed = video_repo::find_by_id(ctx.db.pool(), &existing.id)
+            .await?
+            .unwrap_or(existing);
         let ev = record_watch_event(
             ctx,
             watch_folder_id,
             &abs_path,
-            "duplicate_skipped",
-            "duplicate_sha256",
-            &format!(
-                "Duplicate video SHA-256 matches existing library record '{}' ({})",
-                existing.filename, existing.id
-            ),
-            Some(existing.id.clone()),
+            "review_required",
+            "updated_existing_path",
+            &format!("Updated replaced video '{}' at watched path", refreshed.filename),
+            Some(refreshed.id.clone()),
             None,
+            Some(refreshed.sha256.clone()),
+            refreshed.file_size,
+        )
+        .await?;
+        return Ok(json!({ "status": "review_required", "video": refreshed, "event": ev }));
+    }
+
+    let dup_by_hash = video_repo::find_by_sha256(ctx.db.pool(), &hash_res.sha256).await?;
+    if let Some(existing) = dup_by_hash.first() {
+        // Check whether this content is already uploaded/queued on the watch folder's target channel.
+        // If another channel imported it and this watch folder uses `auto_queue`, reuse the video for this channel!
+        let active_on_ch =
+            task_repo::find_active_duplicate(ctx.db.pool(), &existing.id, &ch.id, false).await?;
+        if active_on_ch.is_some() || wf.automation_policy != "auto_queue" {
+            let ev = record_watch_event(
+                ctx,
+                watch_folder_id,
+                &abs_path,
+                "duplicate_skipped",
+                "duplicate_sha256",
+                &format!(
+                    "Duplicate video SHA-256 matches existing library record '{}' ({})",
+                    existing.filename, existing.id
+                ),
+                Some(existing.id.clone()),
+                None,
+                Some(hash_res.sha256),
+                hash_res.bytes_read as i64,
+            )
+            .await?;
+            return Ok(json!({ "status": "duplicate_skipped", "event": ev }));
+        }
+        // Re-use existing video record to queue for this distinct channel
+        let mut queued_task = None;
+        let event_type: String;
+        let final_msg: String;
+        match u_service::create_upload_task_v4(
+            ctx,
+            CreateUploadTaskV4Input {
+                video_id: existing.id.clone(),
+                channel_id: ch.id.clone(),
+                scheduled_publication_id: None,
+                description_version_id: None,
+                thumbnail_asset_id: None,
+                title: None,
+                description: None,
+                visibility: Some(wf.default_visibility.clone()),
+                scheduled_publish_utc: None,
+                scheduled_timezone: None,
+                audience_setting: None,
+                tags: None,
+                playlist_name: None,
+                confirmation_mode: None,
+                is_simulated: false,
+                allow_reupload: false,
+                max_retries: 3,
+                ..Default::default()
+            },
+        )
+        .await
+        {
+            Ok(task) => {
+                event_type = "queued".to_string();
+                final_msg = format!(
+                    "Auto-queued existing library video '{}' for channel '{}' (task {}).",
+                    existing.filename, ch.name, task.id
+                );
+                queued_task = Some(task);
+            }
+            Err(err) => {
+                event_type = "review_required".to_string();
+                final_msg = format!(
+                    "Existing video '{}' for channel '{}' requires review before queueing: {err}",
+                    existing.filename, ch.name
+                );
+            }
+        }
+        let ev = record_watch_event(
+            ctx,
+            watch_folder_id,
+            &abs_path,
+            &event_type,
+            "ok",
+            &final_msg,
+            Some(existing.id.clone()),
+            queued_task.as_ref().map(|t| t.id.clone()),
             Some(hash_res.sha256),
             hash_res.bytes_read as i64,
         )
         .await?;
-        return Ok(json!({ "status": "duplicate_skipped", "event": ev }));
+        return Ok(json!({
+            "status": event_type,
+            "video": existing,
+            "task": queued_task,
+            "event": ev
+        }));
     }
 
     // Extract optional metadata non-blockingly

@@ -51,6 +51,107 @@ pub async fn find_by_sha256(
         .await
 }
 
+/// Updates an existing video record when the file at the same `file_path` was replaced/re-exported on disk.
+#[allow(clippy::too_many_arguments)]
+pub async fn update_file_content_metadata(
+    pool: &SqlitePool,
+    id: &str,
+    file_size: i64,
+    sha256: &str,
+    duration_seconds: Option<f64>,
+    width: Option<i64>,
+    height: Option<i64>,
+    format_name: Option<&str>,
+    now: &str,
+) -> Result<(), sqlx::Error> {
+    sqlx::query(
+        "UPDATE videos
+         SET file_size = ?,
+             sha256 = ?,
+             duration_seconds = ?,
+             width = ?,
+             height = ?,
+             format_name = ?,
+             is_missing = 0,
+             updated_at = ?
+         WHERE id = ?",
+    )
+    .bind(file_size)
+    .bind(sha256)
+    .bind(duration_seconds)
+    .bind(width)
+    .bind(height)
+    .bind(format_name)
+    .bind(now)
+    .bind(id)
+    .execute(pool)
+    .await?;
+    Ok(())
+}
+
+/// Per-channel real upload/schedule activity for a given video SHA-256.
+#[derive(Debug, Clone, sqlx::FromRow)]
+pub struct Sha256ChannelActivity {
+    pub sha256: String,
+    pub channel_id: String,
+    pub channel_name: String,
+    pub activity_kind: String, // "uploaded" | "queued" | "failed_previously"
+}
+
+/// Batch-fetches real (non-simulated) upload & schedule activity for a set of SHA-256 hashes.
+/// Distinguishes actually uploaded/queued videos per channel from videos merely imported into `videos`.
+pub async fn find_channel_upload_activity_by_sha256s(
+    pool: &SqlitePool,
+    sha256s: &[String],
+) -> Result<Vec<Sha256ChannelActivity>, sqlx::Error> {
+    if sha256s.is_empty() {
+        return Ok(Vec::new());
+    }
+    let mut results = Vec::new();
+    for chunk in sha256s.chunks(300) {
+        let placeholders = vec!["?"; chunk.len()].join(", ");
+        let sql = format!(
+            "SELECT DISTINCT
+                v.sha256 AS sha256,
+                t.channel_id AS channel_id,
+                c.name AS channel_name,
+                CASE
+                    WHEN t.upload_stage = 'completed' OR t.state = 'completed' OR (t.youtube_video_id IS NOT NULL AND TRIM(t.youtube_video_id) != '')
+                        THEN 'uploaded'
+                    WHEN t.upload_stage IN ('failed', 'cancelled') OR t.state IN ('failed', 'cancelled')
+                        THEN 'failed_previously'
+                    ELSE 'queued'
+                END AS activity_kind
+             FROM upload_tasks t
+             INNER JOIN videos v ON v.id = t.video_id
+             INNER JOIN channels c ON c.id = t.channel_id
+             WHERE t.is_simulated = 0
+               AND v.sha256 IN ({placeholders})
+             UNION
+             SELECT DISTINCT
+                v.sha256 AS sha256,
+                sp.channel_id AS channel_id,
+                c.name AS channel_name,
+                'queued' AS activity_kind
+             FROM scheduled_publications sp
+             INNER JOIN videos v ON v.id = sp.video_id
+             INNER JOIN channels c ON c.id = sp.channel_id
+             WHERE sp.status NOT IN ('cancelled', 'execution_failed', 'requires_attention')
+               AND v.sha256 IN ({placeholders})"
+        );
+        let mut q = sqlx::query_as::<_, Sha256ChannelActivity>(&sql);
+        for h in chunk {
+            q = q.bind(h);
+        }
+        for h in chunk {
+            q = q.bind(h);
+        }
+        let mut batch = q.fetch_all(pool).await?;
+        results.append(&mut batch);
+    }
+    Ok(results)
+}
+
 /// Lightweight projection for fast batch duplicate & metadata lookup during folder scans.
 #[derive(Debug, Clone, sqlx::FromRow)]
 pub struct VideoDuplicateCandidate {

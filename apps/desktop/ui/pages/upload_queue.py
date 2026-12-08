@@ -36,6 +36,7 @@ from PySide6.QtWidgets import (
 from services.core_client import CoreClient
 from services.worker_manager import WorkerManager
 from ui.components import StatusBadge
+from ui.i18n import tr
 from ui.components.quick_upload_widgets import (
     OverrideBadge,
     make_divider,
@@ -44,7 +45,19 @@ from ui.components.quick_upload_widgets import (
     make_vdivider,
 )
 from ui.dialogs import CreateTaskDialog, CreateUploadTaskV4Dialog
+from ytbs_workers.scheduling import detect_system_iana_timezone, format_utc_in_timezone
 from ytbs_workers.upload import MockUploadMode
+
+
+def _format_task_schedule(t: dict[str, Any]) -> str:
+    raw = str(t.get("scheduled_publish_utc") or t.get("scheduled_at") or "").strip()
+    if not raw:
+        return ""
+    tz = str(t.get("scheduled_timezone") or "").strip() or detect_system_iana_timezone()
+    try:
+        return format_utc_in_timezone(raw, tz)
+    except Exception:
+        return raw
 
 
 class _ResolveManualDialog(QDialog):
@@ -326,22 +339,23 @@ class UploadQueuePage(QWidget):
         self._table.verticalHeader().setDefaultSectionSize(44)
 
         hh = self._table.horizontalHeader()
-        hh.setStretchLastSection(False)
+        hh.setStretchLastSection(True)
+        hh.setMinimumSectionSize(56)
         col_widths = {
-            0: 112,
-            1: 215,
-            2: 148,
-            3: 84,
-            4: 152,
-            5: 122,
-            6: 152,
-            7: 126,
-            8: 68,
-            9: 210,
+            0: 92,
+            2: 130,
+            3: 82,
+            4: 136,
+            5: 104,
+            6: 132,
+            7: 112,
+            8: 62,
         }
         for col, width in col_widths.items():
             hh.setSectionResizeMode(col, QHeaderView.ResizeMode.Interactive)
             self._table.setColumnWidth(col, width)
+        hh.setSectionResizeMode(1, QHeaderView.ResizeMode.Stretch)
+        hh.setSectionResizeMode(9, QHeaderView.ResizeMode.Stretch)
 
         self._table.itemSelectionChanged.connect(self._update_inspector)
         tl.addWidget(self._table, 1)
@@ -528,7 +542,9 @@ class UploadQueuePage(QWidget):
         insp_outer.addWidget(insp_scroll, 1)
         splitter.addWidget(insp_card)
 
-        splitter.setSizes([790, 370])
+        splitter.setStretchFactor(0, 7)
+        splitter.setStretchFactor(1, 3)
+        splitter.setSizes([960, 380])
         body.addWidget(splitter, 1)
         root.addLayout(body, 1)
 
@@ -592,8 +608,10 @@ class UploadQueuePage(QWidget):
     def refresh(self) -> None:
         snap = self._workers.get_browser_resource_snapshot()
         self.resource_lbl.setText(
-            f"Active Uploads {snap['active_uploads']}/{snap['max_concurrent_uploads']} · "
-            f"Max Browsers {snap['max_active_browsers']} · 2FA/CAPTCHA pauses manually"
+            tr(
+                f"Active Uploads {snap['active_uploads']}/{snap['max_concurrent_uploads']} · "
+                f"Max Browsers {snap['max_active_browsers']} · 2FA/CAPTCHA pauses manually"
+            )
         )
         self._core.call_async("LIST_CHANNELS", {}, on_success=self._cache_channels)
         self._core.call_async(
@@ -628,7 +646,7 @@ class UploadQueuePage(QWidget):
         self._clear_filters_btn.setVisible(bool(query) or stage_val != "all")
 
         total = len(self._tasks)
-        self._count_badge.setText(f"{total} {'task' if total == 1 else 'tasks'}")
+        self._count_badge.setText(tr(f"{total} {'task' if total == 1 else 'tasks'}"))
 
         active_stages = {"preparing", "browser_starting", "authenticating", "uploading", "processing", "details_saving", "visibility_configuring", "verifying"}
         active_cnt = 0
@@ -700,7 +718,7 @@ class UploadQueuePage(QWidget):
             self._table.setItem(
                 r, 8, QTableWidgetItem(f"{t.get('retry_count', 0)}/{t.get('max_retries', 3)}")
             )
-            detail = t.get("error_message") or t.get("scheduled_publish_utc") or t.get("scheduled_at") or ""
+            detail = t.get("error_message") or _format_task_schedule(t) or ""
             self._table.setItem(r, 9, QTableWidgetItem(str(detail)))
 
         if restore_row >= 0:
@@ -791,7 +809,7 @@ class UploadQueuePage(QWidget):
         self._insp_pbar.setProperty("error", "true" if stage in ("failed", "requires_attention", "cancelled") else "false")
         if is_indet:
             self._insp_pbar.setRange(0, 0)
-            self._insp_pct_lbl.setText("In progress")
+            self._insp_pct_lbl.setText(tr("In progress"))
         else:
             self._insp_pbar.setRange(0, 100)
             self._insp_pbar.setValue(pct)
@@ -800,15 +818,17 @@ class UploadQueuePage(QWidget):
         self._insp_pbar.style().polish(self._insp_pbar)
 
         yt_id = str(t.get("youtube_video_id") or "—")
-        sched = str(t.get("scheduled_publish_utc") or t.get("scheduled_at") or "Immediate")
+        sched = _format_task_schedule(t) or "Immediate"
         err = str(t.get("error_message") or "").strip()
         err_wrap = err.replace("\\", "\\\u200b").replace("/", "/\u200b") if err else "None"
         self._insp_meta_lbl.setText(
-            f"Channel: {t.get('channel_name') or ''}\n"
-            f"Visibility: {str(t.get('visibility', 'private')).upper()}  ·  Retries: {t.get('retry_count', 0)}/{t.get('max_retries', 3)}\n"
-            f"YouTube ID: {yt_id}\n"
-            f"Schedule: {sched}\n"
-            f"Last Error: {err_wrap}"
+            tr(
+                f"Channel: {t.get('channel_name') or ''}\n"
+                f"Visibility: {str(t.get('visibility', 'private')).upper()}  ·  Retries: {t.get('retry_count', 0)}/{t.get('max_retries', 3)}\n"
+                f"YouTube ID: {yt_id}\n"
+                f"Schedule: {sched}\n"
+                f"Last Error: {err_wrap}"
+            )
         )
 
         self._core.call_async(

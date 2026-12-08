@@ -20,6 +20,7 @@ from PySide6.QtCore import QDate
 
 from services.core_client import CoreClient
 from ui.components import StatusBadge
+from ui.i18n import tr
 
 
 class ConflictResolutionDialog(QDialog):
@@ -158,7 +159,7 @@ class ConflictResolutionDialog(QDialog):
             "RESOLVE_SCHEDULE_CONFLICTS",
             payload,
             on_success=lambda res: self._on_resolve_result(res, apply=apply),
-            on_error=lambda err: self.status_lbl.setText(f"Auto-resolve failed: {err}"),
+            on_error=lambda err: self.status_lbl.setText(tr(f"Auto-resolve failed: {err}")),
         )
 
     def _on_resolve_result(self, res: dict[str, Any], *, apply: bool) -> None:
@@ -174,7 +175,7 @@ class ConflictResolutionDialog(QDialog):
             slot_txt = (
                 f"{p.get('new_local', '')} ({p.get('timezone', '')})"
                 if p.get("new_local")
-                else "No slot in range"
+                else tr("No slot in range")
             )
             self.proposals_table.setItem(r, 2, QTableWidgetItem(slot_txt))
             self.proposals_table.setCellWidget(
@@ -185,11 +186,11 @@ class ConflictResolutionDialog(QDialog):
         if apply:
             self.resolved_applied = resolved_count > 0
             self.status_lbl.setText(
-                f"Applied auto-resolve: {resolved_count}/{len(self._proposals)} publications moved to valid slots."
+                tr(f"Applied auto-resolve: {resolved_count}/{len(self._proposals)} publications moved to valid slots.")
             )
             if resolved_count == len(self._proposals) and resolved_count > 0:
                 self.accept()
         else:
             self.status_lbl.setText(
-                f"Preview ready: {resolved_count}/{len(self._proposals)} conflicts can be resolved within range."
+                tr(f"Preview ready: {resolved_count}/{len(self._proposals)} conflicts can be resolved within range.")
             )

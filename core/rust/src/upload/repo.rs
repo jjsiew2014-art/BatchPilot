@@ -24,7 +24,7 @@ SELECT
     t.retry_count, t.max_retries, t.lock_owner, t.locked_at,
     t.scheduled_at, t.started_at, t.completed_at, t.verified_at,
     t.last_session_id, t.error_code, t.error_message,
-    t.subtitle_file_path, t.subtitle_language, t.subtitle_enabled, t.subtitle_verified, t.quick_batch_id,
+    t.subtitle_file_path, t.subtitle_language, t.subtitle_enabled, t.subtitle_verified, t.set_as_premiere, t.quick_batch_id,
     t.created_at, t.updated_at
 FROM upload_tasks t
 INNER JOIN videos v ON v.id = t.video_id

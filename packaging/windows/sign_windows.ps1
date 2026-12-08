@@ -28,7 +28,7 @@ if ([string]::IsNullOrWhiteSpace($CertPfx) -or -not (Test-Path $CertPfx)) {
 $Targets = @(
     (Join-Path $TargetDir "YTBatchStudio\YTBatchStudio.exe"),
     (Join-Path $TargetDir "YTBatchStudio\_internal\bin\ytbs-core.exe"),
-    (Join-Path $TargetDir "YTBatchStudio-1.0.2-win64-setup-UNSIGNED.exe")
+    (Join-Path $TargetDir "YTBatchStudio-1.0.4-win64-setup-UNSIGNED.exe")
 )
 
 foreach ($File in $Targets) {

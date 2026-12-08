@@ -109,6 +109,14 @@ pub struct QuickScanVideoItem {
     pub duplicate_in_library: bool,
     pub existing_video_id: Option<String>,
     pub duplicate_in_folder: bool,
+    #[serde(default)]
+    pub uploaded_on_channel: bool,
+    #[serde(default)]
+    pub queued_on_channel: bool,
+    #[serde(default = "default_none_status")]
+    pub channel_upload_status: String, // none | uploaded | queued | failed_previously
+    #[serde(default)]
+    pub uploaded_channel_names: Vec<String>,
     pub status: String, // READY | WARNING | INVALID | DUPLICATE
     pub warnings: Vec<String>,
     pub errors: Vec<String>,
@@ -237,6 +245,8 @@ pub struct QuickSubmitItemInput {
     pub scheduled_timezone: Option<String>,
     pub scheduled_local_datetime: Option<String>,
     #[serde(default)]
+    pub set_as_premiere: bool,
+    #[serde(default)]
     pub is_simulated: bool,
     #[serde(default)]
     pub allow_reupload: bool,
@@ -248,6 +258,38 @@ pub struct SubmitQuickBatchInput {
     pub channel_id: String,
     pub draft_id: Option<String>,
     pub items: Vec<QuickSubmitItemInput>,
+}
+
+#[derive(Debug, Clone, Deserialize)]
+pub struct CheckChannelDuplicateItemInput {
+    pub item_key: String,
+    pub video_path: String,
+    pub file_size: i64,
+    #[serde(default)]
+    pub sha256: String,
+}
+
+#[derive(Debug, Clone, Deserialize)]
+pub struct CheckChannelDuplicatesInput {
+    pub channel_id: Option<String>,
+    pub items: Vec<CheckChannelDuplicateItemInput>,
+}
+
+#[derive(Debug, Clone, Serialize)]
+pub struct CheckChannelDuplicateItemResult {
+    pub item_key: String,
+    pub sha256: String,
+    pub duplicate_in_library: bool,
+    pub existing_video_id: Option<String>,
+    pub uploaded_on_channel: bool,
+    pub queued_on_channel: bool,
+    pub channel_upload_status: String,
+    pub uploaded_channel_names: Vec<String>,
+    pub warning_message: Option<String>,
+}
+
+fn default_none_status() -> String {
+    "none".to_string()
 }
 
 fn default_public() -> String {

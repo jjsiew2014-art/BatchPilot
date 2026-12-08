@@ -29,8 +29,8 @@ async fn migrations_wal_backup_and_restart_persistence() {
         let paths = AppPaths::resolve(Some(data_dir.clone())).unwrap();
         let db = Database::connect_and_migrate(&paths).await.unwrap();
         let migs = db.applied_migrations().await.unwrap();
-        assert_eq!(migs.len(), 13);
-        for v in 1..=13 {
+        assert_eq!(migs.len(), 15);
+        for v in 1..=15 {
             assert_eq!(migs[(v - 1) as usize].0, v);
         }
 

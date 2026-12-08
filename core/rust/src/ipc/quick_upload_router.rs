@@ -1,6 +1,7 @@
 use crate::quick_upload::models::{
-    CreateTagTemplateInput, PreviewQuickBatchScheduleInput, SaveQuickUploadDraftInput,
-    SubmitQuickBatchInput, UpdateTagTemplateInput, UpsertChannelPlaylistsInput,
+    CheckChannelDuplicatesInput, CreateTagTemplateInput, PreviewQuickBatchScheduleInput,
+    SaveQuickUploadDraftInput, SubmitQuickBatchInput, UpdateTagTemplateInput,
+    UpsertChannelPlaylistsInput,
 };
 use crate::quick_upload::{repo, scanner, scheduler_bridge, service};
 use crate::services::{AppContext, ServiceError};
@@ -23,10 +24,25 @@ pub async fn dispatch_quick_upload(
                 .get("stability_ms")
                 .and_then(|v| v.as_u64())
                 .unwrap_or(300);
-            let summary =
-                scanner::scan_quick_upload_folder(ctx, &folder_path, recursive, stability_ms)
-                    .await?;
+            let channel_id = payload
+                .get("channel_id")
+                .and_then(|v| v.as_str())
+                .map(str::trim)
+                .filter(|s| !s.is_empty());
+            let summary = scanner::scan_quick_upload_folder_for_channel(
+                ctx,
+                &folder_path,
+                recursive,
+                stability_ms,
+                channel_id,
+            )
+            .await?;
             serde_json::to_value(summary).unwrap()
+        }
+        "CHECK_QUICK_UPLOAD_CHANNEL_DUPLICATES" => {
+            let input: CheckChannelDuplicatesInput = parse_payload(payload)?;
+            let items = scanner::check_quick_upload_channel_duplicates(ctx, input).await?;
+            json!({ "items": items })
         }
         "GET_CHANNEL_QUICK_CONTEXT" => {
             let channel_id = required_str(&payload, "channel_id")?;

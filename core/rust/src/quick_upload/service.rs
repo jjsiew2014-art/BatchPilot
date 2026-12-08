@@ -259,10 +259,74 @@ pub async fn submit_quick_upload_batch(
         }
         let canon = canonical_path_string(&p);
 
-        // 1. Resolve existing video row or import via existing Rust importer (streaming SHA-256)
-        let video_rec = if let Some(existing_by_path) =
+        // 0. Pre-validate item inputs BEFORE touching `videos` table so invalid items never leave stale library rows
+        if let Some(ref tp) = item
+            .thumbnail_path
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+        {
+            if !Path::new(tp).is_file() {
+                item_errors.push(json!({
+                    "item_key": item.item_key,
+                    "error": format!("Assigned thumbnail file missing: {tp}")
+                }));
+                continue;
+            }
+        }
+        if item.description_source != "none"
+            && item.description_source != "approved"
+            && item.description.trim().is_empty()
+        {
+            let fname = p
+                .file_name()
+                .and_then(|n| n.to_str())
+                .unwrap_or(&item.video_path);
+            item_errors.push(json!({
+                "item_key": item.item_key,
+                "error": format!("Description is empty for '{}' (never silently replaced with empty text).", fname)
+            }));
+            continue;
+        }
+
+        // 1. Resolve existing video row (refreshing hash/metadata if overwritten on disk) or import via Rust importer
+        let video_rec = if let Some(mut existing_by_path) =
             video_repo::find_by_file_path(ctx.db.pool(), &canon).await?
         {
+            let disk_len = std::fs::metadata(&p).map(|m| m.len() as i64).unwrap_or(-1);
+            if disk_len != existing_by_path.file_size {
+                if let Ok(h) = crate::hashing::compute_sha256_async(p.clone(), false).await {
+                    if h.sha256 != existing_by_path.sha256 || (h.bytes_read as i64) != existing_by_path.file_size {
+                        let meta_path = p.clone();
+                        let meta = tokio::task::spawn_blocking(move || {
+                            crate::file_scanner::extract_video_metadata_optional(&meta_path)
+                        })
+                        .await
+                        .unwrap_or_default();
+                        let now = Utc::now().to_rfc3339();
+                        video_repo::update_file_content_metadata(
+                            ctx.db.pool(),
+                            &existing_by_path.id,
+                            h.bytes_read as i64,
+                            &h.sha256,
+                            meta.duration_seconds,
+                            meta.width,
+                            meta.height,
+                            meta.format_name.as_deref(),
+                            &now,
+                        )
+                        .await?;
+                        existing_by_path.file_size = h.bytes_read as i64;
+                        existing_by_path.sha256 = h.sha256;
+                        existing_by_path.duration_seconds = meta.duration_seconds;
+                        existing_by_path.width = meta.width;
+                        existing_by_path.height = meta.height;
+                        existing_by_path.format_name = meta.format_name;
+                        existing_by_path.is_missing = false;
+                        existing_by_path.updated_at = now;
+                    }
+                }
+            }
             existing_by_path
         } else {
             let summary =
@@ -539,6 +603,7 @@ pub async fn submit_quick_upload_batch(
                 subtitle_file_path: item.subtitle_path.clone(),
                 subtitle_language: Some(item.subtitle_language.clone()),
                 subtitle_enabled: item.subtitle_enabled,
+                set_as_premiere: item.visibility == "scheduled" && item.set_as_premiere,
                 quick_batch_id: Some(input.quick_batch_id.trim().to_string()),
                 is_simulated: item.is_simulated,
                 allow_reupload: item.allow_reupload,

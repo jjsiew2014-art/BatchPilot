@@ -28,6 +28,7 @@ from PySide6.QtWidgets import (
 
 from services.core_client import CoreClient
 from services.worker_manager import WorkerManager
+from ui.i18n import tr
 from ui.components.quick_upload_widgets import (
     FlowLayout,
     OverrideBadge,
@@ -469,28 +470,28 @@ class TemplateManagerView(QWidget):
     def _live_validate_and_preview(self) -> None:
         src = self._editor.toPlainText()
         line_cnt = max(1, src.count("\n") + 1) if src else 1
-        self._editor_stats_lbl.setText(f"{len(src)} chars · {line_cnt} lines")
+        self._editor_stats_lbl.setText(tr(f"{len(src)} chars · {line_cnt} lines"))
 
         ctx = self._sample_context()
         res = self._workers.inspect_template(src, ctx)
         if not res.is_valid:
             self._status_badge.set_state("Syntax Error", "error")
             self._validation_label.setStyleSheet("font-size: 11px; color: #F16D75;")
-            self._validation_label.setText(f"Validation Error: {res.syntax_error}")
+            self._validation_label.setText(tr(f"Validation Error: {res.syntax_error}"))
             self._preview.clear()
-            self._preview_chars_lbl.setText("0 / 5,000 chars")
+            self._preview_chars_lbl.setText(tr("0 / 5,000 chars"))
             return
 
         self._status_badge.set_state("Valid Jinja2", "ready")
         self._validation_label.setStyleSheet("font-size: 11px; color: #38C998;")
         self._validation_label.setText(
-            f"Valid Jinja2 template · Variables: {', '.join(res.referenced_variables) or 'none'}"
+            tr(f"Valid Jinja2 template · Variables: {', '.join(res.referenced_variables) or 'none'}")
         )
         try:
             rendered = self._workers.render_template(src, ctx)
             self._preview.setPlainText(rendered)
             pv_len = len(rendered)
-            self._preview_chars_lbl.setText(f"{pv_len:,} / 5,000 chars")
+            self._preview_chars_lbl.setText(tr(f"{pv_len:,} / 5,000 chars"))
             self._preview_chars_lbl.setStyleSheet(
                 "font-size: 11px; color: #F0AD55;"
                 if pv_len > 5000
@@ -504,8 +505,8 @@ class TemplateManagerView(QWidget):
     def _new_blank(self) -> None:
         self._current_id = None
         self._list.clearSelection()
-        self._editor_mode_lbl.setText("New Template")
-        self._version_badge.setText("Draft")
+        self._editor_mode_lbl.setText(tr("New Template"))
+        self._version_badge.setText(tr("Draft"))
         self._default_badge.setVisible(False)
         self._dup_btn.setEnabled(False)
         self._del_btn.setEnabled(False)

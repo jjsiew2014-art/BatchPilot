@@ -90,7 +90,9 @@ async fn quick_upload_folder_scanner_matching_ambiguity_and_duplicates() {
     let b = summary.items.iter().find(|i| i.filename == "Song_B.mov").unwrap();
     assert!(b.duplicate_in_library);
     assert!(b.existing_video_id.is_some());
-    assert_eq!(b.status, "DUPLICATE");
+    assert!(!b.uploaded_on_channel);
+    assert!(!b.queued_on_channel);
+    assert_eq!(b.status, "READY");
 
     let amb = summary.items.iter().find(|i| i.filename == "Song_Amb.mkv").unwrap();
     assert!(amb.thumbnail_ambiguous);
@@ -409,6 +411,7 @@ async fn quick_upload_templates_playlists_drafts_and_idempotent_submission() {
             scheduled_publish_utc: Some("2028-02-01T10:00:00Z".to_string()),
             scheduled_timezone: Some("UTC".to_string()),
             scheduled_local_datetime: Some("2028-02-01T10:00".to_string()),
+            set_as_premiere: true,
             is_simulated: false,
             allow_reupload: false,
         }],
@@ -421,6 +424,7 @@ async fn quick_upload_templates_playlists_drafts_and_idempotent_submission() {
     assert_eq!(tasks1.len(), 1);
     assert_eq!(tasks1[0]["subtitle_enabled"], true);
     assert_eq!(tasks1[0]["subtitle_language"], "en");
+    assert_eq!(tasks1[0]["set_as_premiere"], true);
     assert_eq!(tasks1[0]["quick_batch_id"], "batch-idemp-001");
     assert_eq!(tasks1[0]["audience_setting"], "not_made_for_kids");
     assert_eq!(tasks1[0]["playlist_name"], "Deep Focus");
@@ -464,6 +468,7 @@ async fn quick_upload_templates_playlists_drafts_and_idempotent_submission() {
             scheduled_publish_utc: None,
             scheduled_timezone: None,
             scheduled_local_datetime: None,
+            set_as_premiere: true,
             is_simulated: false,
             allow_reupload: false,
         }],
@@ -475,6 +480,7 @@ async fn quick_upload_templates_playlists_drafts_and_idempotent_submission() {
     assert_eq!(tasks_none.len(), 1);
     assert!(tasks_none[0]["description_version_id"].is_null());
     assert_eq!(tasks_none[0]["subtitle_enabled"], false);
+    assert_eq!(tasks_none[0]["set_as_premiere"], false);
     assert!(tasks_none[0]["scheduled_publication_id"].as_str().is_some());
     let pubs_none = res_none["scheduled_publications"].as_array().unwrap();
     assert_eq!(pubs_none.len(), 1);
@@ -537,4 +543,241 @@ async fn quick_upload_templates_playlists_drafts_and_idempotent_submission() {
     assert_eq!(cal_pub.publishing_mode, "immediate_handoff");
     assert_eq!(cal_pub.visibility, "private");
     let _ = Utc::now();
+}
+
+#[tokio::test]
+async fn channel_scoped_duplicate_detection_and_recovery_semantics() {
+    let tmp = TempDir::new().unwrap();
+    let ctx = make_ctx(&tmp).await;
+
+    let ch_a = channel_service::create_channel(
+        &ctx,
+        CreateChannelInput {
+            name: "Channel Alpha".to_string(),
+            url: "https://youtube.com/@alpha".to_string(),
+            is_enabled: true,
+            notes: String::new(),
+            profile_dir: None,
+            default_template_id: None,
+            account_group: String::new(),
+        },
+    )
+    .await
+    .unwrap();
+    let ch_b = channel_service::create_channel(
+        &ctx,
+        CreateChannelInput {
+            name: "Channel Beta".to_string(),
+            url: "https://youtube.com/@beta".to_string(),
+            is_enabled: true,
+            notes: String::new(),
+            profile_dir: None,
+            default_template_id: None,
+            account_group: String::new(),
+        },
+    )
+    .await
+    .unwrap();
+
+    let folder = tmp.path().join("dup_suite");
+    std::fs::create_dir_all(&folder).unwrap();
+    let v1 = folder.join("Video_One.mp4");
+    let v2 = folder.join("Video_Two.mp4");
+    std::fs::write(&v1, b"UNIQUE_VIDEO_ONE_PAYLOAD_111").unwrap();
+    std::fs::write(&v2, b"UNIQUE_VIDEO_TWO_PAYLOAD_222").unwrap();
+
+    // 1. Pre-import both into Video Library (neither uploaded yet) -> both MUST scan as READY, not DUPLICATE
+    video_service::import_video_files(&ctx, vec![v1.clone(), v2.clone()], "Library Seed", false, false)
+        .await
+        .unwrap();
+
+    let scan_before = scanner::scan_quick_upload_folder_for_channel(
+        &ctx,
+        folder.to_str().unwrap(),
+        false,
+        10,
+        Some(&ch_a.id),
+    )
+    .await
+    .unwrap();
+    for item in &scan_before.items {
+        assert!(item.duplicate_in_library);
+        assert!(!item.uploaded_on_channel);
+        assert!(!item.queued_on_channel);
+        assert_eq!(item.channel_upload_status, "none");
+        assert_eq!(item.status, "READY");
+    }
+
+    // 2. Submit ONLY Video_One to Channel Alpha -> Video_One becomes DUPLICATE (queued) on Alpha,
+    //    while Video_Two remains READY on Alpha, and BOTH remain READY on Channel Beta!
+    let sub1 = qservice::submit_quick_upload_batch(
+        &ctx,
+        SubmitQuickBatchInput {
+            quick_batch_id: "dup-batch-1".to_string(),
+            channel_id: ch_a.id.clone(),
+            draft_id: None,
+            items: vec![QuickSubmitItemInput {
+                item_key: v1.to_string_lossy().to_string(),
+                video_path: v1.to_string_lossy().to_string(),
+                title: "Video One".to_string(),
+                description: "Desc 1".to_string(),
+                description_source: "custom".to_string(),
+                template_id: None,
+                description_version_id: None,
+                thumbnail_path: None,
+                audience_setting: Some("not_made_for_kids".to_string()),
+                tags: None,
+                playlist_name: None,
+                subtitle_enabled: false,
+                subtitle_path: None,
+                subtitle_language: String::new(),
+                visibility: "private".to_string(),
+                scheduled_publish_utc: None,
+                scheduled_timezone: Some("UTC".to_string()),
+                scheduled_local_datetime: None,
+                set_as_premiere: false,
+                is_simulated: false,
+                allow_reupload: false,
+            }],
+        },
+    )
+    .await
+    .unwrap();
+    let task_id_1 = sub1["tasks"][0]["id"].as_str().unwrap().to_string();
+
+    let scan_alpha = scanner::scan_quick_upload_folder_for_channel(
+        &ctx,
+        folder.to_str().unwrap(),
+        false,
+        10,
+        Some(&ch_a.id),
+    )
+    .await
+    .unwrap();
+    let a_v1 = scan_alpha.items.iter().find(|i| i.filename == "Video_One.mp4").unwrap();
+    let a_v2 = scan_alpha.items.iter().find(|i| i.filename == "Video_Two.mp4").unwrap();
+    assert!(a_v1.queued_on_channel);
+    assert_eq!(a_v1.status, "DUPLICATE");
+    assert!(!a_v2.queued_on_channel && !a_v2.uploaded_on_channel);
+    assert_eq!(a_v2.status, "READY");
+
+    let scan_beta = scanner::scan_quick_upload_folder_for_channel(
+        &ctx,
+        folder.to_str().unwrap(),
+        false,
+        10,
+        Some(&ch_b.id),
+    )
+    .await
+    .unwrap();
+    let b_v1 = scan_beta.items.iter().find(|i| i.filename == "Video_One.mp4").unwrap();
+    assert!(!b_v1.queued_on_channel && !b_v1.uploaded_on_channel);
+    assert_eq!(b_v1.status, "READY");
+    assert_eq!(b_v1.uploaded_channel_names, vec!["Channel Alpha".to_string()]);
+
+    // 3. Lightweight channel-switch check matches full scan results
+    let recheck = scanner::check_quick_upload_channel_duplicates(
+        &ctx,
+        ytbs_core::quick_upload::models::CheckChannelDuplicatesInput {
+            channel_id: Some(ch_a.id.clone()),
+            items: scan_beta
+                .items
+                .iter()
+                .map(|i| ytbs_core::quick_upload::models::CheckChannelDuplicateItemInput {
+                    item_key: i.item_key.clone(),
+                    video_path: i.video_path.clone(),
+                    file_size: i.file_size,
+                    sha256: i.sha256.clone(),
+                })
+                .collect(),
+        },
+    )
+    .await
+    .unwrap();
+    let rc_v1 = recheck.iter().find(|r| r.item_key == b_v1.item_key).unwrap();
+    assert!(rc_v1.queued_on_channel);
+    assert_eq!(rc_v1.channel_upload_status, "queued");
+
+    // 4. Cancel task 1 on Channel Alpha -> Video_One must become READY again and allow clean re-submission
+    //    with allow_reupload=false (no SQLite UNIQUE constraint failure!)
+    ytbs_core::upload::service::update_upload_stage(
+        &ctx,
+        ytbs_core::upload::models::UpdateUploadStageInput {
+            task_id: task_id_1.clone(),
+            session_id: None,
+            stage: "cancelled".to_string(),
+            progress_percent: None,
+            progress_indeterminate: None,
+            youtube_video_id: None,
+            youtube_video_url: None,
+            error_code: None,
+            error_message: None,
+            message: Some("Cancelled by user".to_string()),
+            event_name: None,
+        },
+    )
+    .await
+    .unwrap();
+
+    let scan_after_cancel = scanner::scan_quick_upload_folder_for_channel(
+        &ctx,
+        folder.to_str().unwrap(),
+        false,
+        10,
+        Some(&ch_a.id),
+    )
+    .await
+    .unwrap();
+    let a_v1_cancelled = scan_after_cancel
+        .items
+        .iter()
+        .find(|i| i.filename == "Video_One.mp4")
+        .unwrap();
+    assert!(!a_v1_cancelled.queued_on_channel && !a_v1_cancelled.uploaded_on_channel);
+    assert_eq!(a_v1_cancelled.channel_upload_status, "failed_previously");
+    assert_eq!(a_v1_cancelled.status, "READY");
+
+    let sub_retry = qservice::submit_quick_upload_batch(
+        &ctx,
+        SubmitQuickBatchInput {
+            quick_batch_id: "dup-batch-retry".to_string(),
+            channel_id: ch_a.id.clone(),
+            draft_id: None,
+            items: vec![QuickSubmitItemInput {
+                item_key: v1.to_string_lossy().to_string(),
+                video_path: v1.to_string_lossy().to_string(),
+                title: "Video One Retry".to_string(),
+                description: "Desc 1 Retry".to_string(),
+                description_source: "custom".to_string(),
+                template_id: None,
+                description_version_id: None,
+                thumbnail_path: None,
+                audience_setting: Some("not_made_for_kids".to_string()),
+                tags: None,
+                playlist_name: None,
+                subtitle_enabled: false,
+                subtitle_path: None,
+                subtitle_language: String::new(),
+                visibility: "private".to_string(),
+                scheduled_publish_utc: None,
+                scheduled_timezone: Some("UTC".to_string()),
+                scheduled_local_datetime: None,
+                set_as_premiere: false,
+                is_simulated: false,
+                allow_reupload: false,
+            }],
+        },
+    )
+    .await
+    .unwrap();
+    assert_eq!(sub_retry["tasks"].as_array().unwrap().len(), 1);
+
+    // 5. Overwrite Video_Two at the exact same path with new bytes -> import & submit refresh hash cleanly
+    std::fs::write(&v2, b"REPLACED_VIDEO_TWO_LONGER_CONTENT_999999").unwrap();
+    let reimport = video_service::import_video_files(&ctx, vec![v2.clone()], "Overwrite", false, false)
+        .await
+        .unwrap();
+    assert_eq!(reimport.imported.len(), 1);
+    assert_eq!(reimport.duplicates_skipped.len(), 0);
+    assert_eq!(reimport.imported[0].file_size, 40);
 }

@@ -1,4 +1,4 @@
-"""Self-contained Windows GUI & CLI Installer / Upgrader / Uninstaller for BatchPilot v1.0.2."""
+"""Self-contained Windows GUI & CLI Installer / Upgrader / Uninstaller for BatchPilot v1.0.4."""
 
 from __future__ import annotations
 
@@ -16,8 +16,8 @@ from datetime import datetime, timezone
 from pathlib import Path
 
 APP_NAME = "BatchPilot"
-APP_VERSION = "1.0.2"
-BUILD_NUMBER = 102
+APP_VERSION = "1.0.4"
+BUILD_NUMBER = 104
 PAYLOAD_ZIP_NAME = "YTBatchStudio_payload.zip"
 ICON_FILENAME = "batchpilot_icon.ico"
 

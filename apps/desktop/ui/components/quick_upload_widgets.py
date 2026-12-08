@@ -5,6 +5,7 @@ from __future__ import annotations
 from PySide6.QtCore import QPoint, QRect, QRectF, QSize, Qt
 from PySide6.QtGui import QColor, QIcon, QPainter, QPainterPath, QPen, QPixmap
 
+from ui.i18n import tr
 from ui.styles.theme_manager import is_light_theme
 from PySide6.QtWidgets import (
     QFrame,
@@ -555,20 +556,23 @@ class OverrideBadge(QLabel):
 
     def __init__(self, text: str = "Inherited", tone: str = "inherited", parent=None) -> None:
         super().__init__(text, parent)
+        self._raw_text = text
         self._tone = tone
         self.setAlignment(Qt.AlignmentFlag.AlignCenter)
         self.setSizePolicy(QSizePolicy.Policy.Fixed, QSizePolicy.Policy.Fixed)
         self.set_state(text, tone)
 
     def set_state(self, text: str, tone: str = "inherited") -> None:
+        self._raw_text = text
         self._tone = tone
-        self.setText(text)
+        self.setText(tr(text))
         if is_light_theme():
             palette = {
                 "inherited": ("#F1F5F9", "#CBD5E1", "#64748B"),
                 "custom": ("#EEF2FF", "#A5B4FC", "#4338CA"),
                 "ready": ("#ECFDF5", "#6EE7B7", "#047857"),
                 "warning": ("#FFFBEB", "#FCD34D", "#B45309"),
+                "none": ("#ECFEFF", "#67E8F9", "#0E7490"),
                 "error": ("#FEF2F2", "#FCA5A5", "#B91C1C"),
                 "unavailable": ("#F1F5F9", "#CBD5E1", "#64748B"),
                 "disabled": ("#F1F5F9", "#CBD5E1", "#64748B"),
@@ -579,6 +583,7 @@ class OverrideBadge(QLabel):
                 "custom": ("#1D2140", "#4950A8", "#A5AAFF"),
                 "ready": ("#132E26", "#246B54", "#38C998"),
                 "warning": ("#2E2414", "#7A5622", "#F0AD55"),
+                "none": ("#112A32", "#1F6275", "#22D3EE"),
                 "error": ("#311A20", "#7D2F3A", "#F16D75"),
                 "unavailable": ("#1C212A", "#2C3544", "#758398"),
                 "disabled": ("#1C212A", "#2C3544", "#758398"),
@@ -589,8 +594,11 @@ class OverrideBadge(QLabel):
             "border-radius: 9px; padding: 2px 8px; font-size: 11px; font-weight: 600;"
         )
 
+    def refresh_language(self) -> None:
+        self.set_state(self._raw_text, self._tone)
+
     def refresh_theme(self) -> None:
-        self.set_state(self.text(), self._tone)
+        self.set_state(self._raw_text, self._tone)
 
 
 class EmptyStateWidget(QFrame):

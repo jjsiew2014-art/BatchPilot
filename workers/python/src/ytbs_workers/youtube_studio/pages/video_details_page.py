@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 from datetime import date, datetime
+import logging
 from pathlib import Path
 import re
 from typing import Any
@@ -11,6 +12,8 @@ from ytbs_workers.browser import BrowserError
 
 from .base_page import BaseStudioPage
 from .upload_page import extract_youtube_video_id
+
+logger = logging.getLogger(__name__)
 
 
 class VideoDetailsPage(BaseStudioPage):
@@ -1121,6 +1124,139 @@ class VisibilityPage(BaseStudioPage):
             return (await _read_editable(d_loc), await _read_editable(t_loc))
         except Exception:
             return ("", "")
+
+    async def set_schedule_premiere(self, enabled: bool = True) -> bool:
+        """Toggle the 'Set as Premiere' checkbox inside YouTube Studio's Schedule section."""
+        try:
+            cb = await self.find(
+                "schedule_premiere_checkbox",
+                stage="visibility_configuring",
+                timeout_ms=4000,
+            )
+        except Exception:
+            logger.warning(
+                "Could not locate 'Set as Premiere' checkbox in YouTube Studio Schedule section; "
+                "skipping Premiere toggle (for example, Shorts do not support Premiere)."
+            )
+            return False
+
+        async def _inspect_state() -> tuple[bool, bool]:
+            try:
+                res = await cb.evaluate(
+                    """(el) => {
+                        const tag = (el.tagName || '').toLowerCase();
+                        if (tag === 'input' && (el.type || '').toLowerCase() === 'checkbox') {
+                            return { checked: Boolean(el.checked), disabled: Boolean(el.disabled) };
+                        }
+                        const inner = el.querySelector('#checkbox, [role="checkbox"], input[type="checkbox"]');
+                        const ariaSelf = (el.getAttribute('aria-checked') || '').toLowerCase();
+                        const ariaInner = inner ? (inner.getAttribute('aria-checked') || '').toLowerCase() : '';
+                        const checked = Boolean(
+                            el.checked === true
+                            || el.hasAttribute('checked')
+                            || ariaSelf === 'true'
+                            || ariaInner === 'true'
+                            || (inner && inner.checked === true)
+                        );
+                        const disabled = Boolean(
+                            el.disabled === true
+                            || el.hasAttribute('disabled')
+                            || (el.getAttribute('aria-disabled') || '').toLowerCase() === 'true'
+                            || (inner && (
+                                inner.disabled === true
+                                || inner.hasAttribute('disabled')
+                                || (inner.getAttribute('aria-disabled') || '').toLowerCase() === 'true'
+                            ))
+                        );
+                        return { checked, disabled };
+                    }"""
+                )
+                if isinstance(res, dict):
+                    return (bool(res.get("checked")), bool(res.get("disabled")))
+            except Exception:
+                pass
+            return (False, False)
+
+        is_checked, is_disabled = await _inspect_state()
+        if is_disabled:
+            logger.warning(
+                "'Set as Premiere' checkbox is disabled in YouTube Studio; continuing with standard scheduled publish."
+            )
+            return False
+        if is_checked == enabled:
+            return True
+
+        # Click inner #checkbox for Polymer ytcp-checkbox-lit when present, otherwise click host element
+        try:
+            inner = cb.locator("#checkbox, [role='checkbox'], input[type='checkbox']").first
+            if await inner.count() > 0 and await inner.is_visible():
+                await self.safe_click(inner, timeout_ms=4000)
+            else:
+                await self.safe_click(cb, timeout_ms=4000)
+        except Exception:
+            await self.safe_click(cb, timeout_ms=4000)
+
+        await self.page.wait_for_timeout(200)
+        is_checked, _ = await _inspect_state()
+        if is_checked == enabled:
+            return True
+
+        # Fallback: direct JS click in case Polymer shadow/overlay intercepted pointer click
+        try:
+            await cb.evaluate(
+                """(el) => {
+                    const inner = el.querySelector('#checkbox, [role="checkbox"], input[type="checkbox"]');
+                    if (inner && typeof inner.click === 'function') {
+                        inner.click();
+                    } else if (typeof el.click === 'function') {
+                        el.click();
+                    }
+                }"""
+            )
+            await self.page.wait_for_timeout(200)
+        except Exception:
+            pass
+
+        is_checked, _ = await _inspect_state()
+        if is_checked != enabled:
+            raise BrowserError(
+                "PREMIERE_TOGGLE_FAILED",
+                f"Failed to set YouTube Studio 'Set as Premiere' checkbox to {enabled}.",
+                channel_id=self.channel_id,
+            )
+        return True
+
+    async def read_schedule_timezone_hint(self) -> str:
+        """Read any visible timezone text/tooltip from YouTube Studio's Schedule panel."""
+        if not hasattr(self.page, "evaluate"):
+            return ""
+        try:
+            hint = await self.page.evaluate(
+                """() => {
+                    const roots = document.querySelectorAll(
+                        "#timezone-select-button, ytcp-timezone-picker, #schedule-type, #second-container"
+                    );
+                    for (const root of roots) {
+                        const r = root.getBoundingClientRect();
+                        if (r.width === 0 && r.height === 0) continue;
+                        const aria = (root.getAttribute("aria-label") || "").trim();
+                        if (/(gmt|utc|time\\s*zone|时区|時區)/i.test(aria) && /([+-]\\d{1,2}:?\\d{0,2}|[A-Za-z]+\\/[A-Za-z_]+)/.test(aria)) {
+                            return aria;
+                        }
+                        const txt = (root.innerText || root.textContent || "").trim();
+                        for (const line of txt.split(/\\r?\\n/)) {
+                            const s = line.trim();
+                            if (/^(?:gmt|utc)\\s*[+-]\\d{1,2}(?::\\d{2})?/i.test(s) || /^[A-Za-z]+\\/[A-Za-z_]+/.test(s)) {
+                                return s;
+                            }
+                        }
+                    }
+                    return "";
+                }"""
+            )
+            return str(hint or "").strip()
+        except Exception:
+            return ""
 
     async def click_done_or_publish(self, expected_visibility: str | None = None) -> bool:
         uploads_dlg = self.page.locator("ytcp-uploads-dialog").first

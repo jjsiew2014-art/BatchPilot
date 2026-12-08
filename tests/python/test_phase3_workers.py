@@ -50,7 +50,8 @@ def test_iana_timezones_and_dst_formatting() -> None:
     assert not validate_timezone_name("Invalid/Mars_Time")
 
     zones = list_common_iana_timezones()
-    assert "Asia/Kuala_Lumpur" in zones[:10]
+    assert "Asia/Kuala_Lumpur" in zones
+    assert "UTC" in zones
 
     # KL is UTC+8
     assert format_utc_in_timezone("2030-05-01T01:00:00Z", "Asia/Kuala_Lumpur") == "2030-05-01 09:00 (Asia/Kuala_Lumpur)"

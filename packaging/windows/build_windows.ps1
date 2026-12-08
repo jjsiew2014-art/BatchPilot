@@ -1,4 +1,4 @@
-# End-to-End Windows x86_64 Release Build Script for YT Batch Studio v1.0.2
+# End-to-End Windows x86_64 Release Build Script for YT Batch Studio v1.0.4
 $ErrorActionPreference = "Stop"
 
 $RepoRoot = (Resolve-Path (Join-Path $PSScriptRoot "..\..")).Path
@@ -66,7 +66,7 @@ $SetupIcon = Join-Path $RepoRoot "apps\desktop\ui\assets\batchpilot_icon.ico"
     --onefile `
     --windowed `
     --icon $SetupIcon `
-    --name "YTBatchStudio-1.0.2-win64-setup-UNSIGNED" `
+    --name "YTBatchStudio-1.0.4-win64-setup-UNSIGNED" `
     --distpath $DistDir `
     --workpath (Join-Path $BuildDir "pyinstaller_setup") `
     --specpath $BuildDir `
@@ -75,14 +75,14 @@ $SetupIcon = Join-Path $RepoRoot "apps\desktop\ui\assets\batchpilot_icon.ico"
     $InstallerEntry
 if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
 
-$SetupExe = Join-Path $DistDir "YTBatchStudio-1.0.2-win64-setup-UNSIGNED.exe"
+$SetupExe = Join-Path $DistDir "YTBatchStudio-1.0.4-win64-setup-UNSIGNED.exe"
 if (-not (Test-Path $SetupExe)) {
     throw "Setup EXE missing at $SetupExe"
 }
 
 $ReleaseDir = Join-Path $RepoRoot "release"
 New-Item -ItemType Directory -Force -Path $ReleaseDir | Out-Null
-$ReleaseSetupExe = Join-Path $ReleaseDir "BatchPilot_v1.0.2_setup.exe"
+$ReleaseSetupExe = Join-Path $ReleaseDir "BatchPilot_v1.0.4_setup.exe"
 Copy-Item -Path $SetupExe -Destination $ReleaseSetupExe -Force
 
 Write-Host "[5/5] Writing SHA-256 Checksums..."
@@ -94,10 +94,10 @@ $HashReleaseSetup = (Get-FileHash -Path $ReleaseSetupExe -Algorithm SHA256).Hash
 @(
     "$HashApp *YTBatchStudio\YTBatchStudio.exe",
     "$HashCore *YTBatchStudio\_internal\bin\ytbs-core.exe",
-    "$HashSetup *YTBatchStudio-1.0.2-win64-setup-UNSIGNED.exe"
+    "$HashSetup *YTBatchStudio-1.0.4-win64-setup-UNSIGNED.exe"
 ) | Set-Content -Path (Join-Path $DistDir "SHA256SUMS-UNSIGNED.txt") -Encoding UTF8
 @(
-    "$HashReleaseSetup *BatchPilot_v1.0.2_setup.exe"
+    "$HashReleaseSetup *BatchPilot_v1.0.4_setup.exe"
 ) | Set-Content -Path (Join-Path $ReleaseDir "SHA256SUMS.txt") -Encoding UTF8
 
 Write-Host "Windows UNSIGNED build complete:"

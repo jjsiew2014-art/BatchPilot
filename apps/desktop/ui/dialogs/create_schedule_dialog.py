@@ -21,7 +21,8 @@ from PySide6.QtWidgets import (
     QVBoxLayout,
 )
 
-from ytbs_workers.scheduling import list_common_iana_timezones
+from ui.components import _TimezoneComboBox
+from ytbs_workers.scheduling import SYSTEM_TIMEZONE_SENTINEL
 
 
 class CreateScheduleDialog(QDialog):
@@ -120,18 +121,16 @@ class CreateScheduleDialog(QDialog):
         dt_row.addWidget(self.time_edit)
         form.addRow("Local Date & Time:", dt_row)
 
-        self.tz_combo = QComboBox()
-        self.tz_combo.setEditable(True)
-        self.tz_combo.addItems(list_common_iana_timezones())
-        init_tz = str((publication or {}).get("timezone") or "")
+        self.tz_combo = _TimezoneComboBox()
+        self.tz_combo.populate_timezones(include_system_default=True)
+        init_tz = str((publication or {}).get("timezone") or "").strip()
         if not init_tz:
             cid = self.channel_combo.currentData()
-            init_tz = str((self._profiles.get(cid) or {}).get("timezone") or "UTC")
-        idx = self.tz_combo.findText(init_tz)
-        if idx >= 0:
-            self.tz_combo.setCurrentIndex(idx)
-        else:
-            self.tz_combo.setEditText(init_tz)
+            prof = self._profiles.get(cid) or {}
+            prof_saved = bool(str(prof.get("id") or "").strip())
+            prof_tz = str(prof.get("timezone") or "").strip()
+            init_tz = prof_tz if (prof_saved and prof_tz) else SYSTEM_TIMEZONE_SENTINEL
+        self.tz_combo.set_timezone_value(init_tz)
         form.addRow("IANA Timezone:", self.tz_combo)
 
         self.visibility_combo = QComboBox()
@@ -244,24 +243,23 @@ class CreateScheduleDialog(QDialog):
             return
         cid = self.channel_combo.currentData()
         prof = self._profiles.get(cid)
-        if prof and prof.get("timezone"):
+        if prof and bool(str(prof.get("id") or "").strip()) and prof.get("timezone"):
             tz = str(prof["timezone"])
-            idx = self.tz_combo.findText(tz)
-            if idx >= 0:
-                self.tz_combo.setCurrentIndex(idx)
-            else:
-                self.tz_combo.setEditText(tz)
+        else:
+            tz = SYSTEM_TIMEZONE_SENTINEL
+        self.tz_combo.set_timezone_value(tz)
 
     def payload(self) -> dict[str, Any]:
         local_dt = f"{self.date_edit.date().toString('yyyy-MM-dd')}T{self.time_edit.time().toString('HH:mm')}"
         title_val = self.title_edit.text().strip() or None
+        resolved_tz = self.tz_combo.resolved_iana_timezone()
         if self._pub:
             return {
                 "id": self._pub["id"],
                 "channel_id": self.channel_combo.currentData(),
                 "title": title_val,
                 "local_datetime": local_dt,
-                "timezone": self.tz_combo.currentText().strip() or "UTC",
+                "timezone": resolved_tz,
                 "visibility": self.visibility_combo.currentText(),
                 "publishing_mode": self.mode_combo.currentText(),
                 "notes": self.notes_edit.toPlainText().strip(),
@@ -272,7 +270,7 @@ class CreateScheduleDialog(QDialog):
             "channel_id": self.channel_combo.currentData(),
             "title": title_val,
             "local_datetime": local_dt,
-            "timezone": self.tz_combo.currentText().strip() or "UTC",
+            "timezone": resolved_tz,
             "visibility": self.visibility_combo.currentText(),
             "publishing_mode": self.mode_combo.currentText(),
             "notes": self.notes_edit.toPlainText().strip(),

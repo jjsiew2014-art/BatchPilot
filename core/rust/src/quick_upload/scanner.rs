@@ -3,7 +3,10 @@ use crate::file_scanner::{
     normalize_stem, parse_caption_file, VideoMetadata,
 };
 use crate::hashing::compute_sha256_streaming;
-use crate::quick_upload::models::{QuickScanSummary, QuickScanVideoItem};
+use crate::quick_upload::models::{
+    CheckChannelDuplicateItemResult, CheckChannelDuplicatesInput, QuickScanSummary,
+    QuickScanVideoItem,
+};
 use crate::repositories::video_repo;
 use crate::services::{AppContext, ServiceError};
 use sha2::{Digest, Sha256};
@@ -146,7 +149,55 @@ fn parse_srt_stem_and_hint(path: &Path) -> (String, Option<String>) {
     (key, None)
 }
 
-/// Inspect `.srt` file cleanly without modifying it: verifies valid UTF-8/BOM text and `-->` cue markers.
+fn parse_srt_timestamp_ms(raw: &str) -> Result<u64, String> {
+    let token = raw.split_whitespace().next().unwrap_or("").trim();
+    let (hms, ms_str) = token
+        .split_once(',')
+        .or_else(|| token.split_once('.'))
+        .ok_or_else(|| format!("Invalid SRT timestamp '{token}'"))?;
+    if ms_str.len() != 3 || !ms_str.bytes().all(|b| b.is_ascii_digit()) {
+        return Err(format!("Invalid SRT milliseconds in '{token}'"));
+    }
+    let parts: Vec<&str> = hms.split(':').collect();
+    if parts.len() != 3 {
+        return Err(format!("Invalid SRT HH:MM:SS timestamp '{token}'"));
+    }
+    let hh: u64 = parts[0]
+        .parse()
+        .map_err(|_| format!("Invalid SRT hour in '{token}'"))?;
+    let mm: u64 = parts[1]
+        .parse()
+        .map_err(|_| format!("Invalid SRT minute in '{token}'"))?;
+    let ss: u64 = parts[2]
+        .parse()
+        .map_err(|_| format!("Invalid SRT second in '{token}'"))?;
+    let ms: u64 = ms_str
+        .parse()
+        .map_err(|_| format!("Invalid SRT millisecond in '{token}'"))?;
+    if mm >= 60 || ss >= 60 {
+        return Err(format!(
+            "SRT cue timing '{token}' has out-of-range minutes or seconds"
+        ));
+    }
+    Ok(((hh * 3600) + (mm * 60) + ss) * 1000 + ms)
+}
+
+fn parse_srt_timing_line(line: &str) -> Result<bool, String> {
+    if !line.contains("-->") {
+        return Ok(false);
+    }
+    let Some((lhs, rhs)) = line.split_once("-->") else {
+        return Err("Malformed SRT cue timing line".to_string());
+    };
+    let start_ms = parse_srt_timestamp_ms(lhs.trim())?;
+    let end_ms = parse_srt_timestamp_ms(rhs.trim())?;
+    if end_ms <= start_ms {
+        return Err("SRT cue end time must be strictly after start time".to_string());
+    }
+    Ok(true)
+}
+
+/// Inspect `.srt` file cleanly without modifying it: verifies valid UTF-8/BOM text and strict `-->` cue timings.
 pub fn inspect_srt_file(path: &Path) -> (bool, usize, String, Option<String>) {
     let raw = match std::fs::read(path) {
         Ok(b) => b,
@@ -171,10 +222,14 @@ pub fn inspect_srt_file(path: &Path) -> (bool, usize, String, Option<String>) {
     };
 
     let normalized = decoded.replace("\r\n", "\n");
-    let cue_count = normalized
-        .lines()
-        .filter(|line| line.contains("-->"))
-        .count();
+    let mut cue_count = 0usize;
+    for line in normalized.lines() {
+        match parse_srt_timing_line(line.trim()) {
+            Ok(true) => cue_count += 1,
+            Ok(false) => {}
+            Err(err) => return (false, 0, String::new(), Some(err)),
+        }
+    }
     if cue_count == 0 {
         return (
             false,
@@ -219,7 +274,6 @@ struct InspectedVideoWork {
     canon: String,
     filename: String,
     norm_stem: String,
-    key: String,
     ext: String,
     file_size: i64,
     mtime_ns: i128,
@@ -258,6 +312,16 @@ pub async fn scan_quick_upload_folder(
     folder_path: &str,
     recursive: bool,
     stability_ms: u64,
+) -> Result<QuickScanSummary, ServiceError> {
+    scan_quick_upload_folder_for_channel(ctx, folder_path, recursive, stability_ms, None).await
+}
+
+pub async fn scan_quick_upload_folder_for_channel(
+    ctx: &AppContext,
+    folder_path: &str,
+    recursive: bool,
+    stability_ms: u64,
+    channel_id: Option<&str>,
 ) -> Result<QuickScanSummary, ServiceError> {
     let raw_dir = PathBuf::from(folder_path.trim());
     if !raw_dir.is_dir() {
@@ -727,7 +791,6 @@ pub async fn scan_quick_upload_folder(
                     canon,
                     filename,
                     norm_stem,
-                    key,
                     ext,
                     file_size,
                     mtime_ns,
@@ -838,7 +901,27 @@ pub async fn scan_quick_upload_folder(
         }
     }
 
-    // 6. Deterministic assembly in sorted order
+    // 6. Batch-query real (non-simulated) per-channel upload/schedule activity for all hashed videos
+    let target_channel_id = channel_id.map(str::trim).filter(|s| !s.is_empty());
+    let hashed_sha256s: Vec<String> = inspected
+        .iter()
+        .filter(|w| !w.sha256.is_empty())
+        .map(|w| w.sha256.clone())
+        .collect::<HashSet<_>>()
+        .into_iter()
+        .collect();
+    let channel_activities =
+        video_repo::find_channel_upload_activity_by_sha256s(ctx.db.pool(), &hashed_sha256s).await?;
+    let mut activity_by_sha256: HashMap<String, Vec<video_repo::Sha256ChannelActivity>> =
+        HashMap::new();
+    for act in channel_activities {
+        activity_by_sha256
+            .entry(act.sha256.clone())
+            .or_default()
+            .push(act);
+    }
+
+    // 7. Deterministic assembly in sorted order
     let mut seen_hashes_in_folder: HashSet<String> = HashSet::new();
     let mut items: Vec<QuickScanVideoItem> = Vec::with_capacity(video_count);
     let mut thumbs_matched_count = 0usize;
@@ -853,6 +936,10 @@ pub async fn scan_quick_upload_folder(
         let mut dup_lib = false;
         let mut existing_video_id: Option<String> = None;
         let mut dup_folder = false;
+        let mut uploaded_on_channel = false;
+        let mut queued_on_channel = false;
+        let mut failed_previously_on_channel = false;
+        let mut uploaded_channel_names: Vec<String> = Vec::new();
 
         if !w.sha256.is_empty() {
             if !seen_hashes_in_folder.insert(w.sha256.clone()) {
@@ -863,12 +950,47 @@ pub async fn scan_quick_upload_folder(
             if let Some(first_id) = db_by_sha256.get(&w.sha256) {
                 dup_lib = true;
                 existing_video_id = Some(first_id.clone());
-                w.warnings.push(format!(
-                    "Already imported in Video Library (video ID {}).",
-                    &first_id[..8.min(first_id.len())]
-                ));
+            }
+            if let Some(acts) = activity_by_sha256.get(&w.sha256) {
+                let mut seen_ch_names: HashSet<String> = HashSet::new();
+                for act in acts {
+                    if act.activity_kind == "uploaded" || act.activity_kind == "queued" {
+                        if seen_ch_names.insert(act.channel_name.clone()) {
+                            uploaded_channel_names.push(act.channel_name.clone());
+                        }
+                    }
+                    if let Some(tcid) = target_channel_id {
+                        if act.channel_id == tcid {
+                            match act.activity_kind.as_str() {
+                                "uploaded" => uploaded_on_channel = true,
+                                "queued" => queued_on_channel = true,
+                                "failed_previously" => failed_previously_on_channel = true,
+                                _ => {}
+                            }
+                        }
+                    }
+                }
+                uploaded_channel_names.sort();
+            }
+            if uploaded_on_channel {
+                w.warnings
+                    .push("Already uploaded to the selected channel.".to_string());
+            } else if queued_on_channel {
+                w.warnings
+                    .push("Already queued or scheduled for the selected channel.".to_string());
             }
         }
+
+        let channel_upload_status = if uploaded_on_channel {
+            "uploaded"
+        } else if queued_on_channel {
+            "queued"
+        } else if failed_previously_on_channel {
+            "failed_previously"
+        } else {
+            "none"
+        }
+        .to_string();
 
         if w.matched_thumbnail.is_some() {
             thumbs_matched_count += 1;
@@ -886,10 +1008,11 @@ pub async fn scan_quick_upload_folder(
             ambiguous_count += 1;
         }
 
+        let is_blocking_dup = uploaded_on_channel || queued_on_channel || dup_folder;
         let status = if !w.errors.is_empty() {
             invalid_count += 1;
             "INVALID"
-        } else if dup_lib || dup_folder {
+        } else if is_blocking_dup {
             duplicates_count += 1;
             "DUPLICATE"
         } else if !w.warnings.is_empty() {
@@ -901,7 +1024,8 @@ pub async fn scan_quick_upload_folder(
         .to_string();
 
         items.push(QuickScanVideoItem {
-            item_key: format!("{}#{}", w.key, w.idx),
+            // Stable item_key tied to canonical video path so rescanning after folder edits never shifts state
+            item_key: w.canon.clone(),
             video_path: w.canon,
             filename: w.filename,
             normalized_stem: w.norm_stem,
@@ -917,6 +1041,10 @@ pub async fn scan_quick_upload_folder(
             duplicate_in_library: dup_lib,
             existing_video_id,
             duplicate_in_folder: dup_folder,
+            uploaded_on_channel,
+            queued_on_channel,
+            channel_upload_status,
+            uploaded_channel_names,
             status,
             warnings: w.warnings,
             errors: w.errors,
@@ -955,4 +1083,170 @@ pub async fn scan_quick_upload_folder(
         ignored_temp_files: walked_arc.ignored_temp_files.clone(),
         items,
     })
+}
+
+/// Lightweight channel-switch re-check: evaluates per-channel upload/queue status for already-scanned
+/// Quick Upload items without re-walking the folder. Only hashes files whose byte size matches a DB video.
+pub async fn check_quick_upload_channel_duplicates(
+    ctx: &AppContext,
+    input: CheckChannelDuplicatesInput,
+) -> Result<Vec<CheckChannelDuplicateItemResult>, ServiceError> {
+    let target_channel_id = input
+        .channel_id
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty());
+
+    let unique_sizes: Vec<i64> = input
+        .items
+        .iter()
+        .filter(|i| i.file_size > 0)
+        .map(|i| i.file_size)
+        .collect::<HashSet<_>>()
+        .into_iter()
+        .collect();
+
+    let db_candidates =
+        video_repo::find_duplicate_candidates_by_sizes(ctx.db.pool(), &unique_sizes).await?;
+    let mut db_by_size: HashSet<i64> = HashSet::with_capacity(db_candidates.len());
+    let mut db_by_sha256: HashMap<String, String> = HashMap::with_capacity(db_candidates.len());
+    for cand in db_candidates {
+        if cand.file_size > 0 {
+            db_by_size.insert(cand.file_size);
+        }
+        db_by_sha256
+            .entry(cand.sha256)
+            .or_insert(cand.id);
+    }
+
+    // Resolve SHA-256 only for items that either already have a hash or match a DB file_size
+    let mut resolved_hashes: Vec<String> = Vec::with_capacity(input.items.len());
+    for item in &input.items {
+        if !item.sha256.trim().is_empty() {
+            resolved_hashes.push(item.sha256.trim().to_string());
+        } else if item.file_size > 0 && db_by_size.contains(&item.file_size) {
+            let p = PathBuf::from(&item.video_path);
+            let fsz = item.file_size as u64;
+            let hashed = tokio::task::spawn_blocking(move || -> String {
+                let canon = fast_path_string(&p);
+                let mtime_ns = std::fs::metadata(&p)
+                    .ok()
+                    .and_then(|m| m.modified().ok());
+                let mtime_val = system_time_to_nanos(mtime_ns);
+                let cache_key = (canon, fsz, mtime_val);
+                if let Ok(cache) = scan_cache().lock() {
+                    if let Some(Some(s)) = cache.get(&cache_key).map(|c| c.sha256.clone()) {
+                        return s;
+                    }
+                }
+                match compute_sha256_streaming(&p) {
+                    Ok(h) => {
+                        if let Ok(mut cache) = scan_cache().lock() {
+                            cache
+                                .entry(cache_key)
+                                .or_default()
+                                .sha256 = Some(h.sha256.clone());
+                        }
+                        h.sha256
+                    }
+                    Err(_) => String::new(),
+                }
+            })
+            .await
+            .unwrap_or_default();
+            resolved_hashes.push(hashed);
+        } else {
+            resolved_hashes.push(String::new());
+        }
+    }
+
+    let non_empty_hashes: Vec<String> = resolved_hashes
+        .iter()
+        .filter(|h| !h.is_empty())
+        .cloned()
+        .collect::<HashSet<_>>()
+        .into_iter()
+        .collect();
+    let acts =
+        video_repo::find_channel_upload_activity_by_sha256s(ctx.db.pool(), &non_empty_hashes)
+            .await?;
+    let mut activity_by_sha256: HashMap<String, Vec<video_repo::Sha256ChannelActivity>> =
+        HashMap::new();
+    for a in acts {
+        activity_by_sha256
+            .entry(a.sha256.clone())
+            .or_default()
+            .push(a);
+    }
+
+    let mut out = Vec::with_capacity(input.items.len());
+    for (item, sha) in input.items.into_iter().zip(resolved_hashes.into_iter()) {
+        let mut dup_lib = false;
+        let mut existing_video_id = None;
+        let mut uploaded_on_channel = false;
+        let mut queued_on_channel = false;
+        let mut failed_previously = false;
+        let mut uploaded_channel_names: Vec<String> = Vec::new();
+
+        if !sha.is_empty() {
+            if let Some(vid_id) = db_by_sha256.get(&sha) {
+                dup_lib = true;
+                existing_video_id = Some(vid_id.clone());
+            }
+            if let Some(list) = activity_by_sha256.get(&sha) {
+                let mut seen: HashSet<String> = HashSet::new();
+                for a in list {
+                    if a.activity_kind == "uploaded" || a.activity_kind == "queued" {
+                        if seen.insert(a.channel_name.clone()) {
+                            uploaded_channel_names.push(a.channel_name.clone());
+                        }
+                    }
+                    if let Some(tcid) = target_channel_id {
+                        if a.channel_id == tcid {
+                            match a.activity_kind.as_str() {
+                                "uploaded" => uploaded_on_channel = true,
+                                "queued" => queued_on_channel = true,
+                                "failed_previously" => failed_previously = true,
+                                _ => {}
+                            }
+                        }
+                    }
+                }
+                uploaded_channel_names.sort();
+            }
+        }
+
+        let channel_upload_status = if uploaded_on_channel {
+            "uploaded"
+        } else if queued_on_channel {
+            "queued"
+        } else if failed_previously {
+            "failed_previously"
+        } else {
+            "none"
+        }
+        .to_string();
+
+        let warning_message = if uploaded_on_channel {
+            Some("Already uploaded to the selected channel.".to_string())
+        } else if queued_on_channel {
+            Some("Already queued or scheduled for the selected channel.".to_string())
+        } else {
+            None
+        };
+
+        out.push(CheckChannelDuplicateItemResult {
+            item_key: item.item_key,
+            sha256: sha,
+            duplicate_in_library: dup_lib,
+            existing_video_id,
+            uploaded_on_channel,
+            queued_on_channel,
+            channel_upload_status,
+            uploaded_channel_names,
+            warning_message,
+        });
+    }
+
+    Ok(out)
 }

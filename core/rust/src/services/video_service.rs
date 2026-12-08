@@ -137,15 +137,61 @@ pub async fn import_video_files(
 
         let abs_path = file_scanner::canonical_path_string(&raw_path);
 
-        // 1. Exact path duplicate detection
-        if let Some(existing) = video_repo::find_by_file_path(ctx.db.pool(), &abs_path).await? {
-            duplicates_skipped.push(DuplicateWarning {
-                file_path: abs_path,
-                reason: "exact_path_duplicate".to_string(),
-                existing_video_id: existing.id,
-                existing_file_path: existing.file_path,
-            });
-            continue;
+        // 1. Exact path check: skip if unchanged on disk, or refresh in-place if overwritten with new content
+        if let Some(mut existing) = video_repo::find_by_file_path(ctx.db.pool(), &abs_path).await? {
+            let disk_len = std::fs::metadata(&raw_path).map(|m| m.len() as i64).unwrap_or(-1);
+            let maybe_rehash = hashing::compute_sha256_async(raw_path.clone(), check_stability).await;
+            match maybe_rehash {
+                Ok(h) if h.sha256 == existing.sha256 && disk_len == existing.file_size => {
+                    duplicates_skipped.push(DuplicateWarning {
+                        file_path: abs_path,
+                        reason: "exact_path_duplicate".to_string(),
+                        existing_video_id: existing.id,
+                        existing_file_path: existing.file_path,
+                    });
+                    continue;
+                }
+                Ok(h) => {
+                    // File at the same path was replaced/re-exported on disk -> refresh metadata & hash in place
+                    let meta_path = raw_path.clone();
+                    let meta = tokio::task::spawn_blocking(move || {
+                        file_scanner::extract_video_metadata_optional(&meta_path)
+                    })
+                    .await
+                    .unwrap_or_default();
+                    let now = Utc::now().to_rfc3339();
+                    video_repo::update_file_content_metadata(
+                        ctx.db.pool(),
+                        &existing.id,
+                        h.bytes_read as i64,
+                        &h.sha256,
+                        meta.duration_seconds,
+                        meta.width,
+                        meta.height,
+                        meta.format_name.as_deref(),
+                        &now,
+                    )
+                    .await?;
+                    existing.file_size = h.bytes_read as i64;
+                    existing.sha256 = h.sha256;
+                    existing.duration_seconds = meta.duration_seconds;
+                    existing.width = meta.width;
+                    existing.height = meta.height;
+                    existing.format_name = meta.format_name;
+                    existing.is_missing = false;
+                    existing.updated_at = now;
+                    imported.push(existing);
+                    continue;
+                }
+                Err(e) => {
+                    failures.push(ImportFailure {
+                        file_path: abs_path,
+                        code: "HASH_FAILED".to_string(),
+                        message: e.to_string(),
+                    });
+                    continue;
+                }
+            }
         }
 
         // 2. Streaming SHA-256 hash (does not load file into RAM)

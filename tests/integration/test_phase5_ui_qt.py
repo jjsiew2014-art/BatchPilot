@@ -2,12 +2,15 @@
 
 from __future__ import annotations
 
+import json
 from pathlib import Path
 
 from services import CoreClient, EventListener, WorkerManager
 from ui.main_window import MainWindow
 from ytbs_workers.notifications import InMemoryNotificationSink
 from ytbs_workers.security import CredentialStore, InMemoryCredentialBackend
+
+REPO_ROOT = Path(__file__).resolve().parents[2]
 
 
 def test_phase5_desktop_ui_all_14_pages_recovery_watch_history_reports_settings(
@@ -148,10 +151,12 @@ def test_phase5_desktop_ui_all_14_pages_recovery_watch_history_reports_settings(
         assert qt_app is not None and not qt_app.windowIcon().isNull()
         assert not win.sidebar._brand_icon_label.pixmap().isNull()
 
+        raw_version = json.loads((REPO_ROOT / "shared" / "version.json").read_text(encoding="utf-8"))["version"]
+        expected_version = f"v{raw_version}"
         assert not hasattr(win.sidebar, "_conn_label")
         sidebar_texts = [lbl.text() for lbl in win.sidebar.findChildren(QLabel)]
         assert "BatchPilot" in sidebar_texts
-        assert "v1.0.1" in sidebar_texts
+        assert expected_version in sidebar_texts
         assert all(
             "Rust Core Connected" not in txt
             and "YT Batch Studio" not in txt
@@ -179,7 +184,7 @@ def test_phase5_desktop_ui_all_14_pages_recovery_watch_history_reports_settings(
 
         # Verify redesigned Settings cards: About, System Notifications (trimmed), General (Appearance + Language), removed Export/AI defaults
         assert set_page._about_title_label.text() == "BatchPilot"
-        assert set_page._about_version_label.text() == "v1.0.1"
+        assert set_page._about_version_label.text() == expected_version
         assert set_page._about_tagline_label.text() == "Take Control of your every upload."
         assert set_page._about_author_label.text() == "Developed by jjsiew-2014-art"
         assert not hasattr(set_page, "_ai_provider")
@@ -195,7 +200,7 @@ def test_phase5_desktop_ui_all_14_pages_recovery_watch_history_reports_settings(
         lang_choices = [set_page._language_combo.itemText(i) for i in range(set_page._language_combo.count())]
         assert lang_choices == ["English", "简体中文"]
         zh_item = set_page._language_combo.model().item(1)
-        assert zh_item is not None and not bool(zh_item.flags() & Qt.ItemFlag.ItemIsEnabled)
+        assert zh_item is not None and bool(zh_item.flags() & Qt.ItemFlag.ItemIsEnabled)
 
         # Verify smooth Appearance switching Light -> Dark
         idx_light = set_page._appearance_combo.findData("light")
@@ -216,7 +221,7 @@ def test_phase5_desktop_ui_all_14_pages_recovery_watch_history_reports_settings(
         win._on_core_reconnected()
         assert set_page._core_status_label.text() == "Rust Core Connected"
 
-        qtbot.waitUntil(lambda: "App Version: 1.0.1" in set_page._sys_info_label.text(), timeout=5000)
+        qtbot.waitUntil(lambda: f"App Version: {raw_version}" in set_page._sys_info_label.text(), timeout=5000)
         set_page.set_section("diagnostics")
         qtbot.waitUntil(lambda: "Schema" in set_page._diag_sys_label.text(), timeout=5000)
         set_page.set_section("general")
@@ -224,7 +229,41 @@ def test_phase5_desktop_ui_all_14_pages_recovery_watch_history_reports_settings(
         set_page._save_notification_preferences()
         set_page._send_test_notification()
         qtbot.waitUntil(lambda: workers.notification_service.flush(1.0) and len(sink.events) >= 1, timeout=5000)
+
+        # Verify live Language switching English <-> Simplified Chinese + SQLite persistence
+        from ui.i18n import apply_language, get_language
+
+        idx_zh = set_page._language_combo.findData("zh_CN")
+        assert idx_zh >= 0
+        set_page._language_combo.setCurrentIndex(idx_zh)
+        qtbot.wait(30)
+        assert get_language() == "zh_CN"
+        assert win.sidebar._buttons["dashboard"].text() == "概览"
+        assert win.sidebar._buttons["settings"].text() == "设置"
+        assert set_page._appearance_combo.itemText(0) == "跟随系统"
+        assert set_page._core_status_label.text() == "核心引擎已连接"
+        assert [set_page._language_combo.itemText(i) for i in range(set_page._language_combo.count())] == [
+            "English",
+            "简体中文",
+        ]
+        qtbot.waitUntil(
+            lambda: (core.call("GET_SETTINGS", {}).get("settings") or {}).get("ui.language") == "zh_CN",
+            timeout=5000,
+        )
+
+        idx_en = set_page._language_combo.findData("en")
+        assert idx_en >= 0
+        set_page._language_combo.setCurrentIndex(idx_en)
+        qtbot.wait(30)
+        assert get_language() == "en"
+        assert win.sidebar._buttons["dashboard"].text() == "Dashboard"
+        assert win.sidebar._buttons["settings"].text() == "Settings"
+        assert set_page._appearance_combo.itemText(0) == "System"
+        assert set_page._core_status_label.text() == "Rust Core Connected"
     finally:
+        from ui.i18n import apply_language
+
+        apply_language("en")
         workers.shutdown()
         core.stop()
 
@@ -330,8 +369,8 @@ def test_upload_queue_upload_selected_and_remove_selected(qtbot, tmp_path: Path)
         v1 = tmp_path / "uq_v1.mp4"
         v2 = tmp_path / "uq_v2.mp4"
         v3 = tmp_path / "uq_v3.mp4"
-        for vp in (v1, v2, v3):
-            vp.write_bytes(b"UQ_TEST_VIDEO")
+        for idx, vp in enumerate((v1, v2, v3), start=1):
+            vp.write_bytes(f"UQ_TEST_VIDEO_{idx}".encode("utf-8"))
         imp = core.call(
             "IMPORT_VIDEOS",
             {"file_paths": [str(v1), str(v2), str(v3)], "auto_match_captions": False},
@@ -430,7 +469,10 @@ def test_upload_queue_upload_selected_and_remove_selected(qtbot, tmp_path: Path)
                 "task_id": t3["id"],
                 "overall_status": "verified",
                 "file_upload_verified": True,
-                "youtube_video_id": "YT_DONE_123",
+                "video_record_verified": True,
+                "metadata_verified": True,
+                "visibility_verified": True,
+                "observed_video_id": "YT_DONE_123",
             },
         )
         core.call(

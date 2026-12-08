@@ -15,6 +15,13 @@ from services.core_client import CoreClient
 from services.event_listener import EventListener
 from services.worker_manager import WorkerManager
 from ui.components import Sidebar, apply_windows_taskbar_icon, load_app_icon
+from ui.i18n import (
+    apply_language,
+    get_language,
+    register_language_listener,
+    tr,
+    unregister_language_listener,
+)
 from ui.styles.theme_manager import apply_theme, get_theme_mode
 from ui.pages import (
     ChannelsPage,
@@ -110,13 +117,27 @@ class MainWindow(QMainWindow):
         self.pages["scheduler"] = calendar_page
 
         self._wire_events()
+        register_language_listener(self._on_language_changed)
         try:
             saved_settings = (self._core.call("GET_SETTINGS", {}) or {}).get("settings") or {}
             saved_appearance = str(saved_settings.get("ui.appearance") or get_theme_mode() or "dark")
+            saved_language = str(saved_settings.get("ui.language") or get_language() or "en")
         except Exception:
             saved_appearance = get_theme_mode() or "dark"
+            saved_language = get_language() or "en"
         apply_theme(saved_appearance)
+        apply_language(saved_language)
         self.switch_page("dashboard")
+
+    def _on_language_changed(self, _lang: str) -> None:
+        current = getattr(self, "_current_page_key", "")
+        if current and current in self.pages and current not in ("settings", "quick_upload"):
+            page = self.pages[current]
+            if hasattr(page, "refresh"):
+                try:
+                    page.refresh()  # type: ignore[attr-defined]
+                except Exception:
+                    pass
 
     def _open_from_quick_upload(self, page_key: str, subtab: str | None = None) -> None:
         self.switch_page(page_key)
@@ -177,15 +198,15 @@ class MainWindow(QMainWindow):
                 page.refresh()  # type: ignore[attr-defined]
 
     def notify(self, message: str, is_error: bool = False) -> None:
-        self._last_notification = (message, is_error)
+        self._last_notification = (tr(message), is_error)
 
     def _on_core_disconnected(self, reason: str) -> None:
         self.pages["settings"].set_connection_state(False, "Core Disconnected")  # type: ignore[attr-defined]
-        self.notify(reason, is_error=True)
+        self.notify(tr(reason), is_error=True)
 
     def _on_core_reconnected(self) -> None:
         self.pages["settings"].set_connection_state(True, "Rust Core Connected")  # type: ignore[attr-defined]
-        self.notify("Reconnected to Rust Core Engine.")
+        self.notify(tr("Reconnected to Rust Core Engine."))
         self.switch_page(getattr(self, "_current_page_key", "quick_upload"))
 
     def _handle_reconnect(self) -> None:
@@ -204,6 +225,7 @@ class MainWindow(QMainWindow):
             apply_windows_taskbar_icon(self)
 
     def closeEvent(self, event) -> None:  # noqa: N802
+        unregister_language_listener(self._on_language_changed)
         self._workers.shutdown()
         self._core.stop()
         super().closeEvent(event)

@@ -41,13 +41,120 @@ pub async fn find_standard_duplicate(
     video_id: &str,
     channel_id: &str,
 ) -> Result<Option<UploadTaskRecord>, sqlx::Error> {
-    sqlx::query_as::<_, UploadTaskRecord>(
-        "SELECT * FROM upload_tasks WHERE video_id = ? AND channel_id = ? AND reupload_nonce = '' LIMIT 1",
+    find_active_duplicate(pool, video_id, channel_id, false).await
+}
+
+/// Checks whether an active or completed upload task already exists on `channel_id`
+/// for either the exact `video_id` OR any library video sharing the exact same `sha256`.
+/// Always ignores `failed` and `cancelled` tasks; when `is_simulated == false`, also ignores simulated tasks.
+pub async fn find_active_duplicate(
+    pool: &SqlitePool,
+    video_id: &str,
+    channel_id: &str,
+    is_simulated: bool,
+) -> Result<Option<UploadTaskRecord>, sqlx::Error> {
+    if is_simulated {
+        sqlx::query_as::<_, UploadTaskRecord>(
+            "SELECT t.*
+             FROM upload_tasks t
+             INNER JOIN videos v ON v.id = t.video_id
+             WHERE t.channel_id = ?
+               AND t.reupload_nonce = ''
+               AND t.state NOT IN ('failed', 'cancelled')
+               AND t.upload_stage NOT IN ('failed', 'cancelled')
+               AND (
+                   t.video_id = ?
+                   OR (v.sha256 != '' AND v.sha256 = (SELECT sha256 FROM videos WHERE id = ?))
+               )
+             LIMIT 1",
+        )
+        .bind(channel_id)
+        .bind(video_id)
+        .bind(video_id)
+        .fetch_optional(pool)
+        .await
+    } else {
+        sqlx::query_as::<_, UploadTaskRecord>(
+            "SELECT t.*
+             FROM upload_tasks t
+             INNER JOIN videos v ON v.id = t.video_id
+             WHERE t.channel_id = ?
+               AND t.is_simulated = 0
+               AND t.state NOT IN ('failed', 'cancelled')
+               AND t.upload_stage NOT IN ('failed', 'cancelled')
+               AND (
+                   t.video_id = ?
+                   OR (v.sha256 != '' AND v.sha256 = (SELECT sha256 FROM videos WHERE id = ?))
+               )
+             LIMIT 1",
+        )
+        .bind(channel_id)
+        .bind(video_id)
+        .bind(video_id)
+        .fetch_optional(pool)
+        .await
+    }
+}
+
+/// Releases `reupload_nonce` on terminal failed/cancelled (and, for real uploads, simulated) tasks
+/// so a fresh standard task for `(video_id, channel_id)` never hits SQLite's UNIQUE constraint.
+pub async fn release_inactive_reupload_nonces(
+    pool: &SqlitePool,
+    video_id: &str,
+    channel_id: &str,
+    release_simulated: bool,
+) -> Result<(), sqlx::Error> {
+    if release_simulated {
+        sqlx::query(
+            "UPDATE upload_tasks
+             SET reupload_nonce = 'released:' || id
+             WHERE video_id = ?
+               AND channel_id = ?
+               AND reupload_nonce = ''
+               AND (
+                   is_simulated = 1
+                   OR upload_stage IN ('failed', 'cancelled')
+                   OR state IN ('failed', 'cancelled')
+               )",
+        )
+        .bind(video_id)
+        .bind(channel_id)
+        .execute(pool)
+        .await?;
+    } else {
+        sqlx::query(
+            "UPDATE upload_tasks
+             SET reupload_nonce = 'released:' || id
+             WHERE video_id = ?
+               AND channel_id = ?
+               AND reupload_nonce = ''
+               AND (
+                   upload_stage IN ('failed', 'cancelled')
+                   OR state IN ('failed', 'cancelled')
+               )",
+        )
+        .bind(video_id)
+        .bind(channel_id)
+        .execute(pool)
+        .await?;
+    }
+    Ok(())
+}
+
+/// Releases `reupload_nonce` on a single task when it transitions to `failed` or `cancelled`.
+pub async fn release_task_reupload_nonce(
+    pool: &SqlitePool,
+    task_id: &str,
+) -> Result<(), sqlx::Error> {
+    sqlx::query(
+        "UPDATE upload_tasks
+         SET reupload_nonce = 'released:' || id
+         WHERE id = ? AND reupload_nonce = ''",
     )
-    .bind(video_id)
-    .bind(channel_id)
-    .fetch_optional(pool)
-    .await
+    .bind(task_id)
+    .execute(pool)
+    .await?;
+    Ok(())
 }
 
 pub async fn get_by_id(

@@ -13,30 +13,81 @@ from zoneinfo import ZoneInfo, ZoneInfoNotFoundError, available_timezones
 from pydantic import BaseModel, Field
 
 
+SYSTEM_TIMEZONE_SENTINEL = "SYSTEM_DEFAULT"
+
 COMMON_IANA_TIMEZONES: tuple[str, ...] = (
+    "Pacific/Midway",
+    "Pacific/Honolulu",
+    "America/Anchorage",
+    "America/Los_Angeles",
+    "America/Vancouver",
+    "America/Phoenix",
+    "America/Denver",
+    "America/Chicago",
+    "America/Mexico_City",
+    "America/New_York",
+    "America/Toronto",
+    "America/Bogota",
+    "America/Lima",
+    "America/Halifax",
+    "America/Santiago",
+    "America/St_Johns",
+    "America/Sao_Paulo",
+    "America/Argentina/Buenos_Aires",
+    "Atlantic/Azores",
     "UTC",
+    "Europe/London",
+    "Europe/Dublin",
+    "Europe/Lisbon",
+    "Africa/Casablanca",
+    "Europe/Paris",
+    "Europe/Berlin",
+    "Europe/Madrid",
+    "Europe/Rome",
+    "Europe/Amsterdam",
+    "Europe/Zurich",
+    "Europe/Stockholm",
+    "Europe/Warsaw",
+    "Africa/Lagos",
+    "Europe/Athens",
+    "Europe/Helsinki",
+    "Europe/Bucharest",
+    "Africa/Cairo",
+    "Africa/Johannesburg",
+    "Asia/Jerusalem",
+    "Europe/Istanbul",
+    "Europe/Moscow",
+    "Asia/Riyadh",
+    "Asia/Dubai",
+    "Asia/Tehran",
+    "Asia/Karachi",
+    "Asia/Tashkent",
+    "Asia/Kolkata",
+    "Asia/Kathmandu",
+    "Asia/Dhaka",
+    "Asia/Almaty",
+    "Asia/Yangon",
+    "Asia/Bangkok",
+    "Asia/Ho_Chi_Minh",
+    "Asia/Jakarta",
     "Asia/Kuala_Lumpur",
     "Asia/Singapore",
     "Asia/Hong_Kong",
     "Asia/Shanghai",
     "Asia/Taipei",
+    "Asia/Manila",
+    "Australia/Perth",
     "Asia/Tokyo",
     "Asia/Seoul",
-    "Asia/Bangkok",
-    "Asia/Jakarta",
-    "Asia/Manila",
-    "Asia/Kolkata",
-    "Asia/Dubai",
+    "Australia/Adelaide",
+    "Australia/Darwin",
+    "Australia/Brisbane",
     "Australia/Sydney",
-    "Europe/London",
-    "Europe/Paris",
-    "Europe/Berlin",
-    "America/New_York",
-    "America/Chicago",
-    "America/Denver",
-    "America/Los_Angeles",
-    "America/Toronto",
-    "America/Sao_Paulo",
+    "Australia/Melbourne",
+    "Pacific/Guam",
+    "Pacific/Auckland",
+    "Pacific/Fiji",
+    "Pacific/Kiritimati",
 )
 
 
@@ -140,6 +191,69 @@ def validate_timezone_name(tz_name: str) -> bool:
         return False
 
 
+def detect_system_iana_timezone() -> str:
+    """Detect the host OS local IANA timezone (e.g. 'Asia/Kuala_Lumpur'), falling back to 'UTC'."""
+    try:
+        from PySide6.QtCore import QTimeZone
+
+        raw = bytes(QTimeZone.systemTimeZoneId()).decode("utf-8", errors="ignore").strip()
+        if raw and validate_timezone_name(raw):
+            return raw
+    except Exception:
+        pass
+
+    try:
+        local_tz = datetime.now().astimezone().tzinfo
+        key = getattr(local_tz, "key", None)
+        if isinstance(key, str) and validate_timezone_name(key):
+            return key
+    except Exception:
+        pass
+
+    return "UTC"
+
+
+def get_timezone_offset_minutes(tz_name: str, at_dt: datetime | None = None) -> int | None:
+    """Return integer UTC offset in minutes for an IANA timezone at `at_dt` (default now UTC)."""
+    cleaned = (tz_name or "").strip()
+    if not cleaned:
+        return None
+    try:
+        tz = ZoneInfo(cleaned)
+    except (ZoneInfoNotFoundError, KeyError, ValueError):
+        return None
+    ref = at_dt if at_dt is not None else datetime.now(timezone.utc)
+    if ref.tzinfo is None:
+        ref = ref.replace(tzinfo=timezone.utc)
+    offset = ref.astimezone(tz).utcoffset()
+    if offset is None:
+        return None
+    return int(round(offset.total_seconds() / 60))
+
+
+def format_utc_offset(tz_name: str, at_dt: datetime | None = None) -> str:
+    """Format an IANA timezone's UTC offset as e.g. 'UTC+08:00', 'UTC-05:00', or 'UTC+00:00'."""
+    mins = get_timezone_offset_minutes(tz_name, at_dt=at_dt)
+    if mins is None:
+        return ""
+    sign = "+" if mins >= 0 else "-"
+    abs_m = abs(mins)
+    return f"UTC{sign}{abs_m // 60:02d}:{abs_m % 60:02d}"
+
+
+def timezones_have_same_offset(
+    tz_a: str,
+    tz_b: str,
+    at_dt: datetime | None = None,
+) -> bool:
+    """Return True if both IANA timezones resolve to the same UTC offset at `at_dt`."""
+    off_a = get_timezone_offset_minutes(tz_a, at_dt=at_dt)
+    off_b = get_timezone_offset_minutes(tz_b, at_dt=at_dt)
+    if off_a is None or off_b is None:
+        return (tz_a or "").strip() == (tz_b or "").strip()
+    return off_a == off_b
+
+
 def list_common_iana_timezones() -> list[str]:
     """Return common IANA timezones first, followed by remaining sorted IANA zones."""
     all_zones = available_timezones()
@@ -147,6 +261,79 @@ def list_common_iana_timezones() -> list[str]:
     seen = set(ordered)
     rest = sorted(z for z in all_zones if z not in seen and "/" in z)
     return ordered + rest
+
+
+def format_timezone_label(tz_value: str, at_dt: datetime | None = None) -> str:
+    """Format an IANA timezone (or SYSTEM_TIMEZONE_SENTINEL) with its UTC offset for UI display."""
+    cleaned = (tz_value or "").strip()
+    if not cleaned or cleaned == SYSTEM_TIMEZONE_SENTINEL:
+        sys_tz = detect_system_iana_timezone()
+        sys_off = format_utc_offset(sys_tz, at_dt=at_dt) or "UTC+00:00"
+        return f"Use System Timezone ({sys_off} · {sys_tz})"
+    off = format_utc_offset(cleaned, at_dt=at_dt)
+    return f"({off}) {cleaned}" if off else cleaned
+
+
+def list_international_timezone_entries(
+    at_dt: datetime | None = None,
+    *,
+    include_system_default: bool = True,
+) -> list[tuple[str, str]]:
+    """Return sorted `(tz_value, display_label)` pairs with UTC offsets for international timezones."""
+    all_zones = available_timezones()
+    sys_tz = detect_system_iana_timezone()
+    candidates: list[str] = []
+    seen: set[str] = set()
+    for z in [sys_tz, *COMMON_IANA_TIMEZONES]:
+        if z and z not in seen and (z in all_zones or validate_timezone_name(z)):
+            seen.add(z)
+            candidates.append(z)
+
+    candidates.sort(
+        key=lambda z: (
+            get_timezone_offset_minutes(z, at_dt=at_dt) or 0,
+            0 if z == "UTC" else 1,
+            z,
+        )
+    )
+    entries: list[tuple[str, str]] = [
+        (z, format_timezone_label(z, at_dt=at_dt)) for z in candidates
+    ]
+    if include_system_default:
+        entries.insert(
+            0,
+            (
+                SYSTEM_TIMEZONE_SENTINEL,
+                format_timezone_label(SYSTEM_TIMEZONE_SENTINEL, at_dt=at_dt),
+            ),
+        )
+    return entries
+
+
+def extract_iana_timezone(raw_text: str) -> str:
+    """Extract raw IANA zone or SYSTEM_TIMEZONE_SENTINEL from a formatted UI label or plain input."""
+    cleaned = (raw_text or "").strip()
+    low = cleaned.lower()
+    if (
+        not cleaned
+        or cleaned == SYSTEM_TIMEZONE_SENTINEL
+        or low.startswith("use system timezone")
+        or low.startswith("follow system")
+    ):
+        return SYSTEM_TIMEZONE_SENTINEL
+    if low.startswith("(utc") and ")" in cleaned:
+        after = cleaned.split(")", 1)[1].strip()
+        if after:
+            return after
+    return cleaned
+
+
+def resolve_timezone_value(raw_value: str) -> str:
+    """Resolve UI timezone selection (`SYSTEM_DEFAULT` or formatted label) to a concrete IANA timezone."""
+    extracted = extract_iana_timezone(raw_value)
+    if extracted == SYSTEM_TIMEZONE_SENTINEL:
+        return detect_system_iana_timezone()
+    return extracted
 
 
 def format_utc_in_timezone(utc_rfc3339: str, tz_name: str) -> str:

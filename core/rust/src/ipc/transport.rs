@@ -37,11 +37,20 @@ pub async fn run_stdio_server(ctx: AppContext) -> anyhow::Result<()> {
     let mut event_rx = ctx.events.subscribe();
     let event_tx = out_tx.clone();
     let event_handle = tokio::spawn(async move {
-        while let Ok(evt) = event_rx.recv().await {
-            if let Ok(serialized) = serde_json::to_string(&evt) {
-                if event_tx.send(serialized).is_err() {
-                    break;
+        loop {
+            match event_rx.recv().await {
+                Ok(evt) => {
+                    if let Ok(serialized) = serde_json::to_string(&evt) {
+                        if event_tx.send(serialized).is_err() {
+                            break;
+                        }
+                    }
                 }
+                Err(tokio::sync::broadcast::error::RecvError::Lagged(skipped)) => {
+                    tracing::warn!(skipped, "IPC event stream lagged; continuing event forwarding");
+                    continue;
+                }
+                Err(tokio::sync::broadcast::error::RecvError::Closed) => break,
             }
         }
     });

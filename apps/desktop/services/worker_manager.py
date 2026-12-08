@@ -838,6 +838,7 @@ class WorkerManager:
         *,
         recursive: bool = True,
         stability_ms: int = 250,
+        channel_id: str | None = None,
         on_success: Callable[[dict[str, Any]], None] | None = None,
         on_error: Callable[[Exception], None] | None = None,
     ) -> None:
@@ -850,6 +851,7 @@ class WorkerManager:
                     "folder_path": folder_path,
                     "recursive": recursive,
                     "stability_ms": stability_ms,
+                    "channel_id": channel_id,
                 },
             )
 

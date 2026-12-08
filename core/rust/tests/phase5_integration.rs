@@ -82,7 +82,7 @@ async fn phase5_upgrade_from_v8_database_and_backup_restore_integrity() {
     // 2. Open through Database::connect_and_migrate -> creates pre_migration_v9 backup & upgrades to v10
     let db = Database::connect_and_migrate(&paths).await.unwrap();
     let migs = db.applied_migrations().await.unwrap();
-    assert_eq!(migs.len(), 13);
+    assert_eq!(migs.len(), 15);
     let backups: Vec<_> = std::fs::read_dir(&paths.backups_dir)
         .unwrap()
         .filter_map(Result::ok)
@@ -110,7 +110,7 @@ async fn phase5_upgrade_from_v8_database_and_backup_restore_integrity() {
     .await
     .unwrap();
     assert_eq!(rres["restored_ok"], true);
-    assert_eq!(rres["schema_version"], 13);
+    assert_eq!(rres["schema_version"], 15);
 
     let blist = backup_service::list_backups(&ctx, 20).await.unwrap();
     assert!(!blist.is_empty());

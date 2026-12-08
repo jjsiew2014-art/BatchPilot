@@ -20,7 +20,8 @@ from PySide6.QtWidgets import (
     QWidget,
 )
 
-from ytbs_workers.scheduling import list_common_iana_timezones
+from ui.components import _TimezoneComboBox
+from ytbs_workers.scheduling import SYSTEM_TIMEZONE_SENTINEL
 
 WEEKDAY_LABELS = [
     (1, "Mon"),
@@ -58,16 +59,12 @@ class ScheduleProfileDialog(QDialog):
         form.setSpacing(10)
 
         # IANA Timezone
-        self.timezone_combo = QComboBox()
-        self.timezone_combo.setEditable(True)
-        zones = list_common_iana_timezones()
-        self.timezone_combo.addItems(zones)
-        cur_tz = str(self._profile.get("timezone") or "UTC")
-        idx = self.timezone_combo.findText(cur_tz)
-        if idx >= 0:
-            self.timezone_combo.setCurrentIndex(idx)
-        else:
-            self.timezone_combo.setEditText(cur_tz)
+        self.timezone_combo = _TimezoneComboBox()
+        self.timezone_combo.populate_timezones(include_system_default=True)
+        profile_saved = bool(str(self._profile.get("id") or "").strip())
+        raw_tz = str(self._profile.get("timezone") or "").strip()
+        cur_tz = raw_tz if (profile_saved and raw_tz) else SYSTEM_TIMEZONE_SENTINEL
+        self.timezone_combo.set_timezone_value(cur_tz)
         form.addRow("IANA Timezone:", self.timezone_combo)
 
         # Allowed weekdays
@@ -201,7 +198,7 @@ class ScheduleProfileDialog(QDialog):
         priorities = [d.strip() for d in self.priority_edit.text().split(",") if d.strip()]
         return {
             "channel_id": self._channel["id"],
-            "timezone": self.timezone_combo.currentText().strip() or "UTC",
+            "timezone": self.timezone_combo.resolved_iana_timezone(),
             "allowed_days": allowed_days,
             "preferred_times": times,
             "max_per_day": self.max_day_spin.value(),

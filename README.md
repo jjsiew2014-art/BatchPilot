@@ -10,7 +10,7 @@
 </p>
 
 <p align="center">
-  <img src="https://img.shields.io/badge/version-v1.0.2-6366F1?style=flat-square" alt="Version v1.0.2" />
+  <img src="https://img.shields.io/badge/version-v1.0.4-6366F1?style=flat-square" alt="Version v1.0.4" />
   <img src="https://img.shields.io/badge/platform-Windows%2010%2F11%20x64%20%7C%20macOS%20ARM64-0EA5E9?style=flat-square" alt="Platforms" />
   <img src="https://img.shields.io/badge/core-Rust%20%2B%20SQLite%20(WAL)-F97316?style=flat-square" alt="Rust Core" />
   <img src="https://img.shields.io/badge/UI-PySide6%20(Light%20%2F%20Dark%20%2F%20System)-10B981?style=flat-square" alt="PySide6 UI" />
@@ -79,7 +79,7 @@
 ## Installation (End Users)
 
 ### Windows 10 / 11 (x64)
-1. Download **`BatchPilot_v1.0.2_setup.exe`** from the [GitHub Releases](../../releases) page (no Python, Rust, or Node installation required).
+1. Download **`BatchPilot_v1.0.4_setup.exe`** from the [GitHub Releases](../../releases) page (no Python, Rust, or Node installation required).
 2. Run the installer — BatchPilot installs to `%LOCALAPPDATA%\Programs\YTBatchStudio` and creates a Start Menu shortcut.
 3. All your local database, channel profiles, and logs are stored safely in `%LOCALAPPDATA%\YTBatchStudio` and preserved across upgrades.
 4. Make sure **Google Chrome** or **Microsoft Edge** is installed on your machine for YouTube Studio automation.
@@ -115,7 +115,7 @@
 ```powershell
 powershell -ExecutionPolicy Bypass -File packaging\windows\build_windows.ps1
 ```
-This compiles `ytbs-core.exe` in release mode, runs `packaging/privacy_audit.py` to guarantee zero personal data is bundled, and outputs `release/BatchPilot_v1.0.2_setup.exe`.
+This compiles `ytbs-core.exe` in release mode, runs `packaging/privacy_audit.py` to guarantee zero personal data is bundled, and outputs `release/BatchPilot_v1.0.4_setup.exe`.
 
 ### Running Tests
 ```powershell
@@ -136,4 +136,4 @@ See [docs/TESTING_GUIDE.md](docs/TESTING_GUIDE.md) for the complete test matrix.
 - [docs/UPLOAD_WORKFLOW.md](docs/UPLOAD_WORKFLOW.md) — Upload lifecycle & 5-axis verification gate
 - [docs/RECOVERY_GUIDE.md](docs/RECOVERY_GUIDE.md) — Diagnostics & safe recovery actions
 - [docs/FOLDER_MONITORING.md](docs/FOLDER_MONITORING.md) — Automated Watch Folders
-- [release/RELEASE_NOTES_v1.0.2.md](release/RELEASE_NOTES_v1.0.2.md) & [CHANGELOG.md](CHANGELOG.md) — Release notes & changelog
+- [release/RELEASE_NOTES_v1.0.4.md](release/RELEASE_NOTES_v1.0.4.md) & [CHANGELOG.md](CHANGELOG.md) — Release notes & changelog

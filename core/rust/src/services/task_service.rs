@@ -48,9 +48,13 @@ pub async fn create_task(
         })?;
 
     if !input.allow_reupload {
-        if let Some(existing) =
-            task_repo::find_standard_duplicate(ctx.db.pool(), &input.video_id, &input.channel_id)
-                .await?
+        if let Some(existing) = task_repo::find_active_duplicate(
+            ctx.db.pool(),
+            &input.video_id,
+            &input.channel_id,
+            true,
+        )
+        .await?
         {
             return Err(ServiceError::Conflict(format!(
                 "Upload task already exists for video '{}' and channel '{}' (task {}). Enable explicit re-upload to create another task.",
@@ -90,6 +94,8 @@ pub async fn create_task(
     let reupload_nonce = if input.allow_reupload {
         Uuid::new_v4().to_string()
     } else {
+        task_repo::release_inactive_reupload_nonces(ctx.db.pool(), &video.id, &channel.id, false)
+            .await?;
         String::new()
     };
 
@@ -205,6 +211,9 @@ pub async fn transition_task_state(
         &now,
     )
     .await?;
+    if matches!(to_state, TaskState::Failed | TaskState::Cancelled) {
+        let _ = task_repo::release_task_reupload_nonce(ctx.db.pool(), &current.id).await;
+    }
 
     let default_msg = format!(
         "[SIMULATED] State transition {} -> {}",

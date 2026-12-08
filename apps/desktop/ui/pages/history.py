@@ -31,6 +31,7 @@ from PySide6.QtWidgets import (
 from services.core_client import CoreClient
 from services.worker_manager import WorkerManager
 from ui.components import StatusBadge
+from ui.i18n import tr
 from ui.components.quick_upload_widgets import (
     FlowLayout,
     OverrideBadge,
@@ -38,6 +39,18 @@ from ui.components.quick_upload_widgets import (
     make_page_title_icon,
     make_vdivider,
 )
+from ytbs_workers.scheduling import detect_system_iana_timezone, format_utc_in_timezone
+
+
+def _format_task_schedule(t: dict[str, Any]) -> str:
+    raw = str(t.get("scheduled_publish_utc") or t.get("scheduled_at") or "").strip()
+    if not raw:
+        return "Immediate"
+    tz = str(t.get("scheduled_timezone") or "").strip() or detect_system_iana_timezone()
+    try:
+        return format_utc_in_timezone(raw, tz)
+    except Exception:
+        return raw
 
 
 class HistoryPage(QWidget):
@@ -513,7 +526,7 @@ class HistoryPage(QWidget):
     def _render_tasks(self, res: dict[str, Any]) -> None:
         self._tasks = list(res.get("tasks") or [])
         count = len(self._tasks)
-        self._count_badge.setText(f"{count} {'record' if count == 1 else 'records'}")
+        self._count_badge.setText(tr(f"{count} {'record' if count == 1 else 'records'}"))
         self._table_count_badge.setText(str(count))
 
         completed_cnt = sum(1 for t in self._tasks if (t.get("upload_stage") or t.get("state")) == "completed")
@@ -629,11 +642,11 @@ class HistoryPage(QWidget):
         self._core.call_async("GET_UPLOAD_STATUS", {"task_id": tid}, on_success=self._render_status_bundle)
 
     def _reset_tab_counts(self) -> None:
-        self._detail_tabs.setTabText(1, "Attempts")
-        self._detail_tabs.setTabText(2, "Recovery")
-        self._detail_tabs.setTabText(3, "Logs")
-        self._detail_tabs.setTabText(4, "Verification")
-        self._detail_tabs.setTabText(5, "Artifacts")
+        self._detail_tabs.setTabText(1, tr("Attempts"))
+        self._detail_tabs.setTabText(2, tr("Recovery"))
+        self._detail_tabs.setTabText(3, tr("Logs"))
+        self._detail_tabs.setTabText(4, tr("Verification"))
+        self._detail_tabs.setTabText(5, tr("Artifacts"))
 
     def _render_logs(self, res: dict[str, Any]) -> None:
         logs = list(res.get("logs") or [])
@@ -645,7 +658,7 @@ class HistoryPage(QWidget):
             if log.get("from_state") or log.get("to_state"):
                 trans = f" ({log.get('from_state') or 'start'} → {log.get('to_state') or ''})"
             self._log_list.addItem(QListWidgetItem(f"[{ts}] [{lvl}]{trans} {log.get('message', '')}"))
-        self._detail_tabs.setTabText(3, f"Logs ({len(logs)})")
+        self._detail_tabs.setTabText(3, tr(f"Logs ({len(logs)})"))
 
     def _render_status_bundle(self, bundle: dict[str, Any]) -> None:
         t = bundle.get("task") or {}
@@ -681,7 +694,7 @@ class HistoryPage(QWidget):
             f"Description Version ID: {t.get('description_version_id') or 'N/A'}",
             f"Thumbnail Path:         {t.get('thumbnail_file_path') or 'None'}",
             f"Visibility:             {t.get('visibility') or ''}",
-            f"Publication Schedule:   {t.get('scheduled_publish_utc') or t.get('scheduled_at') or 'Immediate'} ({t.get('scheduled_timezone') or 'UTC'})",
+            f"Publication Schedule:   {_format_task_schedule(t)}",
             f"Upload Status:          {t.get('upload_stage') or ''}",
             f"Verification Status:    {t.get('verification_status') or ''}",
             f"Retry Count:            {t.get('retry_count', 0)} / {t.get('max_retries', 3)}",
@@ -703,7 +716,7 @@ class HistoryPage(QWidget):
                     f"{a.get('error_message') or ''}"
                 )
             )
-        self._detail_tabs.setTabText(1, f"Attempts ({len(attempts)})")
+        self._detail_tabs.setTabText(1, tr(f"Attempts ({len(attempts)})"))
 
         rec_events = list(bundle.get("recovery_events") or [])
         self._recovery_list.clear()
@@ -715,7 +728,7 @@ class HistoryPage(QWidget):
                     f"SHA256 OK: {r.get('sha256_verified')} | {r.get('decision_reason', '')}"
                 )
             )
-        self._detail_tabs.setTabText(2, f"Recovery ({len(rec_events)})")
+        self._detail_tabs.setTabText(2, tr(f"Recovery ({len(rec_events)})"))
 
         verifications = list(bundle.get("verifications") or [])
         self._ver_list.clear()
@@ -728,7 +741,7 @@ class HistoryPage(QWidget):
                 f"ID:{v.get('observed_video_id') or 'N/A'}"
             )
             self._ver_list.addItem(QListWidgetItem(line))
-        self._detail_tabs.setTabText(4, f"Verification ({len(verifications)})")
+        self._detail_tabs.setTabText(4, tr(f"Verification ({len(verifications)})"))
 
         artifacts = list(bundle.get("artifacts") or [])
         self._art_list.clear()
@@ -739,4 +752,4 @@ class HistoryPage(QWidget):
                     f"{a.get('file_path')} ({a.get('note')})"
                 )
             )
-        self._detail_tabs.setTabText(5, f"Artifacts ({len(artifacts)})")
+        self._detail_tabs.setTabText(5, tr(f"Artifacts ({len(artifacts)})"))

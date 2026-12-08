@@ -29,6 +29,7 @@ from PySide6.QtWidgets import (
 from services.core_client import CoreClient
 from services.worker_manager import WorkerManager
 from ui.components import StatusBadge
+from ui.i18n import tr
 from ui.components.quick_upload_widgets import (
     OverrideBadge,
     StatPill,
@@ -510,7 +511,7 @@ class ChannelsPage(QWidget):
         self._clear_filters_btn.setVisible(bool(query) or mode != "all")
 
         total = len(self._channels)
-        self._count_badge.setText(f"{total} {'channel' if total == 1 else 'channels'}")
+        self._count_badge.setText(tr(f"{total} {'channel' if total == 1 else 'channels'}"))
 
         auth_cnt = 0
         avail_cnt = 0
@@ -639,7 +640,7 @@ class ChannelsPage(QWidget):
         if ch is None:
             self._selected_channel_id = None
             self._set_actions_enabled(False)
-            self._insp_name_lbl.setText("Select a channel")
+            self._insp_name_lbl.setText(tr("Select a channel"))
             self._insp_auth_badge.set_state("No Selection", "inherited")
             self._insp_prof_badge.setVisible(False)
             self._insp_enabled_badge.setVisible(False)
@@ -683,7 +684,7 @@ class ChannelsPage(QWidget):
             "Enabled" if enabled else "Disabled", "custom" if enabled else "disabled"
         )
         self._insp_enabled_badge.setVisible(True)
-        self._toggle_btn.setText("Disable Channel" if enabled else "Enable Channel")
+        self._toggle_btn.setText(tr("Disable Channel" if enabled else "Enable Channel"))
 
         sched_n = int(ov.get("scheduled_tasks", 0) or 0)
         pend_n = int(ov.get("pending_uploads", 0) or 0)
@@ -708,11 +709,13 @@ class ChannelsPage(QWidget):
         wrap_pdir = raw_pdir.replace("\\", "\\\u200b").replace("/", "/\u200b")
         self._insp_meta_lbl.setToolTip(raw_pdir)
         self._insp_meta_lbl.setText(
-            f"Verified ID: {ver_id}\n"
-            f"Account Group: {grp}  ·  Concurrency: {ov.get('upload_concurrency', 1)}\n"
-            f"Last Upload: {last_up}\n"
-            f"Watch Folders: {wf_text}\n"
-            f"Profile Dir: {wrap_pdir}"
+            tr(
+                f"Verified ID: {ver_id}\n"
+                f"Account Group: {grp}  ·  Concurrency: {ov.get('upload_concurrency', 1)}\n"
+                f"Last Upload: {last_up}\n"
+                f"Watch Folders: {wf_text}\n"
+                f"Profile Dir: {wrap_pdir}"
+            )
         )
 
     def _selected_channel(self) -> dict[str, Any] | None:

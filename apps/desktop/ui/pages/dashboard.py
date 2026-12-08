@@ -21,6 +21,7 @@ from PySide6.QtWidgets import (
 
 from services.core_client import CoreClient
 from ui.components import StatusBadge
+from ui.i18n import tr
 from ui.components.quick_upload_widgets import (
     OverrideBadge,
     format_file_size,
@@ -395,15 +396,15 @@ class DashboardPage(QWidget):
         self._card_completed.set_value(stats.get("completed_tasks", 0))
         self._card_failed.set_value(stats.get("failed_tasks", 0))
 
-        self._header_badge.setText(f"{total_channels} channels · {total_videos} videos")
+        self._header_badge.setText(tr(f"{total_channels} channels · {total_videos} videos"))
 
         # Task summary text
         summary_rows = stats.get("task_summary") or []
         if summary_rows:
-            parts = [f"{r['state'].replace('_', ' ').title()}: {r['count']}" for r in summary_rows]
+            parts = [f"{tr(r['state'].replace('_', ' ').title())}: {r['count']}" for r in summary_rows]
             self._task_summary_label.setText("  ·  ".join(parts))
         else:
-            self._task_summary_label.setText("No tasks queued yet.")
+            self._task_summary_label.setText(tr("No tasks queued yet."))
 
         # Channel overview table
         channels = stats.get("channel_overview") or []
@@ -437,7 +438,7 @@ class DashboardPage(QWidget):
         schedules = stats.get("upcoming_schedules") or []
         self._sched_count_badge.setText(str(len(schedules)))
         if not schedules:
-            self._schedule_list.addItem(QListWidgetItem("No upcoming schedules."))
+            self._schedule_list.addItem(QListWidgetItem(tr("No upcoming schedules.")))
         else:
             for sc in schedules:
                 ch_name = sc.get("channel_name") or sc.get("channel_id", "")
@@ -451,13 +452,13 @@ class DashboardPage(QWidget):
         videos = stats.get("recent_videos") or []
         self._vid_count_badge.setText(str(len(videos)))
         if not videos:
-            self._recent_videos_list.addItem(QListWidgetItem("No videos imported yet."))
+            self._recent_videos_list.addItem(QListWidgetItem(tr("No videos imported yet.")))
         else:
             for v in videos:
                 size_str = format_file_size(int(v.get("file_size") or 0))
                 ts = str(v.get("imported_at", "")).replace("T", " ")[:16]
                 self._recent_videos_list.addItem(
-                    QListWidgetItem(f"{v.get('filename', '')}\n{size_str} · Imported {ts}")
+                    QListWidgetItem(f"{v.get('filename', '')}\n{size_str} · {tr('Imported')} {ts}")
                 )
 
         # Recent activity
@@ -465,7 +466,7 @@ class DashboardPage(QWidget):
         logs = stats.get("recent_activity") or []
         self._act_count_badge.setText(str(len(logs)))
         if not logs:
-            self._activity_list.addItem(QListWidgetItem("No task activity recorded yet."))
+            self._activity_list.addItem(QListWidgetItem(tr("No task activity recorded yet.")))
         else:
             for log in logs:
                 ts = str(log.get("created_at", "")).replace("T", " ")[:19]

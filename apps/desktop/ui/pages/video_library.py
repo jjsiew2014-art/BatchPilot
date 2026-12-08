@@ -9,7 +9,7 @@ from typing import Any
 
 from PySide6.QtCore import Qt, QUrl
 from PySide6.QtGui import QDesktopServices
-from PySide6.QtMultimedia import QAudioOutput, QMediaPlayer
+from PySide6.QtMultimedia import QAudioOutput, QMediaMetaData, QMediaPlayer
 from PySide6.QtMultimediaWidgets import QVideoWidget
 from PySide6.QtWidgets import (
     QCheckBox,
@@ -42,6 +42,7 @@ from PySide6.QtWidgets import (
 from services.core_client import CoreClient
 from services.worker_manager import WorkerManager
 from ui.components import StatusBadge, VideoDropZone
+from ui.i18n import tr
 from ui.components.quick_upload_widgets import (
     OverrideBadge,
     format_file_size,
@@ -60,6 +61,29 @@ def _fmt_ms(ms: int) -> str:
     if hrs > 0:
         return f"{hrs}:{mins:02d}:{rem:02d}"
     return f"{mins:02d}:{rem:02d}"
+
+
+def _has_sibling_srt(video_file_path: str) -> bool:
+    """Return True if the video's folder contains a matching `<stem>.srt` or `<stem>.<lang>.srt` file."""
+    raw = str(video_file_path or "").strip()
+    if not raw:
+        return False
+    try:
+        vp = Path(raw)
+        parent = vp.parent
+        if not parent.is_dir():
+            return False
+        stem_low = vp.stem.lower()
+        prefix = f"{stem_low}."
+        for entry in parent.iterdir():
+            if not entry.is_file() or entry.suffix.lower() != ".srt":
+                continue
+            cand_stem = entry.stem.lower()
+            if cand_stem == stem_low or cand_stem.startswith(prefix):
+                return True
+    except OSError:
+        return False
+    return False
 
 
 class WatchFolderDialog(QDialog):
@@ -197,17 +221,24 @@ class _VideoPreviewPlayer(QFrame):
     def __init__(self, parent=None) -> None:
         super().__init__(parent)
         self.setObjectName("VideoPlayerFrame")
+        self.setMinimumWidth(0)
+        self.setSizePolicy(QSizePolicy.Policy.Expanding, QSizePolicy.Policy.Fixed)
         self._current_path: str = ""
         self._duration_ms: int = 0
         self._seeking: bool = False
         self._muted: bool = False
+        self._aspect_ratio: float = 16.0 / 9.0
 
         lay = QVBoxLayout(self)
         lay.setContentsMargins(0, 0, 0, 0)
         lay.setSpacing(0)
 
+        viewport_row = QHBoxLayout()
+        viewport_row.setContentsMargins(0, 0, 0, 0)
+        viewport_row.setSpacing(0)
         self._viewport_stack = QStackedWidget()
-        self._viewport_stack.setFixedHeight(214)
+        self._viewport_stack.setMinimumWidth(0)
+        self._viewport_stack.setSizePolicy(QSizePolicy.Policy.Expanding, QSizePolicy.Policy.Fixed)
 
         ph = QWidget()
         ph.setStyleSheet("background-color: #0B0E14; border-top-left-radius: 7px; border-top-right-radius: 7px;")
@@ -226,9 +257,11 @@ class _VideoPreviewPlayer(QFrame):
         self._viewport_stack.addWidget(ph)
 
         self._video_widget = QVideoWidget()
+        self._video_widget.setAspectRatioMode(Qt.AspectRatioMode.KeepAspectRatio)
         self._video_widget.setStyleSheet("background-color: #080A0E;")
         self._viewport_stack.addWidget(self._video_widget)
-        lay.addWidget(self._viewport_stack)
+        viewport_row.addWidget(self._viewport_stack, 1)
+        lay.addLayout(viewport_row)
 
         bar = QFrame()
         bar.setObjectName("PlayerTransportBar")
@@ -288,9 +321,58 @@ class _VideoPreviewPlayer(QFrame):
         self._player.playbackStateChanged.connect(self._on_state_changed)
         self._player.positionChanged.connect(self._on_position_changed)
         self._player.durationChanged.connect(self._on_duration_changed)
+        self._player.metaDataChanged.connect(self._on_metadata_changed)
         self._player.errorOccurred.connect(self._on_error)
 
         self._set_controls_enabled(False, external_ok=False)
+        self._sync_viewport_geometry()
+
+    def _set_aspect_ratio(self, width: Any = None, height: Any = None) -> None:
+        try:
+            w = float(width or 0)
+            h = float(height or 0)
+            if w > 0 and h > 0:
+                self._aspect_ratio = max(9.0 / 16.0, min(21.0 / 9.0, w / h))
+            else:
+                self._aspect_ratio = 16.0 / 9.0
+        except (TypeError, ValueError):
+            self._aspect_ratio = 16.0 / 9.0
+        self._sync_viewport_geometry()
+
+    def _sync_viewport_geometry(self) -> None:
+        avail_w = max(220, self.width() - 2)
+        win = self.window()
+        win_h = win.height() if (win is not None and win.height() > 240) else 900
+        max_h = max(240, int(win_h * 0.56))
+        ideal_h = int(round(avail_w / self._aspect_ratio))
+        if ideal_h <= max_h:
+            target_w = avail_w
+            target_h = max(180, ideal_h)
+        else:
+            target_h = max_h
+            target_w = max(200, min(avail_w, int(round(target_h * self._aspect_ratio))))
+        # Keep minimumWidth=0 so dragging QSplitter narrower always shrinks the player without clipping
+        self._viewport_stack.setMinimumWidth(0)
+        self._viewport_stack.setMaximumWidth(target_w)
+        if self._viewport_stack.height() != target_h:
+            self._viewport_stack.setFixedHeight(target_h)
+
+    def resizeEvent(self, event) -> None:  # noqa: N802
+        super().resizeEvent(event)
+        self._sync_viewport_geometry()
+
+    def showEvent(self, event) -> None:  # noqa: N802
+        super().showEvent(event)
+        self._sync_viewport_geometry()
+
+    def _on_metadata_changed(self) -> None:
+        try:
+            res = self._player.metaData().value(QMediaMetaData.Key.Resolution)
+            if res is not None and hasattr(res, "width") and hasattr(res, "height"):
+                if res.width() > 0 and res.height() > 0:
+                    self._set_aspect_ratio(res.width(), res.height())
+        except Exception:
+            pass
 
     def _set_controls_enabled(self, media_ok: bool, *, external_ok: bool = False) -> None:
         self._play_btn.setEnabled(media_ok)
@@ -299,8 +381,17 @@ class _VideoPreviewPlayer(QFrame):
         self._mute_btn.setEnabled(media_ok)
         self._ext_btn.setEnabled(external_ok)
 
-    def load_video(self, file_path: str, *, is_missing: bool = False, autoplay: bool = True) -> None:
+    def load_video(
+        self,
+        file_path: str,
+        *,
+        is_missing: bool = False,
+        autoplay: bool = True,
+        width: Any = None,
+        height: Any = None,
+    ) -> None:
         self.stop_playback()
+        self._set_aspect_ratio(width, height)
         self._duration_ms = 0
         self._slider.setRange(0, 0)
         self._slider.setValue(0)
@@ -325,6 +416,7 @@ class _VideoPreviewPlayer(QFrame):
     def clear(self) -> None:
         self._current_path = ""
         self._duration_ms = 0
+        self._set_aspect_ratio(None, None)
         self._player.stop()
         self._player.setSource(QUrl())
         self._slider.setRange(0, 0)
@@ -572,7 +664,7 @@ class VideoLibraryPage(QWidget):
 
         left_card = QFrame()
         left_card.setObjectName("VLCard")
-        left_card.setMinimumWidth(460)
+        left_card.setMinimumWidth(420)
         ll = QVBoxLayout(left_card)
         ll.setContentsMargins(14, 12, 14, 12)
         ll.setSpacing(8)
@@ -620,7 +712,7 @@ class VideoLibraryPage(QWidget):
         hh.setStretchLastSection(False)
         hh.setMinimumSectionSize(72)
         hh.setSectionResizeMode(0, QHeaderView.ResizeMode.Stretch)
-        col_widths = {1: 92, 2: 148, 3: 136, 4: 116, 5: 124, 6: 88}
+        col_widths = {1: 84, 2: 148, 3: 174, 4: 112, 5: 114, 6: 78}
         for col, width in col_widths.items():
             hh.setSectionResizeMode(col, QHeaderView.ResizeMode.Interactive)
             self._table.setColumnWidth(col, width)
@@ -656,7 +748,7 @@ class VideoLibraryPage(QWidget):
 
         right_card = QFrame()
         right_card.setObjectName("VLCard")
-        right_card.setMinimumWidth(370)
+        right_card.setMinimumWidth(380)
         right_outer = QVBoxLayout(right_card)
         right_outer.setContentsMargins(0, 0, 0, 0)
         right_outer.setSpacing(0)
@@ -721,7 +813,9 @@ class VideoLibraryPage(QWidget):
         right_outer.addWidget(right_scroll, 1)
         splitter.addWidget(right_card)
 
-        splitter.setSizes([740, 420])
+        splitter.setStretchFactor(0, 11)
+        splitter.setStretchFactor(1, 9)
+        splitter.setSizes([760, 620])
         body.addWidget(splitter, 1)
         pl.addLayout(body, 1)
         self._mode_stack.addWidget(page)
@@ -968,7 +1062,7 @@ class VideoLibraryPage(QWidget):
 
         self._videos = list(result.get("videos") or [])
         count = len(self._videos)
-        self._count_badge.setText(f"{count} {'video' if count == 1 else 'videos'}")
+        self._count_badge.setText(tr(f"{count} {'video' if count == 1 else 'videos'}"))
         self._table_count_badge.setText(str(count))
 
         matched_cnt = sum(
@@ -980,7 +1074,7 @@ class VideoLibraryPage(QWidget):
             f"{matched_cnt} Matched", "ready" if matched_cnt else "inherited"
         )
         self._sum_missing_cap_badge.set_state(
-            f"{missing_cap_cnt} No Caption", "warning" if missing_cap_cnt else "inherited"
+            f"{missing_cap_cnt} No Caption", "none" if missing_cap_cnt else "inherited"
         )
         self._sum_missing_file_badge.set_state(
             f"{missing_file_cnt} Missing Files", "error" if missing_file_cnt else "inherited"
@@ -1004,10 +1098,15 @@ class VideoLibraryPage(QWidget):
                 meta_parts.append(f"{float(v['duration_seconds']):.1f}s")
             self._table.setItem(r, 2, QTableWidgetItem(" · ".join(p for p in meta_parts if p)))
 
-            cap_st = v.get("caption_status") or "missing_caption"
-            self._table.setCellWidget(
-                r, 3, self._wrap_badge(cap_st.replace("_", " ").title(), cap_st)
-            )
+            cap_st = str(v.get("caption_status") or "missing_caption")
+            if cap_st == "missing_caption":
+                if _has_sibling_srt(str(v.get("file_path") or "")):
+                    cap_widget = self._wrap_badge("Matched SRT found", "matched_srt_found")
+                else:
+                    cap_widget = self._wrap_badge("None", "none")
+            else:
+                cap_widget = self._wrap_badge(cap_st.replace("_", " ").title(), cap_st)
+            self._table.setCellWidget(r, 3, cap_widget)
             desc_st = v.get("description_status") or "none"
             self._table.setCellWidget(
                 r, 4, self._wrap_badge(desc_st.replace("_", " ").title(), desc_st)
@@ -1062,7 +1161,13 @@ class VideoLibraryPage(QWidget):
         )
 
         file_path = str(v.get("file_path") or "")
-        self._player_widget.load_video(file_path, is_missing=is_missing, autoplay=autoplay)
+        self._player_widget.load_video(
+            file_path,
+            is_missing=is_missing,
+            autoplay=autoplay,
+            width=v.get("width"),
+            height=v.get("height"),
+        )
 
         size_str = format_file_size(int(v.get("file_size") or 0))
         res_str = f"{v['width']}×{v['height']}" if v.get("width") and v.get("height") else "Unknown"
@@ -1075,12 +1180,14 @@ class VideoLibraryPage(QWidget):
         )
         self._meta_label.setToolTip(file_path)
         self._meta_label.setText(
-            f"Size: {size_str}  ·  Resolution: {res_str}  ·  Duration: {dur_str}\n"
-            f"SHA-256: {str(v.get('sha256') or '')[:24]}...\n"
-            f"Path: {wrap_path}{dup_note}"
+            tr(
+                f"Size: {size_str}  ·  Resolution: {res_str}  ·  Duration: {dur_str}\n"
+                f"SHA-256: {str(v.get('sha256') or '')[:24]}...\n"
+                f"Path: {wrap_path}{dup_note}"
+            )
         )
 
-        self._cap_file_badge.setText(str(v.get("caption_filename") or "None"))
+        self._cap_file_badge.setText(str(v.get("caption_filename") or tr("None")))
         self._caption_preview.setPlainText(v.get("caption_full_content") or "")
 
     # --- Video Library Handlers ---

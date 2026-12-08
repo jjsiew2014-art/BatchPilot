@@ -11,6 +11,17 @@ import pytest
 from playwright.async_api import async_playwright
 
 from ytbs_workers.browser import BrowserError, BrowserManager, BrowserProfileManager
+from ytbs_workers.scheduling import (
+    SYSTEM_TIMEZONE_SENTINEL,
+    detect_system_iana_timezone,
+    extract_iana_timezone,
+    format_timezone_label,
+    format_utc_offset,
+    list_international_timezone_entries,
+    resolve_timezone_value,
+    timezones_have_same_offset,
+    validate_timezone_name,
+)
 from ytbs_workers.youtube_studio.pages.studio_home_page import StudioHomePage
 from ytbs_workers.youtube_studio.pages.video_details_page import (
     VisibilityPage,
@@ -20,6 +31,7 @@ from ytbs_workers.youtube_studio.pages.video_details_page import (
     _parse_studio_time_text,
 )
 from ytbs_workers.youtube_studio.services.upload_service import convert_utc_to_studio_local_parts
+from ytbs_workers.youtube_studio.services.verification_service import UploadVerificationService
 
 
 def test_parse_and_candidate_studio_date_formats() -> None:
@@ -438,3 +450,280 @@ async def test_playwright_dismiss_post_publish_clears_leftover_got_it_dialog_zh(
             await browser.close()
     finally:
         srv.shutdown()
+
+
+def test_detect_system_iana_timezone_and_offset_helpers() -> None:
+    tz = detect_system_iana_timezone()
+    assert validate_timezone_name(tz)
+    assert format_utc_offset("Asia/Kuala_Lumpur") == "UTC+08:00"
+    assert format_utc_offset("UTC") == "UTC+00:00"
+    assert timezones_have_same_offset("UTC", "Etc/UTC") is True
+    assert timezones_have_same_offset("UTC", "Asia/Kuala_Lumpur") is False
+
+    entries = list_international_timezone_entries(include_system_default=True)
+    assert len(entries) >= 51
+    assert entries[0][0] == SYSTEM_TIMEZONE_SENTINEL
+    assert entries[0][1].startswith("Use System Timezone (")
+    for val, label in entries[1:]:
+        assert validate_timezone_name(val)
+        assert "(UTC" in label
+        assert val in label
+
+    assert extract_iana_timezone("SYSTEM_DEFAULT") == SYSTEM_TIMEZONE_SENTINEL
+    assert (
+        extract_iana_timezone(format_timezone_label(SYSTEM_TIMEZONE_SENTINEL))
+        == SYSTEM_TIMEZONE_SENTINEL
+    )
+    assert extract_iana_timezone("Follow System (UTC+08:00)") == SYSTEM_TIMEZONE_SENTINEL
+    assert extract_iana_timezone("(UTC+08:00) Asia/Kuala_Lumpur") == "Asia/Kuala_Lumpur"
+    assert extract_iana_timezone("America/New_York") == "America/New_York"
+    assert resolve_timezone_value(SYSTEM_TIMEZONE_SENTINEL) == tz
+    assert resolve_timezone_value("(UTC+09:00) Asia/Tokyo") == "Asia/Tokyo"
+
+
+@pytest.mark.asyncio
+async def test_ensure_page_timezone_persists_without_context_reopen(tmp_path: Path) -> None:
+    """Calling ensure_page_timezone on a live page without reopening context must keep the CDP timezone
+    override active (regression guard against premature cdp.detach() reverting to host OS timezone).
+    """
+    prof = tmp_path / "prof_cdp"
+    prof.mkdir(parents=True, exist_ok=True)
+    bm = BrowserManager(BrowserProfileManager(tmp_path / "profiles_cdp"), preferred_channel="chromium")
+    try:
+        await bm.open_channel_context(
+            "ch_cdp",
+            prof,
+            headless=True,
+            timezone_id=None,
+            browser_channel="chromium",
+        )
+        page = await bm.get_or_create_page("ch_cdp")
+        await page.set_content("<html><body>CDP TZ persistence test</body></html>")
+
+        r1 = await bm.ensure_page_timezone("ch_cdp", page, "UTC")
+        assert r1 == "UTC"
+        probe1 = await page.evaluate(
+            "() => ({ tz: Intl.DateTimeFormat().resolvedOptions().timeZone, off: -new Date().getTimezoneOffset() })"
+        )
+        assert probe1["tz"] == "UTC"
+        assert probe1["off"] == 0
+
+        r2 = await bm.ensure_page_timezone("ch_cdp", page, "Asia/Shanghai")
+        assert r2 == "Asia/Shanghai"
+        probe2 = await page.evaluate(
+            "() => ({ tz: Intl.DateTimeFormat().resolvedOptions().timeZone, off: -new Date().getTimezoneOffset() })"
+        )
+        assert probe2["tz"] == "Asia/Shanghai"
+        assert probe2["off"] == 480
+
+        r3 = await bm.ensure_page_timezone("ch_cdp", page, "America/New_York")
+        assert r3 == "America/New_York"
+        probe3 = await page.evaluate(
+            "() => ({ tz: Intl.DateTimeFormat().resolvedOptions().timeZone, off: -new Date().getTimezoneOffset() })"
+        )
+        assert probe3["tz"] == "America/New_York"
+        assert probe3["off"] in (-300, -240)
+    finally:
+        await bm.close_all()
+
+
+@pytest.mark.asyncio
+async def test_verification_records_full_schedule_time_and_timezone() -> None:
+    html_doc = """<!doctype html>
+<html><body>
+  <ytcp-video-share-dialog style="display:block;">
+    <tp-yt-paper-dialog style="display:block; width:400px; height:200px;">
+      <h3>Video scheduled</h3>
+      <a href="https://youtu.be/SCHEDAUD123">https://youtu.be/SCHEDAUD123</a>
+    </tp-yt-paper-dialog>
+  </ytcp-video-share-dialog>
+</body></html>"""
+
+    srv, base_url = _serve_html(html_doc)
+    try:
+        async with async_playwright() as p:
+            browser = await p.chromium.launch(headless=True)
+            page = await browser.new_page()
+            await page.goto(base_url, wait_until="domcontentloaded")
+
+            ver = await UploadVerificationService().verify_upload(
+                page,
+                channel_id="ch_ver",
+                expected_title="Test Scheduled Video",
+                expected_visibility="scheduled",
+                expected_schedule_date="2027-01-16",
+                expected_schedule_time="10:00",
+                expected_schedule_timezone="Asia/Kuala_Lumpur",
+                file_upload_completed=True,
+                metadata_confirmed=True,
+                thumbnail_required=False,
+                thumbnail_uploaded=False,
+                known_video_id="SCHEDAUD123",
+                known_video_url="https://youtu.be/SCHEDAUD123",
+                studio_url="https://studio.youtube.com/channel/UC_TEST",
+                publish_submitted_and_closed=True,
+            )
+            assert ver.schedule_verified is True
+            assert ver.observed_schedule_text == "2027-01-16 10:00 (Asia/Kuala_Lumpur)"
+            await browser.close()
+    finally:
+        srv.shutdown()
+
+
+@pytest.mark.asyncio
+async def test_verification_known_video_id_rejects_same_title_mismatch() -> None:
+    """P0-2: When known_video_id is provided, a same-title row with a DIFFERENT video_id must NOT be accepted."""
+    html_doc = """<!doctype html>
+<html><body>
+  <div data-testid="content-video-row"
+       data-video-id="WRONG_ID_999"
+       data-video-title="Duplicate Title Video"
+       data-video-visibility="scheduled"
+       data-video-schedule="2027-05-01 10:00">
+    <a id="video-title" href="/video/WRONG_ID_999/edit">Duplicate Title Video</a>
+  </div>
+</body></html>"""
+
+    srv, base_url = _serve_html(html_doc)
+    try:
+        async with async_playwright() as p:
+            browser = await p.chromium.launch(headless=True)
+            page = await browser.new_page()
+            await page.goto(base_url, wait_until="domcontentloaded")
+
+            ver = await UploadVerificationService().verify_upload(
+                page,
+                channel_id="ch_mismatch",
+                expected_title="Duplicate Title Video",
+                expected_visibility="scheduled",
+                expected_schedule_date="2027-05-01",
+                expected_schedule_time="10:00",
+                expected_schedule_timezone="Asia/Kuala_Lumpur",
+                file_upload_completed=True,
+                metadata_confirmed=True,
+                thumbnail_required=False,
+                thumbnail_uploaded=False,
+                known_video_id="EXPECTED_ID_001",
+                known_video_url="https://youtu.be/EXPECTED_ID_001",
+                studio_url=base_url,
+                publish_submitted_and_closed=False,
+            )
+            assert ver.details.get("content_row_matched") is False
+            assert ver.details.get("id_mismatch_detected") is True
+            assert ver.visibility_verified is False
+            assert ver.overall_status != "verified"
+            await browser.close()
+    finally:
+        srv.shutdown()
+
+
+@pytest.mark.asyncio
+async def test_resource_manager_semaphore_replacement_preserves_limit(tmp_path: Path) -> None:
+    """P1-2: configure_limits() while an upload slot is held must not break semaphore accounting."""
+    import asyncio
+    from ytbs_workers.browser.resource_manager import BrowserResourceManager
+
+    bm = BrowserManager(BrowserProfileManager(tmp_path / "profiles_rm"), preferred_channel="chromium")
+    rm = BrowserResourceManager(bm, max_concurrent_uploads=1, max_active_browsers=2)
+
+    entered = asyncio.Event()
+    release_first = asyncio.Event()
+
+    async def _first():
+        async with rm.acquire_upload_slot("ch1"):
+            entered.set()
+            await release_first.wait()
+
+    t1 = asyncio.create_task(_first())
+    await entered.wait()
+    rm.configure_limits(max_concurrent_uploads=1)
+    release_first.set()
+    await t1
+
+    # After release, capacity must still allow 1 acquisition without leaking or double-releasing
+    async with rm.acquire_upload_slot("ch2"):
+        assert rm.get_status().active_uploads == 1
+    assert rm.get_status().active_uploads == 0
+
+
+def test_subtitle_validator_rejects_invalid_timing_and_inverted_range(tmp_path: Path) -> None:
+    """P2-1: SRT validator must reject out-of-range minutes/seconds and inverted start>=end cues."""
+    from ytbs_workers.youtube_studio.services.subtitle_validator import validate_subtitle_file
+
+    bad_min = tmp_path / "bad_min.srt"
+    bad_min.write_text("1\n00:99:10,000 --> 00:99:12,000\nHello\n", encoding="utf-8")
+    res_min = validate_subtitle_file(bad_min)
+    assert res_min.is_valid is False
+
+    inverted = tmp_path / "inverted.srt"
+    inverted.write_text("1\n00:01:10,000 --> 00:00:59,000\nHello\n", encoding="utf-8")
+    res_inv = validate_subtitle_file(inverted)
+    assert res_inv.is_valid is False
+
+    good = tmp_path / "good.en.srt"
+    good.write_text("1\n00:00:01,000 --> 00:00:03,500\nValid cue\n", encoding="utf-8")
+    res_good = validate_subtitle_file(good)
+    assert res_good.is_valid is True
+    assert res_good.cue_count == 1
+
+
+@pytest.mark.asyncio
+async def test_playwright_set_schedule_premiere_checks_only_schedule_checkbox() -> None:
+    """Verify VisibilityPage.set_schedule_premiere checks Polymer ytcp-checkbox-lit in #second-container."""
+    html = """
+    <!doctype html>
+    <html>
+      <body>
+        <div id="first-container">
+          <ytcp-checkbox-lit id="public-type-checkbox">
+            <div id="checkbox" role="checkbox" aria-checked="false">Set as instant Premiere</div>
+          </ytcp-checkbox-lit>
+        </div>
+        <div id="second-container">
+          <ytcp-checkbox-lit id="schedule-type-checkbox">
+            <div id="checkbox" role="checkbox" aria-checked="false">Set as Premiere</div>
+          </ytcp-checkbox-lit>
+        </div>
+        <script>
+          for (const host of document.querySelectorAll('ytcp-checkbox-lit')) {
+            const box = host.querySelector('#checkbox');
+            box.addEventListener('click', () => {
+              if (host.hasAttribute('disabled')) return;
+              const next = box.getAttribute('aria-checked') !== 'true';
+              box.setAttribute('aria-checked', next ? 'true' : 'false');
+              if (next) host.setAttribute('checked', '');
+              else host.removeAttribute('checked');
+            });
+          }
+        </script>
+      </body>
+    </html>
+    """
+    async with async_playwright() as pw:
+        browser = await pw.chromium.launch(headless=True)
+        try:
+            page = await browser.new_page()
+            await page.set_content(html)
+            vis = VisibilityPage(page, "ch_premiere")
+
+            ok = await vis.set_schedule_premiere(True)
+            assert ok is True
+            assert await page.locator("#schedule-type-checkbox #checkbox").get_attribute("aria-checked") == "true"
+            assert await page.locator("#public-type-checkbox #checkbox").get_attribute("aria-checked") == "false"
+
+            # Calling again when already checked is idempotent
+            assert await vis.set_schedule_premiere(True) is True
+            assert await page.locator("#schedule-type-checkbox #checkbox").get_attribute("aria-checked") == "true"
+
+            # Disabled checkbox (e.g., YouTube Shorts) returns False gracefully without raising
+            await page.evaluate(
+                """() => {
+                    const host = document.getElementById('schedule-type-checkbox');
+                    host.removeAttribute('checked');
+                    host.setAttribute('disabled', '');
+                    host.querySelector('#checkbox').setAttribute('aria-checked', 'false');
+                }"""
+            )
+            assert await vis.set_schedule_premiere(True) is False
+        finally:
+            await browser.close()

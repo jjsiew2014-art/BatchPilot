@@ -6,6 +6,14 @@ from .app_icon import (
     resolve_app_icon_path,
 )
 from .drop_zone import VideoDropZone
+from .quick_upload_controls import (
+    _CalendarPopupCommitFilter,
+    _IgnoreUnfocusedWheelFilter,
+    _ScheduleDateEdit,
+    _ThumbBatchDecodeRunnable,
+    _ThumbBatchDecodeSignals,
+    _TimezoneComboBox,
+)
 from .quick_upload_widgets import (
     NAV_ICON_MAP,
     QU_TOKENS,
@@ -35,6 +43,12 @@ __all__ = [
     "StatPill",
     "StatusBadge",
     "VideoDropZone",
+    "_CalendarPopupCommitFilter",
+    "_IgnoreUnfocusedWheelFilter",
+    "_ScheduleDateEdit",
+    "_ThumbBatchDecodeRunnable",
+    "_ThumbBatchDecodeSignals",
+    "_TimezoneComboBox",
     "apply_windows_taskbar_icon",
     "badge_colors_for_status",
     "format_file_size",

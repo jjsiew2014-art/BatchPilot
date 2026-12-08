@@ -1,7 +1,7 @@
 /* BatchPilot — Dark Studio Theme (Linear / DaVinci Resolve inspired) */
 
 * {
-    font-family: "Segoe UI", "Inter", -apple-system, BlinkMacSystemFont, sans-serif;
+    font-family: "Segoe UI", "Microsoft YaHei UI", "PingFang SC", "Inter", -apple-system, BlinkMacSystemFont, sans-serif;
     font-size: 13px;
     color: #E6E8EF;
 }
@@ -226,8 +226,23 @@ QLineEdit:focus, QTextEdit:focus, QPlainTextEdit:focus, QComboBox:focus, QDateTi
 }
 
 QComboBox::drop-down {
+    subcontrol-origin: padding;
+    subcontrol-position: top right;
     border: none;
     width: 24px;
+    background: transparent;
+}
+
+QComboBox::down-arrow {
+    width: 0px;
+    height: 0px;
+    border-left: 5px solid transparent;
+    border-right: 5px solid transparent;
+    border-top: 6px solid #8892b0;
+}
+
+QComboBox::down-arrow:disabled {
+    border-top-color: #49506a;
 }
 
 QComboBox QAbstractItemView {
@@ -927,6 +942,36 @@ QWidget#QuickUploadPage QComboBox QAbstractItemView {
     border: 1px solid #343E4D;
     selection-background-color: #2B3358;
     color: #F1F5F9;
+}
+
+QComboBox#TimezoneCombo,
+QWidget#QuickUploadPage QComboBox#TimezoneCombo {
+    padding: 6px 32px 6px 9px;
+}
+
+QComboBox#TimezoneCombo::drop-down,
+QWidget#QuickUploadPage QComboBox#TimezoneCombo::drop-down {
+    subcontrol-origin: padding;
+    subcontrol-position: top right;
+    width: 26px;
+    border: none;
+    background: transparent;
+}
+
+QComboBox#TimezoneCombo::down-arrow,
+QWidget#QuickUploadPage QComboBox#TimezoneCombo::down-arrow {
+    image: none;
+    border: none;
+    width: 0px;
+    height: 0px;
+}
+
+QComboBox#TimezoneCombo QLineEdit,
+QWidget#QuickUploadPage QComboBox#TimezoneCombo QLineEdit {
+    border: none;
+    background: transparent;
+    padding: 0px;
+    margin: 0px;
 }
 
 /* Tag Chips & SRT Preview */
@@ -2735,7 +2780,7 @@ QWidget#VideoLibraryPage QFrame#SubtleGroup {
 }
 
 QWidget#VideoLibraryPage QFrame#VideoPlayerFrame {
-    background-color: #0B0E14;
+    background-color: #151A22;
     border: 1px solid #2A3342;
     border-radius: 8px;
 }

@@ -24,7 +24,7 @@ class QuickBatchConfig:
     folder_path: str = ""
     channel_id: str = ""
     channel_name: str = ""
-    description_mode: str = "txt"  # "txt" | "template" | "approved"
+    description_mode: str = "none"  # "none" | "template" | "txt"
     template_id: str | None = None
     template_content: str = ""
     template_name: str = ""
@@ -45,6 +45,7 @@ class QuickBatchConfig:
     window_start: str = "08:00"
     window_end: str = "22:00"
     timezone: str = "UTC"
+    set_as_premiere: bool = False
     cooldown_min_sec: int = 5
     cooldown_max_sec: int = 10
 
@@ -143,15 +144,38 @@ def render_quick_template(
         return ("", f"Template render error: {exc}")
 
 
+def compute_selected_duplicate_keys(items: list[dict[str, Any]]) -> set[str]:
+    """Return item_keys of selected items that duplicate an earlier selected item's SHA-256."""
+    seen: set[str] = set()
+    dup_keys: set[str] = set()
+    for it in items:
+        if not bool(it.get("selected", True)):
+            continue
+        sha = str(it.get("sha256") or "").strip()
+        if not sha:
+            continue
+        if sha in seen:
+            dup_keys.add(str(it["item_key"]))
+        else:
+            seen.add(sha)
+    return dup_keys
+
+
 def resolve_item_effective(
     item: dict[str, Any],
     cfg: QuickBatchConfig,
     approved_by_video: dict[str, dict[str, Any]],
     engine: DescriptionTemplateEngine,
+    *,
+    duplicate_in_selection_keys: set[str] | None = None,
 ) -> dict[str, Any]:
     """Compute effective per-video fields, ambiguity flags, errors, warnings, and badge status."""
     errors: list[str] = []
-    warnings: list[str] = list(item.get("scan_warnings") or [])
+    warnings: list[str] = [
+        w
+        for w in (item.get("scan_warnings") or [])
+        if w != "Duplicate video SHA-256 content within selected folder."
+    ]
     scan_errors: list[str] = list(item.get("scan_errors") or [])
     errors.extend(scan_errors)
 
@@ -321,11 +345,32 @@ def resolve_item_effective(
     if effective_audience not in ("not_made_for_kids", "made_for_kids"):
         effective_audience = "not_made_for_kids"
 
-    # Duplicate handling
-    is_dup = bool(item.get("duplicate_in_library") or item.get("duplicate_in_folder"))
+    # Duplicate handling (strictly per-channel upload/queue state + active selection duplicates;
+    # mere presence in local Video Library never blocks upload!)
+    uploaded_on_channel = bool(item.get("uploaded_on_channel", False))
+    queued_on_channel = bool(item.get("queued_on_channel", False))
+    channel_upload_status = str(item.get("channel_upload_status") or "none")
+    uploaded_channel_names = list(item.get("uploaded_channel_names") or [])
+    if duplicate_in_selection_keys is not None:
+        dup_in_batch = str(item.get("item_key") or "") in duplicate_in_selection_keys
+    else:
+        dup_in_batch = bool(item.get("duplicate_in_folder", False))
+
+    is_dup = uploaded_on_channel or queued_on_channel or dup_in_batch
     allow_reupload = bool(item.get("allow_reupload", False))
     if is_dup and not allow_reupload:
-        warnings.append("Duplicate SHA-256 detected; enable 'Allow Re-upload' or keep excluded.")
+        if uploaded_on_channel:
+            warnings.append(
+                "Already uploaded to this channel; enable 'Allow Re-upload' or keep excluded."
+            )
+        elif queued_on_channel:
+            warnings.append(
+                "Already queued or scheduled on this channel; enable 'Allow Re-upload' or keep excluded."
+            )
+        elif dup_in_batch:
+            warnings.append(
+                "Duplicate video content selected in this batch; deselect one copy or enable 'Allow Re-upload'."
+            )
 
     selected = bool(item.get("selected", True))
     if not selected:
@@ -359,6 +404,10 @@ def resolve_item_effective(
         "tags": effective_tags,
         "tags_chars": tags_chars,
         "is_duplicate": is_dup,
+        "uploaded_on_channel": uploaded_on_channel,
+        "queued_on_channel": queued_on_channel,
+        "channel_upload_status": channel_upload_status,
+        "uploaded_channel_names": uploaded_channel_names,
         "allow_reupload": allow_reupload,
         "computed_status": computed_status,
         "errors": errors,

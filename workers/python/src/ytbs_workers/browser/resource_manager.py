@@ -87,6 +87,7 @@ class BrowserResourceManager:
     ) -> AsyncIterator[None]:
         """Acquire both a global upload concurrency slot and an exclusive per-profile/channel lock."""
         self._queued_uploads += 1
+        sem = self._upload_sem
         sem_acquired = False
         lock_key = str(Path(profile_dir).resolve()) if (profile_dir and profile_dir.strip()) else channel_id
         ch_lock = self._channel_lock(lock_key)
@@ -95,7 +96,7 @@ class BrowserResourceManager:
             if cancel_event is not None and cancel_event.is_set():
                 raise asyncio.CancelledError("Upload cancelled while queued for browser slot")
 
-            await self._upload_sem.acquire()
+            await sem.acquire()
             sem_acquired = True
 
             if cancel_event is not None and cancel_event.is_set():
@@ -138,4 +139,4 @@ class BrowserResourceManager:
             if ch_acquired:
                 ch_lock.release()
             if sem_acquired:
-                self._upload_sem.release()
+                sem.release()

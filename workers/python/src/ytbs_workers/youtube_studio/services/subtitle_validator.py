@@ -8,8 +8,19 @@ from pathlib import Path
 from pydantic import BaseModel, Field
 
 _CUE_TIMING_RE = re.compile(
-    r"^\s*\d{2}:\d{2}:\d{2}[,\.]\d{3}\s*-->\s*\d{2}:\d{2}:\d{2}[,\.]\d{3}"
+    r"^\s*(\d{2}):(\d{2}):(\d{2})[,\.](\d{3})\s*-->\s*(\d{2}):(\d{2}):(\d{2})[,\.](\d{3})(?:\s.*)?$"
 )
+
+
+def _validate_cue_timing_match(m: re.Match[str]) -> str | None:
+    h1, m1, s1, ms1, h2, m2, s2, ms2 = (int(x) for x in m.groups())
+    if m1 >= 60 or s1 >= 60 or m2 >= 60 or s2 >= 60:
+        return "Subtitle cue timing contains out-of-range minutes or seconds (expected 00..59)."
+    start_ms = ((h1 * 3600) + (m1 * 60) + s1) * 1000 + ms1
+    end_ms = ((h2 * 3600) + (m2 * 60) + s2) * 1000 + ms2
+    if end_ms <= start_ms:
+        return "Subtitle cue end time must be strictly after start time."
+    return None
 _LANG_SUFFIX_RE = re.compile(
     r"(?:^|[._-])(en|zh|zh-hans|zh-hant|ms|es|ja|ko|fr|de|id|pt|vi|th|hi|ar)$",
     re.IGNORECASE,
@@ -103,9 +114,35 @@ def validate_subtitle_file(path: str | Path) -> SubtitleValidationResult:
         line = raw_line.strip()
         if not line:
             continue
-        if _CUE_TIMING_RE.match(line):
+        m_cue = _CUE_TIMING_RE.match(line)
+        if m_cue:
+            cue_err = _validate_cue_timing_match(m_cue)
+            if cue_err:
+                return SubtitleValidationResult(
+                    file_path=str(p.resolve()),
+                    filename=p.name,
+                    exists=True,
+                    is_valid=False,
+                    encoding=encoding,
+                    cue_count=cue_count,
+                    file_size=size,
+                    language_hint=detect_srt_language_hint(p.name),
+                    error_message=cue_err,
+                )
             cue_count += 1
             continue
+        if "-->" in line:
+            return SubtitleValidationResult(
+                file_path=str(p.resolve()),
+                filename=p.name,
+                exists=True,
+                is_valid=False,
+                encoding=encoding,
+                cue_count=cue_count,
+                file_size=size,
+                language_hint=detect_srt_language_hint(p.name),
+                error_message="Subtitle file contains malformed SRT cue timing (expected HH:MM:SS,mmm --> HH:MM:SS,mmm).",
+            )
         if line.isdigit() and cue_count >= 0:
             continue
         spoken_lines.append(line)

@@ -1,3 +1,4 @@
+from .batch_rename_dialog import BatchRenameDialog
 from .channel_dialog import ChannelDialog
 from .conflict_resolution_dialog import ConflictResolutionDialog
 from .create_schedule_dialog import CreateScheduleDialog
@@ -8,6 +9,7 @@ from .upload_settings_dialog import ChannelUploadSettingsDialog, CreateUploadTas
 from .writing_profile_dialog import WritingProfileDialog
 
 __all__ = [
+    "BatchRenameDialog",
     "ChannelDialog",
     "ChannelUploadSettingsDialog",
     "ConflictResolutionDialog",

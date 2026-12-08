@@ -534,63 +534,124 @@ class YouTubeStudioUploadService:
                 vis_page = VisibilityPage(page, channel_id)
                 sched_date_local: str | None = None
                 sched_time_local: str | None = None
+                effective_tz = tz_name
+                page_tz_observed = ""
+                fallback_offset_min: int | None = None
+                studio_tz_hint = ""
                 if visibility == "scheduled" and task.get("scheduled_publish_utc"):
                     sched_utc_raw = str(task["scheduled_publish_utc"])
-                    effective_tz = tz_name
-                    fallback_offset_min: int | None = None
-                    if hasattr(page, "evaluate"):
+
+                    async def _probe_page_tz(utc_ms_val: int) -> tuple[str, int | None]:
+                        if not hasattr(page, "evaluate"):
+                            return ("", None)
                         try:
-                            dt_utc = datetime.fromisoformat(sched_utc_raw.replace("Z", "+00:00"))
-                            if dt_utc.tzinfo is None:
-                                dt_utc = dt_utc.replace(tzinfo=timezone.utc)
-                            utc_ms = int(dt_utc.timestamp() * 1000)
                             tz_probe = await page.evaluate(
                                 """(ms) => {
                                     const tz = (Intl.DateTimeFormat().resolvedOptions().timeZone || '').trim();
                                     const offsetMin = -new Date(ms).getTimezoneOffset();
                                     return { tz, offsetMin };
                                 }""",
-                                utc_ms,
+                                utc_ms_val,
                             )
                             if isinstance(tz_probe, dict):
-                                page_tz = str(tz_probe.get("tz") or "").strip()
+                                p_tz = str(tz_probe.get("tz") or "").strip()
                                 raw_off = tz_probe.get("offsetMin")
-                                if isinstance(raw_off, (int, float)):
-                                    fallback_offset_min = int(raw_off)
-                                if page_tz and page_tz != tz_name:
-                                    try:
-                                        ZoneInfo(page_tz)
-                                        logger.warning(
-                                            "Browser page timezone '%s' differs from task scheduled_timezone '%s'; "
-                                            "converting UTC schedule '%s' to browser timezone '%s' so YouTube Studio publishes at the exact intended instant.",
-                                            page_tz,
-                                            tz_name,
-                                            sched_utc_raw,
-                                            page_tz,
-                                        )
-                                        effective_tz = page_tz
-                                    except (ZoneInfoNotFoundError, KeyError, ValueError):
-                                        if fallback_offset_min is not None:
-                                            logger.warning(
-                                                "Browser page timezone '%s' is not a valid ZoneInfo; falling back to observed UTC offset %+d min.",
-                                                page_tz,
-                                                fallback_offset_min,
-                                            )
-                                            effective_tz = "__offset__"
+                                p_off = int(raw_off) if isinstance(raw_off, (int, float)) else None
+                                return (p_tz, p_off)
                         except Exception:
                             pass
+                        return ("", None)
+
+                    try:
+                        dt_utc = datetime.fromisoformat(sched_utc_raw.replace("Z", "+00:00"))
+                        if dt_utc.tzinfo is None:
+                            dt_utc = dt_utc.replace(tzinfo=timezone.utc)
+                        utc_ms = int(dt_utc.timestamp() * 1000)
+
+                        expected_offset_min: int | None = None
+                        try:
+                            exp_off = dt_utc.astimezone(ZoneInfo(tz_name)).utcoffset()
+                            if exp_off is not None:
+                                expected_offset_min = int(round(exp_off.total_seconds() / 60))
+                        except (ZoneInfoNotFoundError, KeyError, ValueError):
+                            expected_offset_min = None
+
+                        page_tz_observed, fallback_offset_min = await _probe_page_tz(utc_ms)
+
+                        def _tz_mismatch(obs_tz: str, obs_off: int | None) -> bool:
+                            if expected_offset_min is not None and obs_off is not None:
+                                return obs_off != expected_offset_min
+                            return bool(obs_tz and obs_tz != tz_name)
+
+                        if _tz_mismatch(page_tz_observed, fallback_offset_min) and hasattr(
+                            bm, "ensure_page_timezone"
+                        ):
+                            await bm.ensure_page_timezone(channel_id, page, tz_name)
+                            page_tz_observed, fallback_offset_min = await _probe_page_tz(utc_ms)
+
+                        if _tz_mismatch(page_tz_observed, fallback_offset_min):
+                            if page_tz_observed:
+                                try:
+                                    ZoneInfo(page_tz_observed)
+                                    logger.warning(
+                                        "Browser page timezone '%s' (offset=%s min) still differs from task scheduled_timezone '%s'; "
+                                        "converting UTC schedule '%s' to browser timezone '%s' so YouTube Studio publishes at the exact intended instant.",
+                                        page_tz_observed,
+                                        fallback_offset_min,
+                                        tz_name,
+                                        sched_utc_raw,
+                                        page_tz_observed,
+                                    )
+                                    effective_tz = page_tz_observed
+                                except (ZoneInfoNotFoundError, KeyError, ValueError):
+                                    if fallback_offset_min is not None:
+                                        logger.warning(
+                                            "Browser page timezone '%s' is not a valid ZoneInfo; falling back to observed UTC offset %+d min.",
+                                            page_tz_observed,
+                                            fallback_offset_min,
+                                        )
+                                        effective_tz = "__offset__"
+                            elif fallback_offset_min is not None:
+                                logger.warning(
+                                    "Browser page timezone name empty; falling back to observed UTC offset %+d min.",
+                                    fallback_offset_min,
+                                )
+                                effective_tz = "__offset__"
+                    except Exception:
+                        pass
+
                     sched_date_local, sched_time_local = convert_utc_to_studio_local_parts(
                         sched_utc_raw,
                         effective_tz,
                         fallback_offset_minutes=fallback_offset_min,
+                    )
+                    logger.info(
+                        "Schedule resolution for task %s: utc='%s' task_tz='%s' page_tz='%s' offset_min=%s -> effective_tz='%s' studio_local='%s %s'",
+                        task_id,
+                        sched_utc_raw,
+                        tz_name,
+                        page_tz_observed or "unknown",
+                        fallback_offset_min,
+                        effective_tz,
+                        sched_date_local,
+                        sched_time_local,
                     )
 
                 async def _apply_visibility_and_schedule() -> None:
                     await vis_page.select_visibility(visibility)
                     if visibility == "scheduled" and sched_date_local and sched_time_local:
                         await vis_page.set_schedule_local(sched_date_local, sched_time_local)
+                        if bool(task.get("set_as_premiere")):
+                            premiere_ok = await vis_page.set_schedule_premiere(True)
+                            logger.info(
+                                "Set as Premiere for task %s: checked=%s",
+                                task_id,
+                                premiere_ok,
+                            )
 
                 await _apply_visibility_and_schedule()
+                if visibility == "scheduled":
+                    studio_tz_hint = await vis_page.read_schedule_timezone_hint()
                 _check_cancel()
 
                 # 10. Honor Confirmation Mode (`manual_confirmation` vs `automated_after_explicit_opt_in`)
@@ -646,6 +707,8 @@ class YouTubeStudioUploadService:
                     expected_title=expected_title,
                     expected_visibility=visibility,
                     expected_schedule_date=sched_date_local,
+                    expected_schedule_time=sched_time_local,
+                    expected_schedule_timezone=effective_tz if visibility == "scheduled" else None,
                     file_upload_completed=file_upload_done,
                     metadata_confirmed=metadata_confirmed,
                     thumbnail_required=thumb_required,
@@ -667,6 +730,8 @@ class YouTubeStudioUploadService:
                     if reopened:
                         await vis_page.advance_to_visibility_step()
                         await _apply_visibility_and_schedule()
+                        if visibility == "scheduled":
+                            studio_tz_hint = await vis_page.read_schedule_timezone_hint() or studio_tz_hint
                         publish_closed = await vis_page.click_done_or_publish(expected_visibility=visibility)
                         ver = await self._verifier.verify_upload(
                             page,
@@ -674,6 +739,8 @@ class YouTubeStudioUploadService:
                             expected_title=expected_title,
                             expected_visibility=visibility,
                             expected_schedule_date=sched_date_local,
+                            expected_schedule_time=sched_time_local,
+                            expected_schedule_timezone=effective_tz if visibility == "scheduled" else None,
                             file_upload_completed=file_upload_done,
                             metadata_confirmed=metadata_confirmed,
                             thumbnail_required=thumb_required,
@@ -692,6 +759,17 @@ class YouTubeStudioUploadService:
                 ver.details["subtitle_verified"] = subtitle_verified
                 ver.details["subtitle_language"] = subtitle_lang
                 ver.details["subtitle_file_path"] = subtitle_path_raw if subtitle_enabled else ""
+                if visibility == "scheduled":
+                    ver.details["schedule_timezone_audit"] = {
+                        "task_scheduled_publish_utc": task.get("scheduled_publish_utc"),
+                        "task_scheduled_timezone": tz_name,
+                        "browser_page_timezone": page_tz_observed or None,
+                        "browser_offset_minutes": fallback_offset_min,
+                        "effective_timezone": effective_tz,
+                        "studio_entered_date": sched_date_local,
+                        "studio_entered_time": sched_time_local,
+                        "studio_observed_timezone": studio_tz_hint or None,
+                    }
 
                 rec_res = self._core.call(
                     "RECORD_UPLOAD_VERIFICATION",

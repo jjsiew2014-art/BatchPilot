@@ -6,7 +6,7 @@ from pathlib import Path
 from typing import Any
 
 from PySide6.QtCore import Qt, QUrl
-from PySide6.QtGui import QColor, QDesktopServices, QStandardItemModel
+from PySide6.QtGui import QDesktopServices
 from PySide6.QtWidgets import (
     QCheckBox,
     QComboBox,
@@ -37,6 +37,7 @@ from ui.components.quick_upload_widgets import (
     make_page_title_icon,
     make_vdivider,
 )
+from ui.i18n import apply_language, get_language, normalize_language, tr
 from ui.styles.theme_manager import apply_theme, get_theme_mode, is_light_theme
 from ytbs_workers.browser import detect_system_browsers, redact_sensitive_text
 
@@ -186,7 +187,7 @@ class SettingsPage(QWidget):
         self._about_title_label.setObjectName("AboutAppTitle")
         self._about_title_label.setAlignment(Qt.AlignmentFlag.AlignCenter)
 
-        self._about_version_label = QLabel("v1.0.2")
+        self._about_version_label = QLabel("v1.0.4")
         self._about_version_label.setObjectName("ChipBadge")
         self._about_version_label.setAlignment(Qt.AlignmentFlag.AlignCenter)
 
@@ -253,28 +254,22 @@ class SettingsPage(QWidget):
         lang_info.setSpacing(2)
         lang_lbl = QLabel("Language")
         lang_lbl.setObjectName("SettingRowTitle")
-        lang_desc = QLabel("Interface language (Simplified Chinese localization coming in a future release).")
+        lang_desc = QLabel("Choose the display language for BatchPilot (English or Simplified Chinese).")
         lang_desc.setObjectName("MetaText")
         lang_desc.setWordWrap(True)
         lang_info.addWidget(lang_lbl)
         lang_info.addWidget(lang_desc)
 
         self._language_combo = QComboBox()
+        self._language_combo.setProperty("_bp_i18n_skip", True)
         self._language_combo.setMinimumWidth(210)
         self._language_combo.setMaximumWidth(230)
         self._language_combo.addItem("English", "en")
         self._language_combo.addItem("简体中文", "zh_CN")
-        lang_model = self._language_combo.model()
-        if isinstance(lang_model, QStandardItemModel):
-            zh_item = lang_model.item(1)
-            if zh_item is not None:
-                zh_item.setFlags(
-                    zh_item.flags()
-                    & ~Qt.ItemFlag.ItemIsEnabled
-                    & ~Qt.ItemFlag.ItemIsSelectable
-                )
-                zh_item.setData(QColor("#6B7280"), Qt.ItemDataRole.ForegroundRole)
-                zh_item.setToolTip("简体中文界面即将推出 (Coming soon)")
+        cur_lang = get_language()
+        idx_lang = self._language_combo.findData(cur_lang)
+        self._language_combo.setCurrentIndex(idx_lang if idx_lang >= 0 else 0)
+        self._language_combo.currentIndexChanged.connect(self._on_language_changed)
 
         lang_row.addLayout(lang_info, 1)
         lang_row.addWidget(self._language_combo, 0, Qt.AlignmentFlag.AlignVCenter)
@@ -436,7 +431,8 @@ class SettingsPage(QWidget):
         dbl.setContentsMargins(10, 8, 10, 8)
         detected = detect_system_browsers()
         det_parts = [f"{k}: {v}" for k, v in detected.items()] or ["Playwright Bundled Chromium detected"]
-        self._detected_browsers_lbl = QLabel("Detected Browsers: " + " · ".join(det_parts))
+        self._detected_browsers_raw = "Detected Browsers: " + " · ".join(det_parts)
+        self._detected_browsers_lbl = QLabel(tr(self._detected_browsers_raw))
         self._detected_browsers_lbl.setWordWrap(True)
         self._detected_browsers_lbl.setSizePolicy(QSizePolicy.Policy.Ignored, QSizePolicy.Policy.Preferred)
         self._detected_browsers_lbl.setStyleSheet("color: #38C998; font-size: 11px;")
@@ -636,6 +632,7 @@ class SettingsPage(QWidget):
         self._core.call_async("LIST_NOTIFICATION_HISTORY", {"limit": 25}, on_success=self._on_notifs)
 
     def _render_sys_info(self, info: dict[str, Any]) -> None:
+        self._last_sys_info = dict(info)
         paths = info.get("paths") or {}
         self._root_data_dir = str(paths.get("root_dir") or "")
         self._logs_dir = str(
@@ -653,13 +650,14 @@ class SettingsPage(QWidget):
             f"Backups Dir: {paths.get('backups_dir')}\n"
             f"Applied Migrations: {mig_str}"
         )
-        self._sys_info_label.setText(summary)
-        self._diag_sys_label.setText(
+        self._sys_info_label.setText(tr(summary))
+        diag_summary = (
             f"Version: {info.get('app_version') or info.get('core_version')} (Build {info.get('build_number', 100)})  ·  "
             f"Schema v{info.get('db_migration_version')}  ·  Platform: {info.get('os')}/{info.get('arch')}\n"
             f"Database: {paths.get('database_file')}\n"
             f"Profiles: {paths.get('profiles_dir')}  ·  Diagnostics: {paths.get('diagnostics_dir')}"
         )
+        self._diag_sys_label.setText(tr(diag_summary))
         self._load_log_tail()
 
     def _load_log_tail(self) -> None:
@@ -719,6 +717,14 @@ class SettingsPage(QWidget):
                 if mode != get_theme_mode():
                     apply_theme(mode)
 
+            if "ui.language" in settings:
+                lang = normalize_language(str(settings["ui.language"] or "en"))
+                idx_lang = self._language_combo.findData(lang)
+                if idx_lang >= 0:
+                    self._language_combo.setCurrentIndex(idx_lang)
+                if lang != get_language():
+                    apply_language(lang)
+
             if "browser.channel" in settings:
                 idx = self._browser_channel.findData(str(settings["browser.channel"]))
                 if idx >= 0:
@@ -740,7 +746,22 @@ class SettingsPage(QWidget):
             {"key": "ui.appearance", "value": mode},
             on_error=lambda err: self._notify(f"Save appearance failed: {err}", True),
         )
-        self._notify(f"Appearance updated ({mode.title()} → {eff.title()}).")
+        self._notify(tr(f"Appearance updated ({mode.title()} → {eff.title()})."))
+
+    def _on_language_changed(self) -> None:
+        if self._updating_ui:
+            return
+        lang = normalize_language(str(self._language_combo.currentData() or "en"))
+        applied = apply_language(lang)
+        self._core.call_async(
+            "SET_SETTING",
+            {"key": "ui.language", "value": applied},
+            on_error=lambda err: self._notify(f"Save setting failed: {err}", True),
+        )
+        if applied == "zh_CN":
+            self._notify(tr("Language preference updated to Simplified Chinese."))
+        else:
+            self._notify("Language preference updated to English.")
 
     def _render_notification_preferences(self, prefs: dict[str, Any]) -> None:
         self._notif_enabled.setChecked(bool(prefs.get("enabled", True)))
@@ -787,7 +808,7 @@ class SettingsPage(QWidget):
                 {"key": key, "value": value},
                 on_error=lambda err: self._notify(f"Save setting failed: {err}", True),
             )
-        self._notify("Application & Browser Engine settings persisted to SQLite.")
+        self._notify(tr("Application & Browser Engine settings persisted to SQLite."))
 
     def _backup_db(self) -> None:
         self._core.call_async(
@@ -820,6 +841,14 @@ class SettingsPage(QWidget):
         p = Path(self._root_data_dir)
         p.mkdir(parents=True, exist_ok=True)
         QDesktopServices.openUrl(QUrl.fromLocalFile(str(p)))
+
+    def refresh_language(self) -> None:
+        """Re-apply localized dynamic labels in Settings."""
+        self.set_connection_state(self._core_connected, self._core_detail)
+        if hasattr(self, "_detected_browsers_raw"):
+            self._detected_browsers_lbl.setText(tr(self._detected_browsers_raw))
+        if hasattr(self, "_last_sys_info") and self._last_sys_info:
+            self._render_sys_info(self._last_sys_info)
 
     def refresh_theme(self) -> None:
         """Re-apply theme-aware styling on dynamically built Settings controls."""
@@ -856,6 +885,6 @@ class SettingsPage(QWidget):
         self._core_status_label.setStyleSheet(
             f"color: {lbl_col}; font-size: 11px; font-weight: 600; background: transparent; border: none;"
         )
-        self._core_status_label.setText(self._core_detail)
+        self._core_status_label.setText(tr(self._core_detail))
         self._reconnect_btn.style().unpolish(self._reconnect_btn)
         self._reconnect_btn.style().polish(self._reconnect_btn)

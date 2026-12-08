@@ -5,8 +5,10 @@ from __future__ import annotations
 import json
 import math
 import uuid
+from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any
+from zoneinfo import ZoneInfo
 
 from PySide6.QtCore import (
     QDate,
@@ -28,6 +30,7 @@ from PySide6.QtWidgets import (
     QCalendarWidget,
     QCheckBox,
     QComboBox,
+    QCompleter,
     QDateEdit,
     QDialog,
     QFileDialog,
@@ -47,6 +50,7 @@ from PySide6.QtWidgets import (
     QPushButton,
     QRadioButton,
     QScrollArea,
+    QSizePolicy,
     QSpinBox,
     QSplitter,
     QStackedWidget,
@@ -67,6 +71,12 @@ from ui.components import (
     OverrideBadge,
     StatPill,
     StatusBadge,
+    _CalendarPopupCommitFilter,
+    _IgnoreUnfocusedWheelFilter,
+    _ScheduleDateEdit,
+    _ThumbBatchDecodeRunnable,
+    _ThumbBatchDecodeSignals,
+    _TimezoneComboBox,
     format_file_size,
     make_divider,
     make_field_group,
@@ -74,7 +84,20 @@ from ui.components import (
     make_page_title_icon,
     make_vdivider,
 )
+from ui.dialogs import BatchRenameDialog
+from ui.i18n import get_language, tr
 from ui.styles.theme_manager import is_light_theme
+from ytbs_workers.scheduling import (
+    SYSTEM_TIMEZONE_SENTINEL,
+    detect_system_iana_timezone,
+    extract_iana_timezone,
+    format_timezone_label,
+    format_utc_offset,
+    list_international_timezone_entries,
+    resolve_timezone_value,
+    timezones_have_same_offset,
+    validate_timezone_name,
+)
 from ytbs_workers.youtube_studio.services.subtitle_validator import validate_subtitle_file
 
 from .quick_upload_helpers import (
@@ -83,6 +106,7 @@ from .quick_upload_helpers import (
     QuickBatchConfig,
     analyze_batch_safety_warnings,
     apply_batch_rename_rule,
+    compute_selected_duplicate_keys,
     compute_tags_char_count,
     parse_tags_text,
     render_quick_template,
@@ -119,220 +143,6 @@ _SUBTITLE_LANGUAGES = [
 ]
 
 
-class _IgnoreUnfocusedWheelFilter(QObject):
-    """Ignore wheel events on date/time/spin controls when scrolling the outer page.
-
-    For QDateEdit, block ALL wheel events (even when focused) so scrolling the left panel
-    never accidentally increments the selected Year section (e.g. 2026 -> 2027).
-    """
-
-    def eventFilter(self, watched: QObject, event: QEvent) -> bool:
-        if event.type() == QEvent.Type.Wheel:
-            if isinstance(watched, QDateEdit) or not getattr(watched, "hasFocus", lambda: False)():
-                event.ignore()
-                return True
-        return False
-
-
-class _CalendarPopupCommitFilter(QObject):
-    """Guarantees single-click date selection inside QDateEdit's popup calendar commits cleanly on HiDPI Windows."""
-
-    def __init__(self, editor: QDateEdit, calendar: QCalendarWidget) -> None:
-        super().__init__(editor)
-        self._editor = editor
-        self._calendar = calendar
-        self._pressed_valid_day_cell = False
-
-    def sync_calendar_view(self) -> None:
-        today = QDate.currentDate()
-        if self._editor.minimumDate() < today:
-            self._editor.setMinimumDate(today)
-        cur = self._editor.date()
-        if not cur.isValid() or cur < self._editor.minimumDate():
-            cur = today.addDays(1)
-            self._editor.setDate(cur)
-        self._calendar.setSelectedDate(cur)
-        self._calendar.setCurrentPage(cur.year(), cur.month())
-
-    def commit_date(self, chosen: QDate) -> None:
-        if not chosen.isValid():
-            return
-        if chosen < self._editor.minimumDate() or chosen > self._editor.maximumDate():
-            return
-        self._editor.setDate(chosen)
-        pop = self._calendar.window()
-        if pop is not None and pop is not self._editor and bool(pop.windowFlags() & Qt.WindowType.Popup):
-            pop.close()
-        # Prevent QCalendarPopup::hideEvent() resetButton() from reverting the date on 1px HiDPI mouse jitter
-        QTimer.singleShot(
-            0,
-            lambda ed=self._editor, d=chosen: ed.setDate(d) if ed.date() != d else None,
-        )
-
-    def eventFilter(self, watched: QObject, event: QEvent) -> bool:
-        etype = event.type()
-        if watched is self._calendar and etype == QEvent.Type.Show:
-            self.sync_calendar_view()
-            return False
-        if etype == QEvent.Type.MouseButtonPress and getattr(event, "button", lambda: None)() == Qt.MouseButton.LeftButton:
-            view = watched.parent() if watched is not None else None
-            if view is not None and hasattr(view, "indexAt") and hasattr(event, "position"):
-                idx = view.indexAt(event.position().toPoint())
-                self._pressed_valid_day_cell = bool(
-                    idx.isValid() and idx.row() >= 1 and bool(idx.flags() & Qt.ItemFlag.ItemIsEnabled)
-                )
-            else:
-                self._pressed_valid_day_cell = False
-        elif etype == QEvent.Type.MouseButtonRelease and getattr(event, "button", lambda: None)() == Qt.MouseButton.LeftButton:
-            if self._pressed_valid_day_cell:
-                self._pressed_valid_day_cell = False
-                QTimer.singleShot(0, lambda: self.commit_date(self._calendar.selectedDate()))
-        return False
-
-
-class _ScheduleDateEdit(QDateEdit):
-    """QDateEdit combining inline Up/Down date stepper buttons with the popup Calendar button."""
-
-    _STEP_W = 20
-    _CAL_W = 24
-
-    def __init__(self, *args: Any, **kwargs: Any) -> None:
-        super().__init__(*args, **kwargs)
-        self._cal_icon = make_icon("calendar", "#94A3B8", 13)
-
-        self.step_up_btn = QToolButton(self)
-        self.step_up_btn.setObjectName("DateStepBtn")
-        self.step_up_btn.setAutoRaise(True)
-        self.step_up_btn.setAutoRepeat(True)
-        self.step_up_btn.setAutoRepeatDelay(350)
-        self.step_up_btn.setAutoRepeatInterval(70)
-        self.step_up_btn.setFocusPolicy(Qt.FocusPolicy.NoFocus)
-        self.step_up_btn.setCursor(Qt.CursorShape.PointingHandCursor)
-        self.step_up_btn.setIcon(make_icon("chevron_up", "#CBD5E1", 10))
-        self.step_up_btn.setIconSize(QSize(10, 10))
-        self.step_up_btn.setToolTip("Increase date (+1)")
-        self.step_up_btn.setAccessibleName("Increase Date")
-        self.step_up_btn.clicked.connect(lambda: self._step_date(1))
-
-        self.step_down_btn = QToolButton(self)
-        self.step_down_btn.setObjectName("DateStepBtn")
-        self.step_down_btn.setAutoRaise(True)
-        self.step_down_btn.setAutoRepeat(True)
-        self.step_down_btn.setAutoRepeatDelay(350)
-        self.step_down_btn.setAutoRepeatInterval(70)
-        self.step_down_btn.setFocusPolicy(Qt.FocusPolicy.NoFocus)
-        self.step_down_btn.setCursor(Qt.CursorShape.PointingHandCursor)
-        self.step_down_btn.setIcon(make_icon("chevron_down", "#CBD5E1", 10))
-        self.step_down_btn.setIconSize(QSize(10, 10))
-        self.step_down_btn.setToolTip("Decrease date (-1)")
-        self.step_down_btn.setAccessibleName("Decrease Date")
-        self.step_down_btn.clicked.connect(lambda: self._step_date(-1))
-
-    def _step_date(self, delta: int) -> None:
-        le = self.lineEdit()
-        has_edit_focus = self.hasFocus() or (le is not None and le.hasFocus())
-        if not has_edit_focus:
-            self.setCurrentSection(QDateEdit.Section.DaySection)
-        self.stepBy(delta)
-
-    def sizeHint(self) -> QSize:  # noqa: N802
-        sz = super().sizeHint()
-        return QSize(max(sz.width(), 148), max(sz.height(), 30))
-
-    def minimumSizeHint(self) -> QSize:  # noqa: N802
-        sz = super().minimumSizeHint()
-        return QSize(max(sz.width(), 140), max(sz.height(), 28))
-
-    def resizeEvent(self, event) -> None:  # noqa: N802
-        super().resizeEvent(event)
-        inset = 2
-        x = max(0, self.width() - self._CAL_W - self._STEP_W)
-        inner_h = max(8, self.height() - inset * 2)
-        up_h = inner_h // 2
-        down_h = inner_h - up_h
-        self.step_up_btn.setGeometry(x, inset, self._STEP_W, up_h)
-        self.step_down_btn.setGeometry(x, inset + up_h, self._STEP_W, down_h)
-        self.step_up_btn.raise_()
-        self.step_down_btn.raise_()
-
-    def paintEvent(self, event) -> None:  # noqa: N802
-        super().paintEvent(event)
-        light = is_light_theme()
-        painter = QPainter(self)
-        painter.setPen(QPen(QColor("#CBD5E1" if light else "#2B3546"), 1))
-        step_x = self.width() - self._CAL_W - self._STEP_W
-        cal_x = self.width() - self._CAL_W
-        if step_x > 2:
-            painter.drawLine(step_x, 3, step_x, max(3, self.height() - 4))
-        if cal_x > 2:
-            painter.drawLine(cal_x, 3, cal_x, max(3, self.height() - 4))
-            mid_y = self.height() // 2
-            painter.drawLine(max(0, step_x + 1), mid_y, cal_x - 1, mid_y)
-        cal_rect = QRect(cal_x + 5, max(0, (self.height() - 13) // 2), 13, 13)
-        cal_ic = make_icon("calendar", "#64748B", 13) if light else self._cal_icon
-        cal_ic.paint(painter, cal_rect)
-        painter.end()
-
-
-class _ThumbBatchDecodeSignals(QObject):
-    batch_ready = Signal(int, object)  # (generation, list[tuple[str, QImage]])
-    finished = Signal(int)
-
-
-class _ThumbBatchDecodeRunnable(QRunnable):
-    """Low-priority off-thread thumbnail decoder so large folders never stutter the UI thread."""
-
-    def __init__(
-        self,
-        generation: int,
-        paths: list[str],
-        is_current_fn,
-    ) -> None:
-        super().__init__()
-        self._generation = generation
-        self._paths = paths
-        self._is_current = is_current_fn
-        self.signals = _ThumbBatchDecodeSignals()
-
-    def run(self) -> None:
-        batch: list[tuple[str, QImage]] = []
-        try:
-            for tp in self._paths:
-                if not self._is_current(self._generation):
-                    return
-                try:
-                    reader = QImageReader(tp)
-                    reader.setAutoTransform(True)
-                    sz = reader.size()
-                    if sz.isValid() and sz.width() > 0 and sz.height() > 0:
-                        scaled_sz = sz.scaled(
-                            QSize(64, 36), Qt.AspectRatioMode.KeepAspectRatioByExpanding
-                        )
-                        reader.setScaledSize(scaled_sz)
-                    img = reader.read()
-                    if not img.isNull():
-                        img = img.scaled(
-                            32,
-                            18,
-                            Qt.AspectRatioMode.KeepAspectRatioByExpanding,
-                            Qt.TransformationMode.SmoothTransformation,
-                        )
-                    batch.append((tp, img))
-                except Exception:
-                    batch.append((tp, QImage()))
-
-                if len(batch) >= 8:
-                    if not self._is_current(self._generation):
-                        return
-                    self.signals.batch_ready.emit(self._generation, batch)
-                    batch = []
-
-            if batch and self._is_current(self._generation):
-                self.signals.batch_ready.emit(self._generation, batch)
-        finally:
-            self.signals.finished.emit(self._generation)
-
-
 class QuickUploadPage(QWidget):
     """Streamlined Quick Upload V3 workstation coordinating Rust Core & Python Workers."""
 
@@ -352,6 +162,7 @@ class QuickUploadPage(QWidget):
         self._open_page = open_page_fn
 
         self._updating_ui = False
+        self._system_timezone = detect_system_iana_timezone()
         self._user_edited_schedule_dates = False
         self._submitting = False
         self._scanning_folder = False
@@ -777,28 +588,24 @@ class QuickUploadPage(QWidget):
     # --- Section 03: Description ---
     def _build_section_03_description(self, parent_lay: QVBoxLayout) -> None:
         card, lay, hdr = self._make_section_card("03", "Description")
-        self._desc_status_chip = QLabel("Individual TXT")
+        self._desc_status_chip = QLabel("None")
         self._desc_status_chip.setObjectName("ChipBadge")
         hdr.addWidget(self._desc_status_chip)
 
         mode_row = QHBoxLayout()
         mode_row.setContentsMargins(0, 0, 0, 0)
         mode_row.setSpacing(6)
-        self.desc_mode_txt = QRadioButton("Individual TXT")
-        self.desc_mode_template = QRadioButton("Description Template")
         self.desc_mode_none = QRadioButton("None")
-        self.desc_mode_txt.setChecked(True)
+        self.desc_mode_template = QRadioButton("Description Template")
+        self.desc_mode_txt = QRadioButton("Individual TXT")
+        self.desc_mode_none.setChecked(True)
         self._desc_mode_group = QButtonGroup(self)
-        modes = (
-            (self.desc_mode_txt, 3),
-            (self.desc_mode_template, 4),
-            (self.desc_mode_none, 2),
-        )
-        for rb, stretch in modes:
+        for rb in (self.desc_mode_none, self.desc_mode_template, self.desc_mode_txt):
             self._style_segmented_radio(rb)
+            rb.setSizePolicy(QSizePolicy.Policy.Ignored, QSizePolicy.Policy.Fixed)
             self._desc_mode_group.addButton(rb)
             rb.toggled.connect(self._on_description_config_changed)
-            mode_row.addWidget(rb, stretch)
+            mode_row.addWidget(rb, 1)
         lay.addLayout(mode_row)
 
         # Missing TXT Warning Strip (stacked cleanly so buttons never clip)
@@ -842,7 +649,7 @@ class QuickUploadPage(QWidget):
         self.txt_preview.setPlaceholderText("Matched .txt description preview for the selected video…")
         txt_lay.addWidget(self.txt_preview)
         lay.addWidget(self._txt_panel)
-        self._txt_panel.setVisible(True)
+        self._txt_panel.setVisible(False)
 
         # Contextual Template Panel
         self._tpl_panel = QFrame()
@@ -1242,12 +1049,11 @@ class QuickUploadPage(QWidget):
         self.sched_max_per_day.valueChanged.connect(self._on_schedule_config_changed)
         grid.addWidget(make_field_group("Daily Upload Cap", self.sched_max_per_day), 2, 0)
 
-        self.sched_timezone_combo = QComboBox()
-        self.sched_timezone_combo.setEditable(True)
-        for tz in _COMMON_TIMEZONES:
-            self.sched_timezone_combo.addItem(tz)
+        self.sched_timezone_combo = _TimezoneComboBox()
+        self.sched_timezone_combo.populate_timezones(include_system_default=True)
+        self.sched_timezone_combo.set_timezone_value(SYSTEM_TIMEZONE_SENTINEL)
         self._protect_wheel(self.sched_timezone_combo)
-        self.sched_timezone_combo.currentTextChanged.connect(self._on_schedule_config_changed)
+        self.sched_timezone_combo.currentTextChanged.connect(self._on_schedule_timezone_changed)
         grid.addWidget(make_field_group("Timezone", self.sched_timezone_combo), 2, 1)
 
         self.sched_window_start = QTimeEdit(QTime(8, 0))
@@ -1262,6 +1068,27 @@ class QuickUploadPage(QWidget):
         self.sched_window_end.timeChanged.connect(self._on_schedule_config_changed)
         grid.addWidget(make_field_group("Window End", self.sched_window_end), 3, 1)
         lay.addLayout(grid)
+
+        # Timezone Notice & Local Conversion Helper Strip
+        self._tz_notice_frame = QFrame()
+        self._tz_notice_frame.setObjectName("SubtleGroup")
+        tz_row = QHBoxLayout(self._tz_notice_frame)
+        tz_row.setContentsMargins(10, 7, 10, 7)
+        tz_row.setSpacing(8)
+        self._tz_notice_label = QLabel("")
+        self._tz_notice_label.setStyleSheet("font-size: 11px; color: #94A3B8;")
+        self._tz_notice_label.setWordWrap(True)
+        self.use_local_tz_btn = QPushButton("Use System TZ")
+        self.use_local_tz_btn.setObjectName("SecondaryButton")
+        self.use_local_tz_btn.setToolTip(
+            f"Follow your operating system's current timezone ({self._system_timezone})."
+        )
+        self.use_local_tz_btn.clicked.connect(self._use_local_timezone)
+        self.use_local_tz_btn.setVisible(False)
+        tz_row.addWidget(self._tz_notice_label, 1)
+        tz_row.addWidget(self.use_local_tz_btn)
+        lay.addWidget(self._tz_notice_frame)
+        self._update_timezone_notice()
 
         # Specific Dates Picker Panel (visible ONLY when mode == specific_dates)
         self._specific_dates_panel = QFrame()
@@ -1308,6 +1135,25 @@ class QuickUploadPage(QWidget):
         fit_row.addWidget(self._sched_capacity_label, 1)
         fit_row.addWidget(self.sched_auto_fit_btn)
         lay.addWidget(cap_box)
+
+        # Set as Premiere option (YouTube Studio Schedule -> Set as Premiere)
+        premiere_box = QFrame()
+        premiere_box.setObjectName("SubtleGroup")
+        prem_row = QHBoxLayout(premiere_box)
+        prem_row.setContentsMargins(10, 7, 10, 7)
+        prem_row.setSpacing(8)
+        self.set_as_premiere_cb = QCheckBox("Set as Premiere")
+        self.set_as_premiere_cb.setChecked(False)
+        self.set_as_premiere_cb.setToolTip(
+            "Check 'Set as Premiere' in YouTube Studio after scheduling date and time."
+        )
+        self.set_as_premiere_cb.toggled.connect(self._on_schedule_config_changed)
+        prem_hint = QLabel("Automatically checks 'Set as Premiere' in YouTube Studio after scheduling.")
+        prem_hint.setStyleSheet("font-size: 11px; color: #8B95A5;")
+        prem_hint.setWordWrap(True)
+        prem_row.addWidget(self.set_as_premiere_cb)
+        prem_row.addWidget(prem_hint, 1)
+        lay.addWidget(premiere_box)
 
         self.schedule_card.setVisible(False)
         parent_lay.addWidget(self.schedule_card)
@@ -2067,7 +1913,16 @@ class QuickUploadPage(QWidget):
                 or ""
             )
             profile_dir = str(bp.get("profile_dir") or ch.get("profile_dir") or "Not configured")
-            tz_name = str(sched_prof.get("timezone") or "UTC")
+            saved_tz = str(saved_settings.get(f"quick_upload.last_timezone.{channel_id}") or "").strip()
+            profile_saved = bool(str(sched_prof.get("id") or "").strip())
+            prof_tz = str(sched_prof.get("timezone") or "").strip()
+            if saved_tz == SYSTEM_TIMEZONE_SENTINEL or (saved_tz and validate_timezone_name(saved_tz)):
+                tz_choice = saved_tz
+            elif profile_saved and prof_tz and validate_timezone_name(prof_tz):
+                tz_choice = prof_tz
+            else:
+                tz_choice = SYSTEM_TIMEZONE_SENTINEL
+            tz_name = resolve_timezone_value(tz_choice)
 
             badge_text = {
                 "authenticated": "Connected",
@@ -2124,26 +1979,89 @@ class QuickUploadPage(QWidget):
                 target_pl = str(self.playlist_combo.currentData() or "").strip()
             self._populate_playlists_combo(target_pl)
             resolved_pl = str(self.playlist_combo.currentData() or "").strip()
-            self._playlist_preview_chip.setText(resolved_pl if resolved_pl else "None")
+            self._playlist_preview_chip.setText(resolved_pl if resolved_pl else tr("None"))
             if apply_defaults:
                 if self._playlists:
                     self._playlist_status_label.setText(
-                        f"Loaded {len(self._playlists)} saved playlist(s) from local cache."
+                        tr(f"Loaded {len(self._playlists)} saved playlist(s) from local cache.")
                     )
                 else:
                     self._playlist_status_label.setText("")
 
-            if self.sched_timezone_combo.findText(tz_name) < 0:
-                self.sched_timezone_combo.insertItem(0, tz_name)
             if apply_defaults:
-                self.sched_timezone_combo.setCurrentText(tz_name)
+                self.sched_timezone_combo.set_timezone_value(tz_choice)
                 if sched_prof.get("max_per_day"):
                     self.sched_max_per_day.setValue(max(1, int(sched_prof["max_per_day"])))
         finally:
             self._updating_ui = False
 
+        self._update_timezone_notice()
         self._update_template_preview()
+        if self._items:
+            self._refresh_channel_duplicates_for_current_items(channel_id)
         self._recompute_and_refresh_tables()
+
+    def _refresh_channel_duplicates_for_current_items(self, channel_id: str | None) -> None:
+        """Re-evaluate per-channel upload/queue duplicate status for already-scanned items."""
+        if not self._items:
+            return
+        payload = {
+            "channel_id": (channel_id or "").strip() or None,
+            "items": [
+                {
+                    "item_key": str(it["item_key"]),
+                    "video_path": str(it["video_path"]),
+                    "file_size": int(it.get("file_size") or 0),
+                    "sha256": str(it.get("sha256") or ""),
+                }
+                for it in self._items
+            ],
+        }
+        try:
+            res = self._core.call(
+                "CHECK_QUICK_UPLOAD_CHANNEL_DUPLICATES", payload, timeout=60.0
+            )
+        except Exception:
+            return
+        by_key = {
+            str(r["item_key"]): r for r in ((res or {}).get("items") or [])
+        }
+        for it in self._items:
+            upd = by_key.get(str(it["item_key"]))
+            if not upd:
+                continue
+            if upd.get("sha256"):
+                it["sha256"] = str(upd["sha256"])
+            it["duplicate_in_library"] = bool(upd.get("duplicate_in_library", False))
+            it["existing_video_id"] = upd.get("existing_video_id")
+            was_channel_dup = bool(
+                it.get("uploaded_on_channel") or it.get("queued_on_channel")
+            )
+            now_uploaded = bool(upd.get("uploaded_on_channel", False))
+            now_queued = bool(upd.get("queued_on_channel", False))
+            it["uploaded_on_channel"] = now_uploaded
+            it["queued_on_channel"] = now_queued
+            it["channel_upload_status"] = str(upd.get("channel_upload_status") or "none")
+            it["uploaded_channel_names"] = list(upd.get("uploaded_channel_names") or [])
+            # Refresh channel-level scan warnings without touching non-duplicate warnings
+            base_warns = [
+                w
+                for w in (it.get("scan_warnings") or [])
+                if w
+                not in (
+                    "Already uploaded to the selected channel.",
+                    "Already queued or scheduled for the selected channel.",
+                )
+            ]
+            if upd.get("warning_message"):
+                base_warns.append(str(upd["warning_message"]))
+            it["scan_warnings"] = base_warns
+            now_channel_dup = now_uploaded or now_queued
+            if now_channel_dup and not was_channel_dup and not it.get("allow_reupload", False):
+                it["selected"] = False
+            elif not now_channel_dup and was_channel_dup and not it.get("scan_errors"):
+                # Video was only excluded because of the previous channel's upload status -> restore selection
+                it["selected"] = True
 
     def _populate_playlists_combo(self, selected_title: str | None = None) -> None:
         self.playlist_combo.clear()
@@ -2201,9 +2119,9 @@ class QuickUploadPage(QWidget):
         self._items.clear()
         self._resolved_items.clear()
         self._focused_item_key = None
-        self._scan_summary_badge.setText("No folder")
+        self._scan_summary_badge.setText(tr("No folder"))
         self._scan_chips_label.setText(
-            "Videos: 0 · Thumbnails: 0 · TXT: 0 · SRT: 0 · Duplicates: 0 · Warnings: 0"
+            tr("Videos: 0 · Thumbnails: 0 · TXT: 0 · SRT: 0 · Duplicates: 0 · Warnings: 0")
         )
         self._scan_chips_label.setVisible(False)
         self._folder_stats_grid_host.setVisible(False)
@@ -2236,7 +2154,7 @@ class QuickUploadPage(QWidget):
         self._scanning_folder = True
         self._scan_progress.setVisible(True)
         self._scan_progress.setRange(0, 0)
-        self._scan_summary_badge.setText("Scanning…")
+        self._scan_summary_badge.setText(tr("Scanning…"))
         for btn in (self.choose_folder_btn, self.scan_btn, self.rescan_btn, self.clear_folder_btn):
             btn.setEnabled(False)
         if not self._active_batch_run_id:
@@ -2269,16 +2187,18 @@ class QuickUploadPage(QWidget):
                 return
             _finish_ui()
             self._scan_summary_badge.setText(
-                f"{len(self._items)} video(s)" if self._items else "No folder"
+                tr(f"{len(self._items)} video(s)") if self._items else tr("No folder")
             )
             self._notify(f"Folder scan failed: {exc}", True)
 
+        cur_ch_id = str(self.channel_combo.currentData() or "").strip() or None
         self._core.call_async(
             "SCAN_QUICK_UPLOAD_FOLDER",
             {
                 "folder_path": path_str,
                 "recursive": True,
                 "stability_ms": stability_ms,
+                "channel_id": cur_ch_id,
             },
             timeout=300.0,
             on_success=_on_ok,
@@ -2294,6 +2214,7 @@ class QuickUploadPage(QWidget):
         self._scan_progress.setRange(0, 0)
         if not self._active_batch_run_id:
             self.bottom_progress_container.setVisible(False)
+        cur_ch_id = str(self.channel_combo.currentData() or "").strip() or None
         try:
             summary = self._core.call(
                 "SCAN_QUICK_UPLOAD_FOLDER",
@@ -2301,6 +2222,7 @@ class QuickUploadPage(QWidget):
                     "folder_path": path_str,
                     "recursive": True,
                     "stability_ms": stability_ms,
+                    "channel_id": cur_ch_id,
                 },
                 timeout=300.0,
             )
@@ -2331,7 +2253,7 @@ class QuickUploadPage(QWidget):
         amb = int(summary.get("ambiguous_count") or 0)
         unsupported = len(summary.get("unsupported_files") or [])
 
-        self._scan_summary_badge.setText(f"{vids} video(s)")
+        self._scan_summary_badge.setText(tr(f"{vids} video(s)"))
         self._folder_empty_hint.setVisible(False)
         self._folder_stats_grid_host.setVisible(True)
         self._stat_videos.set_value(vids, "success" if vids > 0 else "muted")
@@ -2342,17 +2264,21 @@ class QuickUploadPage(QWidget):
         self._stat_warns.set_value(warns + amb, "warning" if (warns + amb) > 0 else "muted")
 
         self._scan_chips_label.setText(
-            f"Ambiguous: {amb} · Unsupported files ignored: {unsupported}"
+            tr(f"Ambiguous: {amb} · Unsupported files ignored: {unsupported}")
         )
         self._scan_chips_label.setVisible(amb > 0 or unsupported > 0)
         self._update_folder_action_hierarchy()
 
         prev_by_key = {it["item_key"]: it for it in self._items}
+        prev_by_path = {it["video_path"]: it for it in self._items}
         new_items: list[dict[str, Any]] = []
         for raw in summary.get("items") or []:
             key = str(raw["item_key"])
-            prev = prev_by_key.get(key)
-            is_dup = bool(raw.get("duplicate_in_library") or raw.get("duplicate_in_folder"))
+            prev = prev_by_key.get(key) or prev_by_path.get(str(raw["video_path"]))
+            uploaded_on_ch = bool(raw.get("uploaded_on_channel", False))
+            queued_on_ch = bool(raw.get("queued_on_channel", False))
+            dup_in_folder = bool(raw.get("duplicate_in_folder", False))
+            is_dup = uploaded_on_ch or queued_on_ch or dup_in_folder
             item: dict[str, Any] = {
                 "item_key": key,
                 "video_path": raw["video_path"],
@@ -2368,7 +2294,11 @@ class QuickUploadPage(QWidget):
                 "is_stable": bool(raw.get("is_stable", True)),
                 "duplicate_in_library": bool(raw.get("duplicate_in_library", False)),
                 "existing_video_id": raw.get("existing_video_id"),
-                "duplicate_in_folder": bool(raw.get("duplicate_in_folder", False)),
+                "duplicate_in_folder": dup_in_folder,
+                "uploaded_on_channel": uploaded_on_ch,
+                "queued_on_channel": queued_on_ch,
+                "channel_upload_status": str(raw.get("channel_upload_status") or "none"),
+                "uploaded_channel_names": list(raw.get("uploaded_channel_names") or []),
                 "scan_warnings": list(raw.get("warnings") or []),
                 "scan_errors": list(raw.get("errors") or []),
                 "matched_thumbnail": raw.get("matched_thumbnail"),
@@ -2465,7 +2395,8 @@ class QuickUploadPage(QWidget):
             max_per_day=int(self.sched_max_per_day.value()),
             window_start=self.sched_window_start.time().toString("HH:mm"),
             window_end=self.sched_window_end.time().toString("HH:mm"),
-            timezone=self.sched_timezone_combo.currentText().strip() or "UTC",
+            timezone=self.sched_timezone_combo.resolved_iana_timezone(),
+            set_as_premiere=bool(self.set_as_premiere_cb.isChecked()),
             cooldown_min_sec=int(self.cooldown_min_spin.value()),
             cooldown_max_sec=int(self.cooldown_max_spin.value()),
         )
@@ -2512,11 +2443,11 @@ class QuickUploadPage(QWidget):
         self._txt_panel.setVisible(is_txt)
         self._tpl_panel.setVisible(is_tpl)
         if is_tpl:
-            self._desc_status_chip.setText("Template")
+            self._desc_status_chip.setText(tr("Template"))
         elif is_none:
-            self._desc_status_chip.setText("None")
+            self._desc_status_chip.setText(tr("None"))
         else:
-            self._desc_status_chip.setText("Individual TXT")
+            self._desc_status_chip.setText(tr("Individual TXT"))
         self._update_txt_preview()
         self._update_template_preview()
         self._recompute_and_refresh_tables()
@@ -2629,6 +2560,7 @@ class QuickUploadPage(QWidget):
                 )
                 if not err and rendered.strip():
                     it["description_override"] = rendered
+                    it["_filled_tpl_id"] = str(tpl["id"])
                     filled += 1
         self._recompute_and_refresh_tables()
         self._notify(f"Applied template '{tpl['name']}' to {filled} video(s) missing TXT.")
@@ -2651,7 +2583,7 @@ class QuickUploadPage(QWidget):
         if self._updating_ui:
             return
         name = str(self.playlist_combo.currentData() or "").strip()
-        self._playlist_preview_chip.setText(name if name else "None")
+        self._playlist_preview_chip.setText(name if name else tr("None"))
         cid = str(self.channel_combo.currentData() or "").strip()
         if cid:
             self._save_ui_setting(f"quick_upload.last_playlist.{cid}", name)
@@ -2666,7 +2598,7 @@ class QuickUploadPage(QWidget):
             self._notify("Select a channel before refreshing playlists.", True)
             return
         self.refresh_playlists_btn.setEnabled(False)
-        self._playlist_status_label.setText("Connecting to YouTube Studio to sync channel playlists…")
+        self._playlist_status_label.setText(tr("Connecting to YouTube Studio to sync channel playlists…"))
 
         def _ok(res) -> None:
             try:
@@ -2685,10 +2617,10 @@ class QuickUploadPage(QWidget):
             try:
                 self._populate_playlists_combo(cur)
                 resolved_pl = str(self.playlist_combo.currentData() or "").strip()
-                self._playlist_preview_chip.setText(resolved_pl if resolved_pl else "None")
+                self._playlist_preview_chip.setText(resolved_pl if resolved_pl else tr("None"))
             finally:
                 self._updating_ui = False
-            self._playlist_status_label.setText(res.message)
+            self._playlist_status_label.setText(tr(res.message))
             self._recompute_and_refresh_tables()
             self._notify(res.message)
 
@@ -2698,7 +2630,7 @@ class QuickUploadPage(QWidget):
             except RuntimeError:
                 return
             self.refresh_playlists_btn.setEnabled(True)
-            self._playlist_status_label.setText(f"Playlist sync failed: {exc}")
+            self._playlist_status_label.setText(tr(f"Playlist sync failed: {exc}"))
             self._notify(f"Playlist sync failed: {exc}", True)
 
         self._workers.refresh_channel_playlists_async(
@@ -2720,7 +2652,7 @@ class QuickUploadPage(QWidget):
             self._notify("Playlist title cannot be empty.", True)
             return
         self.create_playlist_btn.setEnabled(False)
-        self._playlist_status_label.setText(f"Creating playlist '{title}' in YouTube Studio…")
+        self._playlist_status_label.setText(tr(f"Creating playlist '{title}' in YouTube Studio…"))
 
         def _ok(res) -> None:
             try:
@@ -2736,7 +2668,7 @@ class QuickUploadPage(QWidget):
                 self._updating_ui = False
             self._new_playlist_frame.setVisible(False)
             self.new_playlist_title_edit.clear()
-            self._playlist_status_label.setText(res.message)
+            self._playlist_status_label.setText(tr(res.message))
             self._on_playlist_changed()
             self._notify(res.message)
 
@@ -2746,7 +2678,7 @@ class QuickUploadPage(QWidget):
             except RuntimeError:
                 return
             self.create_playlist_btn.setEnabled(True)
-            self._playlist_status_label.setText(f"Could not create playlist in Studio: {exc}")
+            self._playlist_status_label.setText(tr(f"Could not create playlist in Studio: {exc}"))
             self._notify(f"Playlist creation failed: {exc}", True)
 
         self._workers.create_channel_playlist_async(
@@ -2764,7 +2696,7 @@ class QuickUploadPage(QWidget):
         if self._updating_ui:
             return
         is_kids = self.audience_made_kids.isChecked()
-        self._audience_badge.setText("Made for Kids" if is_kids else "Not Made for Kids")
+        self._audience_badge.setText(tr("Made for Kids" if is_kids else "Not Made for Kids"))
         self._recompute_and_refresh_tables()
 
     def _apply_audience_to_all(self) -> None:
@@ -2834,7 +2766,7 @@ class QuickUploadPage(QWidget):
         self._tag_chips_host.setVisible(len(self._tags) > 0)
 
         chars = compute_tags_char_count(self._tags)
-        self.tags_counter_label.setText(f"{chars} / {MAX_YOUTUBE_TAGS_CHARS} chars")
+        self.tags_counter_label.setText(tr(f"{chars} / {MAX_YOUTUBE_TAGS_CHARS} chars"))
         if chars > MAX_YOUTUBE_TAGS_CHARS:
             self.tags_counter_label.setStyleSheet("font-size: 11px; font-weight: 700; color: #F16D75;")
         elif chars > 450:
@@ -2862,7 +2794,7 @@ class QuickUploadPage(QWidget):
         if not self._tags:
             self._tag_tpl_status_label.setVisible(True)
             self._tag_tpl_status_label.setStyleSheet("color: #F16D75; font-size: 11px;")
-            self._tag_tpl_status_label.setText("Add at least one tag above before saving a template.")
+            self._tag_tpl_status_label.setText(tr("Add at least one tag above before saving a template."))
             self._notify("Add at least one tag before saving a template.", True)
             QMessageBox.information(
                 self,
@@ -2925,13 +2857,13 @@ class QuickUploadPage(QWidget):
             self._tag_tpl_status_label.setVisible(True)
             self._tag_tpl_status_label.setStyleSheet("color: #38C998; font-size: 11px;")
             self._tag_tpl_status_label.setText(
-                f"Saved tag template '{rec['name']}' ({len(self._tags)} tags)."
+                tr(f"Saved tag template '{rec['name']}' ({len(self._tags)} tags).")
             )
             self._notify(f"Saved tag template '{rec['name']}'.")
         except Exception as exc:
             self._tag_tpl_status_label.setVisible(True)
             self._tag_tpl_status_label.setStyleSheet("color: #F16D75; font-size: 11px;")
-            self._tag_tpl_status_label.setText(f"Failed saving tag template: {exc}")
+            self._tag_tpl_status_label.setText(tr(f"Failed saving tag template: {exc}"))
             self._notify(f"Failed saving tag template: {exc}", True)
 
     def _delete_selected_tag_template(self) -> None:
@@ -3069,14 +3001,18 @@ class QuickUploadPage(QWidget):
         if selected_cnt > total_cap:
             self._sched_capacity_label.setStyleSheet("font-size: 11px; color: #F0AD55;")
             self._sched_capacity_label.setText(
-                f"{slots_per_day} slot(s)/day × {cur_days} day(s) = {total_cap} slots < {selected_cnt} video(s) "
-                f"(need {days_needed} day(s))."
+                tr(
+                    f"{slots_per_day} slot(s)/day × {cur_days} day(s) = {total_cap} slots < {selected_cnt} video(s) "
+                    f"(need {days_needed} day(s))."
+                )
             )
         else:
             self._sched_capacity_label.setStyleSheet("font-size: 11px; color: #38C998;")
             self._sched_capacity_label.setText(
-                f"Capacity: {slots_per_day} slot(s)/day × {cur_days} day(s) = {total_cap} slots "
-                f"(fits {selected_cnt} video(s))."
+                tr(
+                    f"Capacity: {slots_per_day} slot(s)/day × {cur_days} day(s) = {total_cap} slots "
+                    f"(fits {selected_cnt} video(s))."
+                )
             )
 
     def _protect_wheel(self, widget: QWidget) -> None:
@@ -3171,6 +3107,73 @@ class QuickUploadPage(QWidget):
                     self._updating_ui = False
         self._on_schedule_config_changed()
 
+    def _use_local_timezone(self) -> None:
+        self.sched_timezone_combo.set_timezone_value(SYSTEM_TIMEZONE_SENTINEL)
+
+    def _on_schedule_timezone_changed(self, _text: str = "") -> None:
+        if not self._updating_ui:
+            raw_choice = self.sched_timezone_combo.selected_timezone_value()
+            cid = str(self.channel_combo.currentData() or "").strip()
+            if cid and (
+                raw_choice == SYSTEM_TIMEZONE_SENTINEL or validate_timezone_name(raw_choice)
+            ):
+                self._save_ui_setting(f"quick_upload.last_timezone.{cid}", raw_choice)
+        self._update_timezone_notice()
+        self._on_schedule_config_changed()
+
+    def _update_timezone_notice(self) -> None:
+        if not hasattr(self, "_tz_notice_label"):
+            return
+        self._system_timezone = detect_system_iana_timezone()
+        local_tz = self._system_timezone
+        raw_choice = self.sched_timezone_combo.selected_timezone_value()
+        sel_tz = resolve_timezone_value(raw_choice)
+        d_q = self.sched_start_date.date()
+        t_q = self.sched_first_time.time()
+        at_utc: datetime | None = None
+        local_hhmm = ""
+        sel_hhmm = t_q.toString("HH:mm")
+        if validate_timezone_name(sel_tz):
+            try:
+                naive = datetime(d_q.year(), d_q.month(), d_q.day(), t_q.hour(), t_q.minute())
+                sel_dt = naive.replace(tzinfo=ZoneInfo(sel_tz))
+                at_utc = sel_dt.astimezone(timezone.utc)
+                local_hhmm = at_utc.astimezone(ZoneInfo(local_tz)).strftime("%H:%M")
+            except Exception:
+                at_utc = None
+        else:
+            self._tz_notice_label.setStyleSheet("font-size: 11px; color: #F16D75;")
+            self._tz_notice_label.setText(
+                tr(f"Invalid IANA timezone '{sel_tz}'. Select a valid timezone or use system timezone ({local_tz}).")
+            )
+            self.use_local_tz_btn.setVisible(True)
+            return
+
+        sel_off = format_utc_offset(sel_tz, at_dt=at_utc)
+        local_off = format_utc_offset(local_tz, at_dt=at_utc)
+        if raw_choice == SYSTEM_TIMEZONE_SENTINEL:
+            self._tz_notice_label.setStyleSheet("font-size: 11px; color: #94A3B8;")
+            self._tz_notice_label.setText(tr(f"Following system timezone: {sel_tz} ({sel_off})"))
+            self.use_local_tz_btn.setVisible(False)
+        elif timezones_have_same_offset(sel_tz, local_tz, at_dt=at_utc):
+            self._tz_notice_label.setStyleSheet("font-size: 11px; color: #94A3B8;")
+            self._tz_notice_label.setText(tr(f"Matches local timezone: {sel_tz} ({sel_off})"))
+            self.use_local_tz_btn.setVisible(False)
+        else:
+            conv = (
+                f" {sel_hhmm} {sel_tz} = {local_hhmm} local time in YouTube Studio."
+                if local_hhmm
+                else ""
+            )
+            self._tz_notice_label.setStyleSheet("font-size: 11px; color: #F0AD55;")
+            self._tz_notice_label.setText(
+                tr(
+                    f"⚠ Timezone '{sel_tz}' ({sel_off}) differs from your local timezone "
+                    f"'{local_tz}' ({local_off}).{conv}"
+                )
+            )
+            self.use_local_tz_btn.setVisible(True)
+
     def _on_schedule_config_changed(self) -> None:
         is_same = self.sched_mode_same_day.isChecked()
         is_multi = self.sched_mode_multi_day.isChecked()
@@ -3180,14 +3183,15 @@ class QuickUploadPage(QWidget):
         self._end_date_group.setVisible(is_multi)
         self._specific_dates_panel.setVisible(is_spec)
         if is_same:
-            self._sched_summary_chip.setText("Same Day")
+            self._sched_summary_chip.setText(tr("Same Day"))
         elif is_spec:
-            self._sched_summary_chip.setText(f"{len(self._specific_dates)} Specific Date(s)")
+            self._sched_summary_chip.setText(tr(f"{len(self._specific_dates)} Specific Date(s)"))
         else:
-            self._sched_summary_chip.setText("Multi-Day Range")
+            self._sched_summary_chip.setText(tr("Multi-Day Range"))
 
         if self._updating_ui:
             return
+        self._update_timezone_notice()
         if is_multi and self.sched_end_date.date() < self.sched_start_date.date():
             self._updating_ui = True
             try:
@@ -3234,7 +3238,7 @@ class QuickUploadPage(QWidget):
         if not ch or not selected_items:
             self._schedule_preview = None
             self.schedule_table.setRowCount(0)
-            self._sched_stats_label.setText("Valid: 0 · Conflicts: 0 · Days: 0")
+            self._sched_stats_label.setText(tr("Valid: 0 · Conflicts: 0 · Days: 0"))
             self._sched_warning_label.setText("")
             return
 
@@ -3285,7 +3289,7 @@ class QuickUploadPage(QWidget):
                 "warnings": [],
             }
             self.schedule_table.setRowCount(0)
-            self._sched_warning_label.setText(f"Schedule configuration error: {exc}")
+            self._sched_warning_label.setText(tr(f"Schedule configuration error: {exc}"))
 
     def _render_schedule_preview_table(self, prev: dict[str, Any]) -> None:
         vbar = self.schedule_table.verticalScrollBar()
@@ -3321,8 +3325,10 @@ class QuickUploadPage(QWidget):
         hbar.setValue(min(prev_h, hbar.maximum()))
 
         self._sched_stats_label.setText(
-            f"Valid: {prev.get('valid_count', 0)} · Conflicts: {prev.get('conflict_count', 0)} · "
-            f"Unscheduled: {prev.get('unscheduled_count', 0)} · Days: {prev.get('days_used', 0)}"
+            tr(
+                f"Valid: {prev.get('valid_count', 0)} · Conflicts: {prev.get('conflict_count', 0)} · "
+                f"Unscheduled: {prev.get('unscheduled_count', 0)} · Days: {prev.get('days_used', 0)}"
+            )
         )
         notes = list(prev.get("errors") or []) + list(prev.get("warnings") or [])
         self._sched_warning_label.setText(" | ".join(notes[:3]))
@@ -3376,10 +3382,19 @@ class QuickUploadPage(QWidget):
     # --- Batch Preview Table & Contextual Video Inspector ---
     def _recompute_and_refresh_tables(self) -> None:
         cfg = self.current_config()
+        dup_sel_keys = compute_selected_duplicate_keys(self._items)
         self._resolved_items = [
-            resolve_item_effective(it, cfg, self._approved_by_video, self._workers.template_engine)
+            resolve_item_effective(
+                it,
+                cfg,
+                self._approved_by_video,
+                self._workers.template_engine,
+                duplicate_in_selection_keys=dup_sel_keys,
+            )
             for it in self._items
         ]
+        dups_live = sum(1 for r in self._resolved_items if r["is_duplicate"])
+        self._stat_dups.set_value(dups_live, "warning" if dups_live > 0 else "muted")
         self._refresh_batch_table()
         self._update_txt_warning_bar()
         self._update_adv_summary_chip()
@@ -3401,7 +3416,7 @@ class QuickUploadPage(QWidget):
         ]
         if missing:
             self._txt_warning_label.setText(
-                f"{len(missing)} selected video(s) missing or ambiguous TXT description (original files are never edited)."
+                tr(f"{len(missing)} selected video(s) missing or ambiguous TXT description (original files are never edited).")
             )
             self._txt_warning_bar.setVisible(True)
         else:
@@ -3410,7 +3425,7 @@ class QuickUploadPage(QWidget):
     def _update_adv_summary_chip(self) -> None:
         chars = compute_tags_char_count(self._tags)
         srt_txt = "Matched" if self.subtitles_enabled_cb.isChecked() else "Off"
-        self._adv_summary_chip.setText(f"Tags: {chars}/500 · SRT: {srt_txt}")
+        self._adv_summary_chip.setText(tr(f"Tags: {chars}/500 · SRT: {srt_txt}"))
 
     @staticmethod
     def _make_cell_badge(text: str, status_key: str, tooltip: str = "") -> QWidget:
@@ -3658,12 +3673,13 @@ class QuickUploadPage(QWidget):
                     thumb_w.setProperty("ytbs_thumb_sig", thumb_sig)
                     self.preview_table.setCellWidget(i, 3, thumb_w)
 
+                desc_disp = tr(eff["desc_label"])
                 desc_item = self.preview_table.item(i, 4) if can_update_in_place else None
                 if desc_item is None:
-                    desc_item = QTableWidgetItem(eff["desc_label"])
+                    desc_item = QTableWidgetItem(desc_disp)
                     self.preview_table.setItem(i, 4, desc_item)
-                elif desc_item.text() != eff["desc_label"]:
-                    desc_item.setText(eff["desc_label"])
+                elif desc_item.text() != desc_disp:
+                    desc_item.setText(desc_disp)
                 if eff["desc_label"] in ("Missing", "Empty TXT", "Ambiguous", "Template Error", "Empty Template", "Unapproved"):
                     desc_item.setForeground(QColor("#F16D75"))
                 elif eff["desc_label"] == "Custom Override":
@@ -3671,12 +3687,13 @@ class QuickUploadPage(QWidget):
                 else:
                     desc_item.setForeground(QColor(QU_TOKENS["text_secondary"]))
 
+                srt_disp = tr(eff["srt_label"])
                 srt_item = self.preview_table.item(i, 5) if can_update_in_place else None
                 if srt_item is None:
-                    srt_item = QTableWidgetItem(eff["srt_label"])
+                    srt_item = QTableWidgetItem(srt_disp)
                     self.preview_table.setItem(i, 5, srt_item)
-                elif srt_item.text() != eff["srt_label"]:
-                    srt_item.setText(eff["srt_label"])
+                elif srt_item.text() != srt_disp:
+                    srt_item.setText(srt_disp)
                 if eff["srt_label"] in ("Ambiguous", "Invalid SRT"):
                     srt_item.setForeground(QColor("#F16D75"))
                 elif eff["srt_label"].startswith("Matched") or eff["srt_label"].startswith("Override"):
@@ -3694,8 +3711,16 @@ class QuickUploadPage(QWidget):
 
                 st = eff["computed_status"]
                 tip = "\n".join(eff["errors"] + eff["warnings"])
-                st_label = st.title() if st != "READY" else "Ready"
-                badge_sig = (st_label, st.lower(), tip)
+                if st == "DUPLICATE":
+                    if eff.get("uploaded_on_channel"):
+                        st_label = "Uploaded"
+                    elif eff.get("queued_on_channel"):
+                        st_label = "In Queue"
+                    else:
+                        st_label = "Duplicate"
+                else:
+                    st_label = st.title() if st != "READY" else "Ready"
+                badge_sig = (get_language(), st_label, st.lower(), tip)
                 existing_badge = self.preview_table.cellWidget(i, 7) if can_update_in_place else None
                 if existing_badge is None or existing_badge.property("ytbs_badge_sig") != badge_sig:
                     badge_w = self._make_cell_badge(st_label, st.lower(), tip)
@@ -3721,7 +3746,7 @@ class QuickUploadPage(QWidget):
                 for r in self._resolved_items
                 if r["selected"] and r["computed_status"] in ("WARNING", "DUPLICATE", "INVALID")
             )
-            self._table_count_label.setText(f"{sel_cnt} / {len(self._items)} selected")
+            self._table_count_label.setText(tr(f"{sel_cnt} / {len(self._items)} selected"))
             self._queue_ready_pill.set_state(f"{ready_cnt} Ready", "ready" if ready_cnt > 0 else "inherited")
             self._queue_warn_pill.setVisible(warn_cnt > 0)
             if warn_cnt > 0:
@@ -3792,17 +3817,21 @@ class QuickUploadPage(QWidget):
         selected_only: bool = True,
     ) -> int:
         """Apply batch title rename rules to matching items without renaming local files on disk."""
-        eff_p1 = fixed_prefix_01 if (fixed_prefix_01 or fixed_prefix_02) else prefix
-        eff_p2 = fixed_prefix_02
-        combined_prefix = f"{eff_p1}{eff_p2}"
+        eff_p1_in = fixed_prefix_01 if (fixed_prefix_01 or fixed_prefix_02) else prefix
+        eff_p2_in = fixed_prefix_02
         updated = 0
+        updated_keys: set[str] = set()
+        first_updated_key: str | None = None
+        ch = self._current_channel_record()
+        ch_name = str(ch["name"]) if ch else ""
+
         for it in self._items:
             if selected_only and not it.get("selected", True):
                 continue
             new_title = apply_batch_rename_rule(
                 str(it.get("title") or ""),
-                fixed_prefix_01=eff_p1,
-                fixed_prefix_02=eff_p2,
+                fixed_prefix_01=eff_p1_in,
+                fixed_prefix_02=eff_p2_in,
                 suffix=suffix,
                 remove_text=remove_text,
                 replace_with=replace_with,
@@ -3811,11 +3840,56 @@ class QuickUploadPage(QWidget):
             )
             if new_title.strip():
                 it["title"] = new_title.strip()
-                it["fixed_prefix_01"] = eff_p1
-                it["fixed_prefix_02"] = eff_p2
-                it["fixed_prefix"] = combined_prefix
-                it["fixed_suffix"] = suffix
+                # Preserve existing fixed_prefix_01 / fixed_prefix_02 / fixed_suffix when a subsequent
+                # rename pass leaves those fields blank (e.g. setting prefix_02 or remove_text later).
+                new_p1 = eff_p1_in if eff_p1_in else str(it.get("fixed_prefix_01") or "")
+                new_p2 = eff_p2_in if eff_p2_in else str(it.get("fixed_prefix_02") or "")
+                new_suf = suffix if suffix else str(it.get("fixed_suffix") or "")
+                it["fixed_prefix_01"] = new_p1
+                it["fixed_prefix_02"] = new_p2
+                it["fixed_prefix"] = f"{new_p1}{new_p2}"
+                it["fixed_suffix"] = new_suf
+
+                # If description_override was auto-filled via "Fill Missing with Template", re-render it
+                filled_tpl_id = it.get("_filled_tpl_id")
+                if filled_tpl_id:
+                    tpl = next((t for t in self._description_templates if t["id"] == filled_tpl_id), None)
+                    if tpl:
+                        srt_text = ""
+                        srt_path = (it.get("srt_override") or "").strip() or it.get("matched_srt")
+                        if srt_path and Path(srt_path).is_file():
+                            try:
+                                from ytbs_workers.description.template_engine import extract_srt_plain_text
+
+                                srt_text = extract_srt_plain_text(
+                                    Path(srt_path).read_text(encoding="utf-8", errors="replace")
+                                )
+                            except Exception:
+                                srt_text = ""
+                        rendered, err = render_quick_template(
+                            self._workers.template_engine,
+                            str(tpl.get("content") or ""),
+                            title=it["title"],
+                            filename=str(it.get("filename") or ""),
+                            channel_name=ch_name,
+                            caption="",
+                            srt=srt_text,
+                            fixed_prefix_01=new_p1,
+                            fixed_prefix_02=new_p2,
+                            fixed_prefix=it["fixed_prefix"],
+                            fixed_suffix=new_suf,
+                        )
+                        if not err and rendered.strip():
+                            it["description_override"] = rendered
+
                 updated += 1
+                k = str(it["item_key"])
+                updated_keys.add(k)
+                if first_updated_key is None:
+                    first_updated_key = k
+
+        if first_updated_key is not None and self._focused_item_key not in updated_keys:
+            self._focused_item_key = first_updated_key
         self._recompute_and_refresh_tables()
         self._update_template_preview()
         return updated
@@ -3923,14 +3997,14 @@ class QuickUploadPage(QWidget):
 
             if item is None:
                 self._inspector_stack.setCurrentIndex(0)
-                self._inspector_filename.setText("No video selected")
+                self._inspector_filename.setText(tr("No video selected"))
                 self._inspector_override_badge.setVisible(False)
                 self._insp_thumb_img.setPixmap(QPixmap())
-                self._insp_thumb_img.setText("No Thumbnail")
+                self._insp_thumb_img.setText(tr("No Thumbnail"))
                 self.insp_title_edit.clear()
                 self.insp_desc_edit.clear()
                 self.insp_tags_edit.clear()
-                self._insp_srt_label.setText("SRT: None")
+                self._insp_srt_label.setText(tr("SRT: None"))
                 self._insp_srt_preview.setPlainText("")
                 self.insp_thumb_cand_combo.setVisible(False)
                 self.insp_txt_cand_combo.setVisible(False)
@@ -3942,7 +4016,7 @@ class QuickUploadPage(QWidget):
                 (r for r in self._resolved_items if r["item_key"] == item["item_key"]),
                 None,
             )
-            self._inspector_filename.setText(f"Inspecting: {item['filename']}")
+            self._inspector_filename.setText(tr(f"Inspecting: {item['filename']}"))
             short_meta = ""
             if item.get("is_short"):
                 dims = (
@@ -3951,14 +4025,29 @@ class QuickUploadPage(QWidget):
                     else ""
                 )
                 short_meta = f" · YouTube Short{dims}"
+            ch_meta = ""
+            ch_names = list(item.get("uploaded_channel_names") or [])
+            if item.get("uploaded_on_channel"):
+                ch_meta = " · Already uploaded to this channel"
+            elif item.get("queued_on_channel"):
+                ch_meta = " · Already queued/scheduled on this channel"
+            elif ch_names:
+                ch_meta = f" · Uploaded on: {', '.join(ch_names)}"
+            elif item.get("channel_upload_status") == "failed_previously":
+                ch_meta = " · Previous upload failed (ready to retry)"
             self._insp_file_meta.setText(
-                f"File: {item['filename']} · Size: {format_file_size(int(item.get('file_size') or 0))}{short_meta}"
+                tr(f"File: {item['filename']} · Size: {format_file_size(int(item.get('file_size') or 0))}{short_meta}{ch_meta}")
             )
             if not self.insp_title_edit.hasFocus() and self.insp_title_edit.text() != item["title"]:
                 self.insp_title_edit.setText(item["title"])
             self.insp_allow_dup_cb.setChecked(bool(item.get("allow_reupload", False)))
             self.insp_allow_dup_cb.setVisible(
-                bool(item.get("duplicate_in_library") or item.get("duplicate_in_folder"))
+                bool(
+                    item.get("uploaded_on_channel")
+                    or item.get("queued_on_channel")
+                    or item.get("duplicate_in_folder")
+                    or (eff and eff.get("is_duplicate"))
+                )
             )
 
             # Thumbnail preview (scaled via QImageReader so 4K/8K thumbnails never freeze low-end PCs)
@@ -3972,12 +4061,12 @@ class QuickUploadPage(QWidget):
                     self._insp_thumb_img.setText(Path(tp).name)
             else:
                 self._insp_thumb_img.setPixmap(QPixmap())
-                self._insp_thumb_img.setText("No Thumbnail")
+                self._insp_thumb_img.setText(tr("No Thumbnail"))
 
             tcands = list(item.get("thumbnail_candidates") or [])
             if len(tcands) > 1:
                 self.insp_thumb_cand_combo.clear()
-                self.insp_thumb_cand_combo.addItem("Choose thumbnail match…", "")
+                self.insp_thumb_cand_combo.addItem(tr("Choose thumbnail match…"), "")
                 for c in tcands:
                     self.insp_thumb_cand_combo.addItem(Path(c).name, c)
                 cur_t = item.get("thumbnail_override") or ""
@@ -4007,7 +4096,7 @@ class QuickUploadPage(QWidget):
             txt_cands = list(item.get("txt_candidates") or [])
             if len(txt_cands) > 1:
                 self.insp_txt_cand_combo.clear()
-                self.insp_txt_cand_combo.addItem("Choose TXT match…", "")
+                self.insp_txt_cand_combo.addItem(tr("Choose TXT match…"), "")
                 for c in txt_cands:
                     self.insp_txt_cand_combo.addItem(Path(c).name, c)
                 idx_tx = self.insp_txt_cand_combo.findData(item.get("matched_txt") or "")
@@ -4039,7 +4128,7 @@ class QuickUploadPage(QWidget):
             sp = (item.get("srt_override") or item.get("matched_srt") or "").strip()
             if sp:
                 cues = item.get("srt_cue_count") or 0
-                self._insp_srt_label.setText(f"Subtitle: {Path(sp).name} ({cues} cues)")
+                self._insp_srt_label.setText(tr(f"Subtitle: {Path(sp).name} ({cues} cues)"))
                 if item.get("srt_error"):
                     self._insp_srt_preview.setPlainText(str(item["srt_error"]))
                 else:
@@ -4047,13 +4136,13 @@ class QuickUploadPage(QWidget):
                         self._format_srt_single_line_preview(sp, str(item.get("srt_preview") or ""))
                     )
             else:
-                self._insp_srt_label.setText("Subtitle: None")
-                self._insp_srt_preview.setPlainText("Optional — click Assign SRT to attach a subtitle file.")
+                self._insp_srt_label.setText(tr("Subtitle: None"))
+                self._insp_srt_preview.setPlainText(tr("Optional — click Assign SRT to attach a subtitle file."))
 
             scands = list(item.get("srt_candidates") or [])
             if len(scands) > 1:
                 self.insp_srt_cand_combo.clear()
-                self.insp_srt_cand_combo.addItem("Choose SRT match…", "")
+                self.insp_srt_cand_combo.addItem(tr("Choose SRT match…"), "")
                 for c in scands:
                     self.insp_srt_cand_combo.addItem(Path(c).name, c)
                 idx_s = self.insp_srt_cand_combo.findData(
@@ -4124,6 +4213,7 @@ class QuickUploadPage(QWidget):
         if item is None:
             return
         item["description_override"] = self.insp_desc_edit.toPlainText()
+        item.pop("_filled_tpl_id", None)
         self._recompute_and_refresh_tables()
 
     def _reset_focused_desc_override(self) -> None:
@@ -4133,6 +4223,7 @@ class QuickUploadPage(QWidget):
         if item is None:
             return
         item["description_override"] = None
+        item.pop("_filled_tpl_id", None)
         self._recompute_and_refresh_tables()
 
     def _replace_item_thumbnail(self) -> None:
@@ -4224,7 +4315,11 @@ class QuickUploadPage(QWidget):
         selected_cnt = sum(1 for r in self._resolved_items if r["selected"])
         aud_label = "Made for Kids" if cfg.audience == "made_for_kids" else "Not Made for Kids"
         pl_label = cfg.playlist_name or "None"
-        vis_label = cfg.visibility.capitalize()
+        vis_label = (
+            "Scheduled (Premiere)"
+            if cfg.visibility == "scheduled" and cfg.set_as_premiere
+            else cfg.visibility.capitalize()
+        )
         dmode_label = {
             "txt": "Individual TXT",
             "template": "Template",
@@ -4236,8 +4331,9 @@ class QuickUploadPage(QWidget):
             f"{selected_cnt} video(s) · {cfg.channel_name or 'No channel'} · "
             f"{dmode_label} · Playlist: {pl_label} · {aud_label} · {vis_label}"
         )
-        self.review_summary_label.setText(summary_txt)
-        self.review_summary_label.setToolTip(summary_txt)
+        disp_summary = tr(summary_txt)
+        self.review_summary_label.setText(disp_summary)
+        self.review_summary_label.setToolTip(disp_summary)
 
         ok, blocking, warnings = validate_quick_batch(
             self._resolved_items, cfg, ch, self._schedule_preview
@@ -4249,19 +4345,19 @@ class QuickUploadPage(QWidget):
             preview = " · ".join(blocking[:2])
             if len(blocking) > 2:
                 preview += f" (+{len(blocking) - 2} more)"
-            self.review_validation_label.setText(f"Blocked: {preview}")
+            self.review_validation_label.setText(tr(f"Blocked: {preview}"))
             self.review_validation_label.setToolTip("\n".join(blocking))
             if not is_running:
                 self._readiness_badge.set_status("Incomplete", "incomplete")
         elif warnings:
             self.review_validation_label.setStyleSheet("font-size: 11px; color: #F0AD55;")
-            self.review_validation_label.setText(f"Ready with warnings: {' · '.join(warnings[:2])}")
+            self.review_validation_label.setText(tr(f"Ready with warnings: {' · '.join(warnings[:2])}"))
             self.review_validation_label.setToolTip("\n".join(warnings))
             if not is_running:
                 self._readiness_badge.set_status("Ready · Warnings", "warning")
         else:
             self.review_validation_label.setStyleSheet("font-size: 11px; color: #38C998;")
-            self.review_validation_label.setText("All batch validations passed — ready to upload.")
+            self.review_validation_label.setText(tr("All batch validations passed — ready to upload."))
             self.review_validation_label.setToolTip("")
             if not is_running:
                 self._readiness_badge.set_status("Ready", "ready")
@@ -4304,6 +4400,7 @@ class QuickUploadPage(QWidget):
             "window_start": cfg.window_start,
             "window_end": cfg.window_end,
             "timezone": cfg.timezone,
+            "set_as_premiere": bool(cfg.set_as_premiere),
             "cooldown_min_sec": cfg.cooldown_min_sec,
             "cooldown_max_sec": cfg.cooldown_max_sec,
         }
@@ -4407,7 +4504,7 @@ class QuickUploadPage(QWidget):
 
             pl_name = str(cfg_data.get("playlist_name") or "")
             self._populate_playlists_combo(pl_name)
-            self._playlist_preview_chip.setText(pl_name or "None")
+            self._playlist_preview_chip.setText(pl_name or tr("None"))
 
             aud = str(cfg_data.get("audience") or "not_made_for_kids")
             if aud == "made_for_kids":
@@ -4475,7 +4572,8 @@ class QuickUploadPage(QWidget):
                 self.sched_window_end.setTime(we)
             tz = str(cfg_data.get("timezone") or "")
             if tz:
-                self.sched_timezone_combo.setCurrentText(tz)
+                self.sched_timezone_combo.set_timezone_value(tz)
+            self.set_as_premiere_cb.setChecked(bool(cfg_data.get("set_as_premiere", False)))
             if "cooldown_min_sec" in cfg_data:
                 self.cooldown_min_spin.setValue(max(0, int(cfg_data.get("cooldown_min_sec") or 0)))
             else:
@@ -4583,6 +4681,7 @@ class QuickUploadPage(QWidget):
                     "scheduled_publish_utc": srow["utc_rfc3339"] if srow else None,
                     "scheduled_timezone": str(srow.get("timezone") or cfg.timezone) if srow else cfg.timezone,
                     "scheduled_local_datetime": srow["local_datetime"] if srow else None,
+                    "set_as_premiere": bool(cfg.visibility == "scheduled" and cfg.set_as_premiere),
                     "is_simulated": False,
                     "allow_reupload": eff["allow_reupload"],
                 }
@@ -4628,7 +4727,7 @@ class QuickUploadPage(QWidget):
         self._batch_status_badge.set_status("Preparing…", "uploading")
         self.bottom_progress_container.setVisible(True)
         self.bottom_progress_bar.setRange(0, 0)
-        self.bottom_progress_label.setText(f"Preparing {item_cnt} video(s) for upload…")
+        self.bottom_progress_label.setText(tr(f"Preparing {item_cnt} video(s) for upload…"))
 
         def _on_ok(res: dict[str, Any]) -> None:
             try:
@@ -4677,6 +4776,8 @@ class QuickUploadPage(QWidget):
         def _on_submitted(_cfg: QuickBatchConfig, tasks: list[dict[str, Any]]) -> None:
             self.bottom_progress_container.setVisible(False)
             self._batch_status_badge.set_status(f"Queued ({len(tasks)})", "queued")
+            self._refresh_channel_duplicates_for_current_items(_cfg.channel_id)
+            self._recompute_and_refresh_tables()
             self._notify(f"Sent {len(tasks)} video(s) to Upload Queue.")
             if self._open_page is not None:
                 self._open_page("upload_queue")
@@ -4752,8 +4853,9 @@ class QuickUploadPage(QWidget):
                 on_error=self._on_worker_batch_error,
             )
             self._active_batch_run_id = run_id
+            self._batch_paused = False
             self.pause_batch_btn.setEnabled(True)
-            self.pause_batch_btn.setText("Pause")
+            self.pause_batch_btn.setText(tr("Pause"))
             self.stop_batch_btn.setVisible(True)
             self.stop_batch_btn.setEnabled(True)
             self.cancel_batch_btn.setEnabled(True)
@@ -4794,7 +4896,8 @@ class QuickUploadPage(QWidget):
         except RuntimeError:
             return
         self._active_batch_run_id = None
-        self.pause_batch_btn.setText("Pause")
+        self._batch_paused = False
+        self.pause_batch_btn.setText(tr("Pause"))
         self.pause_batch_btn.setEnabled(False)
         self._update_sticky_review()
         cancelled = bool(summary.get("cancelled"))
@@ -4803,7 +4906,7 @@ class QuickUploadPage(QWidget):
             self._sync_single_task_from_core(tid)
         self._refresh_progress_panel()
         if cancelled:
-            self.bottom_progress_label.setText("Batch Upload Stopped by User")
+            self.bottom_progress_label.setText(tr("Batch Upload Stopped by User"))
         self._batch_status_badge.set_status(
             "Stopped" if cancelled else "Batch Complete",
             "stopped" if cancelled else "completed",
@@ -4946,9 +5049,11 @@ class QuickUploadPage(QWidget):
             self.progress_table.setItem(i, 4, QTableWidgetItem(msg))
 
         self._progress_counters_label.setText(
-            f"Total: {counts['total']} · Waiting: {counts['waiting']} · Uploading: {counts['uploading']} · "
-            f"Processing: {counts['processing']} · Scheduled: {counts['scheduled']} · "
-            f"Published: {counts['published']} · Failed: {counts['failed']} · Attention: {counts['attention']}"
+            tr(
+                f"Total: {counts['total']} · Waiting: {counts['waiting']} · Uploading: {counts['uploading']} · "
+                f"Processing: {counts['processing']} · Scheduled: {counts['scheduled']} · "
+                f"Published: {counts['published']} · Failed: {counts['failed']} · Attention: {counts['attention']}"
+            )
         )
 
         total = counts["total"]
@@ -4960,42 +5065,85 @@ class QuickUploadPage(QWidget):
         self.live_progress_bar.setValue(batch_pct)
         self.bottom_progress_bar.setValue(batch_pct)
         self.bottom_progress_stats_label.setText(
-            f"Succeeded: {succeeded}/{total} · Failed: {counts['failed']} · Attention: {counts['attention']} · {batch_pct}%"
+            tr(f"Succeeded: {succeeded}/{total} · Failed: {counts['failed']} · Attention: {counts['attention']} · {batch_pct}%")
         )
 
         if total == 0:
-            self.bottom_progress_label.setText("Idle")
+            self.bottom_progress_label.setText(tr("Idle"))
         elif active_task is not None and active_idx is not None:
             cur_title = str(active_task.get("title") or active_task.get("video_filename") or f"Video {active_idx}")
             cur_stage = str(active_task.get("upload_stage") or "").replace("_", " ").title()
             live_msg = str(active_task.get("_live_msg") or "").strip()
             detail = live_msg if live_msg else cur_stage
             self.bottom_progress_label.setText(
-                f"Batch Uploading [{active_idx}/{total}] · {cur_title} — {detail}"
+                tr(f"Batch Uploading [{active_idx}/{total}] · {cur_title} — {detail}")
             )
         elif finished >= total and not self._active_batch_run_id:
             self.bottom_progress_label.setText(
-                f"Batch Finished · {succeeded}/{total} succeeded"
-                + (f" · {counts['failed']} failed" if counts["failed"] else "")
-                + (f" · {counts['attention']} need attention" if counts["attention"] else "")
+                tr(
+                    f"Batch Finished · {succeeded}/{total} succeeded"
+                    + (f" · {counts['failed']} failed" if counts["failed"] else "")
+                    + (f" · {counts['attention']} need attention" if counts["attention"] else "")
+                )
             )
         else:
             next_num = min(total, finished + 1)
             self.bottom_progress_label.setText(
-                f"Batch Uploading [{next_num}/{total}] · Preparing next video…"
+                tr(f"Batch Uploading [{next_num}/{total}] · Preparing next video…")
             )
 
     def _toggle_pause_batch(self) -> None:
         if not self._active_batch_run_id:
             return
-        if self.pause_batch_btn.text() == "Pause":
+        if not getattr(self, "_batch_paused", False):
             if self._workers.pause_quick_batch(self._active_batch_run_id):
-                self.pause_batch_btn.setText("Resume")
+                self._batch_paused = True
+                self.pause_batch_btn.setText(tr("Resume"))
                 self._batch_status_badge.set_status("Paused", "paused")
         else:
             if self._workers.resume_quick_batch(self._active_batch_run_id):
-                self.pause_batch_btn.setText("Pause")
+                self._batch_paused = False
+                self.pause_batch_btn.setText(tr("Pause"))
                 self._batch_status_badge.set_status("Uploading", "uploading")
+
+    def refresh_language(self) -> None:
+        """Refresh localized dynamic banners, chips, and badges on Quick Upload page."""
+        try:
+            if self.desc_mode_template.isChecked():
+                self._desc_status_chip.setText(tr("Template"))
+            elif self.desc_mode_none.isChecked():
+                self._desc_status_chip.setText(tr("None"))
+            else:
+                self._desc_status_chip.setText(tr("Individual TXT"))
+
+            self._audience_badge.setText(
+                tr("Made for Kids" if self.audience_made_kids.isChecked() else "Not Made for Kids")
+            )
+            pl_name = str(self.playlist_combo.currentData() or "").strip()
+            self._playlist_preview_chip.setText(pl_name if pl_name else tr("None"))
+
+            if not self._items:
+                self._scan_summary_badge.setText(tr("No folder"))
+                self._scan_chips_label.setText(
+                    tr("Videos: 0 · Thumbnails: 0 · TXT: 0 · SRT: 0 · Duplicates: 0 · Warnings: 0")
+                )
+            else:
+                self._scan_summary_badge.setText(tr(f"{len(self._items)} video(s)"))
+
+            if self.sched_mode_same_day.isChecked():
+                self._sched_summary_chip.setText(tr("Same Day"))
+            elif self.sched_mode_specific.isChecked():
+                self._sched_summary_chip.setText(tr(f"{len(self._specific_dates)} Specific Date(s)"))
+            else:
+                self._sched_summary_chip.setText(tr("Multi-Day Range"))
+
+            self._update_timezone_notice()
+            self._update_adv_summary_chip()
+            self._rebuild_tag_chips()
+            self._recompute_and_refresh_tables()
+            self._refresh_progress_panel()
+        except Exception:
+            pass
 
     def _cancel_active_batch(self) -> None:
         if self._active_batch_run_id:
@@ -5003,120 +5151,6 @@ class QuickUploadPage(QWidget):
                 self.pause_batch_btn.setEnabled(False)
                 self.stop_batch_btn.setEnabled(False)
                 self.cancel_batch_btn.setEnabled(False)
-                self.bottom_progress_label.setText("Stopping batch upload…")
+                self.bottom_progress_label.setText(tr("Stopping batch upload…"))
                 self._batch_status_badge.set_status("Stopping…", "stopped")
                 self._notify("Stopping batch upload…")
-
-
-class BatchRenameDialog(QDialog):
-    """Modal dialog for batch-renaming YouTube video titles with live preview."""
-
-    def __init__(self, items: list[dict[str, Any]], parent=None) -> None:
-        super().__init__(parent)
-        self._items = items
-        self.reset_requested = False
-        self.setWindowTitle("Batch Rename Video Titles")
-        self.resize(740, 520)
-
-        lay = QVBoxLayout(self)
-        lay.setContentsMargins(16, 14, 16, 14)
-        lay.setSpacing(10)
-
-        info = QLabel(
-            "Customize YouTube upload titles in batch (local video files on disk are not renamed)."
-        )
-        info.setWordWrap(True)
-        info.setStyleSheet("color: #A3B0C2; font-size: 12px;")
-        lay.addWidget(info)
-
-        form = QFormLayout()
-        form.setSpacing(8)
-        self.prefix_01_edit = QLineEdit()
-        self.prefix_02_edit = QLineEdit()
-        self.suffix_edit = QLineEdit()
-        self.remove_edit = QLineEdit()
-        self.replace_edit = QLineEdit()
-
-        self.strip_numbers_cb = QCheckBox("Strip leading track numbers")
-        self.regex_cb = QCheckBox("Use regular expression for Find / Remove")
-        self.scope_combo = QComboBox()
-        self.scope_combo.addItem("Selected videos only", True)
-        self.scope_combo.addItem("All videos in table", False)
-
-        form.addRow("Fixed Prefix 01:", self.prefix_01_edit)
-        form.addRow("Fixed Prefix 02:", self.prefix_02_edit)
-        form.addRow("Fixed Suffix:", self.suffix_edit)
-        form.addRow("Remove / Find:", self.remove_edit)
-        form.addRow("Replace With:", self.replace_edit)
-        form.addRow("", self.strip_numbers_cb)
-        form.addRow("", self.regex_cb)
-        form.addRow("Apply To:", self.scope_combo)
-        lay.addLayout(form)
-
-        self.preview_table = QTableWidget(0, 2)
-        self.preview_table.setShowGrid(False)
-        self.preview_table.setAlternatingRowColors(True)
-        self.preview_table.setHorizontalHeaderLabels(["Current Title", "Renamed Title Preview"])
-        self.preview_table.horizontalHeader().setSectionResizeMode(0, QHeaderView.ResizeMode.Stretch)
-        self.preview_table.horizontalHeader().setSectionResizeMode(1, QHeaderView.ResizeMode.Stretch)
-        self.preview_table.verticalHeader().setVisible(False)
-        self.preview_table.setEditTriggers(QTableWidget.EditTrigger.NoEditTriggers)
-        lay.addWidget(self.preview_table, 1)
-
-        self._error_lbl = QLabel("")
-        self._error_lbl.setStyleSheet("color: #F16D75; font-size: 11px;")
-        lay.addWidget(self._error_lbl)
-
-        btns = QHBoxLayout()
-        self.reset_btn = QPushButton("Reset to Original Filenames")
-        self.reset_btn.clicked.connect(self._on_reset)
-        btns.addWidget(self.reset_btn)
-        btns.addStretch(1)
-        cancel_btn = QPushButton("Cancel")
-        cancel_btn.clicked.connect(self.reject)
-        self.apply_btn = QPushButton("Apply Rename")
-        self.apply_btn.setObjectName("PrimaryButton")
-        self.apply_btn.clicked.connect(self.accept)
-        btns.addWidget(cancel_btn)
-        btns.addWidget(self.apply_btn)
-        lay.addLayout(btns)
-
-        for w in (self.prefix_01_edit, self.prefix_02_edit, self.suffix_edit, self.remove_edit, self.replace_edit):
-            w.textChanged.connect(self._refresh_preview)
-        self.strip_numbers_cb.toggled.connect(self._refresh_preview)
-        self.regex_cb.toggled.connect(self._refresh_preview)
-        self.scope_combo.currentIndexChanged.connect(self._refresh_preview)
-        self._refresh_preview()
-
-    def selected_only(self) -> bool:
-        return bool(self.scope_combo.currentData())
-
-    def _on_reset(self) -> None:
-        self.reset_requested = True
-        self.accept()
-
-    def _refresh_preview(self) -> None:
-        sel_only = self.selected_only()
-        targets = [it for it in self._items if not sel_only or it.get("selected", True)]
-        self.preview_table.setRowCount(len(targets))
-        self._error_lbl.setText("")
-        self.apply_btn.setEnabled(True)
-        for row, it in enumerate(targets):
-            orig = str(it.get("title") or "")
-            try:
-                renamed = apply_batch_rename_rule(
-                    orig,
-                    fixed_prefix_01=self.prefix_01_edit.text(),
-                    fixed_prefix_02=self.prefix_02_edit.text(),
-                    suffix=self.suffix_edit.text(),
-                    remove_text=self.remove_edit.text(),
-                    replace_with=self.replace_edit.text(),
-                    strip_leading_numbers=self.strip_numbers_cb.isChecked(),
-                    use_regex=self.regex_cb.isChecked(),
-                )
-            except Exception as exc:
-                self._error_lbl.setText(f"Invalid pattern: {exc}")
-                self.apply_btn.setEnabled(False)
-                renamed = orig
-            self.preview_table.setItem(row, 0, QTableWidgetItem(orig))
-            self.preview_table.setItem(row, 1, QTableWidgetItem(renamed))

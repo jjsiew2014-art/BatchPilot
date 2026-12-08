@@ -11,6 +11,7 @@ from PySide6.QtWidgets import QApplication
 from bootstrap import configure_logging, resolve_app_data_dir
 from services import CoreClient, EventListener, WorkerManager
 from ui.components import load_app_icon, resolve_app_ico_path, resolve_app_icon_path
+from ui.i18n import apply_language
 from ui.main_window import MainWindow
 from ui.styles.theme_manager import apply_theme, load_dark_stylesheet
 from ytbs_workers.notifications import (
@@ -77,9 +78,12 @@ def create_application(
     try:
         saved_settings = (core.call("GET_SETTINGS", {}) or {}).get("settings") or {}
         initial_appearance = str(saved_settings.get("ui.appearance") or "dark")
+        initial_language = str(saved_settings.get("ui.language") or "en")
     except Exception:
         initial_appearance = "dark"
+        initial_language = "en"
     apply_theme(initial_appearance, app)
+    apply_language(initial_language, app)
 
     reports_dir = app_data_dir / "reports"
     reports_dir.mkdir(parents=True, exist_ok=True)
@@ -93,7 +97,7 @@ def create_application(
 
 def run(argv: list[str] | None = None) -> int:
     app, window, core = create_application(argv)
-    window.show()
+    window.showMaximized()
     try:
         return int(app.exec())
     finally:

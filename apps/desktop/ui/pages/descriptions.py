@@ -8,6 +8,7 @@ from PySide6.QtWidgets import QFrame, QHBoxLayout, QLabel, QPushButton, QVBoxLay
 from services.core_client import CoreClient
 from services.worker_manager import WorkerManager
 from ui.components.quick_upload_widgets import make_icon, make_page_title_icon, make_vdivider
+from ui.i18n import tr
 from ui.pages.description_studio import TemplateManagerView
 
 
@@ -94,7 +95,7 @@ class DescriptionsPage(QWidget):
 
     def _update_count(self, count: int) -> None:
         noun = "template" if count == 1 else "templates"
-        self._count_badge.setText(f"{count} {noun}")
+        self._count_badge.setText(tr(f"{count} {noun}"))
 
     def refresh(self) -> None:
         self.template_manager_view.refresh()

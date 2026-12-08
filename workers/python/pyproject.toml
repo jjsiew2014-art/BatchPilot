@@ -4,7 +4,7 @@ build-backend = "setuptools.build_meta"
 
 [project]
 name = "ytbs-workers"
-version = "1.0.2"
+version = "1.0.4"
 description = "BatchPilot Python Workers: caption parsing, Jinja2/AI description generation, Playwright browser profile management, upload adapters, and reporting."
 requires-python = ">=3.12,<3.15"
 dependencies = [

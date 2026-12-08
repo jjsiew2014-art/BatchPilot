@@ -522,9 +522,13 @@ pub async fn create_upload_task_v4(
     }
 
     if !input.allow_reupload {
-        if let Some(existing) =
-            task_repo::find_standard_duplicate(ctx.db.pool(), &input.video_id, &input.channel_id)
-                .await?
+        if let Some(existing) = task_repo::find_active_duplicate(
+            ctx.db.pool(),
+            &input.video_id,
+            &input.channel_id,
+            input.is_simulated,
+        )
+        .await?
         {
             return Err(ServiceError::Conflict(format!(
                 "Upload task already exists for video '{}' on channel '{}' (task {}). Enable explicit re-upload to create another task.",
@@ -693,6 +697,15 @@ pub async fn create_upload_task_v4(
     let reupload_nonce = if input.allow_reupload {
         Uuid::new_v4().to_string()
     } else {
+        // Release any stale empty nonce on failed/cancelled (and simulated for real uploads) rows
+        // so re-uploading after a failure or cancellation never triggers UNIQUE constraint error.
+        task_repo::release_inactive_reupload_nonces(
+            ctx.db.pool(),
+            &video.id,
+            &channel.id,
+            !input.is_simulated,
+        )
+        .await?;
         String::new()
     };
 
@@ -703,6 +716,7 @@ pub async fn create_upload_task_v4(
         .filter(|s| !s.is_empty());
     let sub_lang = input.subtitle_language.unwrap_or_default().trim().to_string();
     let sub_enabled = input.subtitle_enabled && sub_path.is_some();
+    let set_as_premiere = visibility == "scheduled" && input.set_as_premiere;
     let qb_id = input
         .quick_batch_id
         .clone()
@@ -718,7 +732,7 @@ pub async fn create_upload_task_v4(
             upload_stage, verification_status, visibility, scheduled_publish_utc, scheduled_timezone,
             audience_setting, tags_json, playlist_name, confirmation_mode,
             retry_count, max_retries, progress_indeterminate,
-            subtitle_file_path, subtitle_language, subtitle_enabled, subtitle_verified, quick_batch_id
+            subtitle_file_path, subtitle_language, subtitle_enabled, subtitle_verified, set_as_premiere, quick_batch_id
         ) VALUES (
             ?, ?, ?, NULL, 'pending', ?, ?, NULL,
             ?, ?, ?, 0,
@@ -727,7 +741,7 @@ pub async fn create_upload_task_v4(
             'queued', 'not_verified', ?, ?, ?,
             ?, ?, ?, ?,
             0, ?, 0,
-            ?, ?, ?, 0, ?
+            ?, ?, ?, 0, ?, ?
         )",
     )
     .bind(&task_id)
@@ -756,6 +770,7 @@ pub async fn create_upload_task_v4(
     .bind(&sub_path)
     .bind(&sub_lang)
     .bind(if sub_enabled { 1 } else { 0 })
+    .bind(if set_as_premiere { 1 } else { 0 })
     .bind(&qb_id)
     .execute(ctx.db.pool())
     .await?;
@@ -928,7 +943,9 @@ pub async fn start_upload_task(
         }),
     );
 
-    let updated = repo::get_task_v4_view(ctx.db.pool(), task_id).await?.unwrap();
+    let updated = repo::get_task_v4_view(ctx.db.pool(), task_id)
+        .await?
+        .ok_or_else(|| ServiceError::NotFound(format!("Upload task not found: {task_id}")))?;
     Ok((updated, session, attempt))
 }
 
@@ -1109,6 +1126,7 @@ pub async fn update_upload_stage(
         } else {
             let sched_target = match to {
                 UploadStage::Failed => Some("execution_failed"),
+                UploadStage::Cancelled => Some("cancelled"),
                 UploadStage::RequiresAttention => Some("requires_attention"),
                 _ => None,
             };
@@ -1123,6 +1141,10 @@ pub async fn update_upload_stage(
                 .await;
             }
         }
+    }
+
+    if matches!(to, UploadStage::Failed | UploadStage::Cancelled) {
+        let _ = task_repo::release_task_reupload_nonce(ctx.db.pool(), &task.id).await;
     }
 
     let level = match to {
@@ -1188,8 +1210,74 @@ pub async fn record_upload_verification(
     let task = repo::get_task_v4_view(ctx.db.pool(), &input.task_id)
         .await?
         .ok_or_else(|| ServiceError::NotFound(format!("Upload task not found: {}", input.task_id)))?;
-    let v_status =
+    let requested_status =
         VerificationStatus::from_str(&input.overall_status).map_err(ServiceError::Validation)?;
+    let mut v_status = requested_status;
+    let mut limitations = input.limitations.clone();
+
+    if v_status == VerificationStatus::Verified {
+        let mut failed_axes: Vec<&str> = Vec::new();
+        if !input.file_upload_verified {
+            failed_axes.push("file_upload_verified");
+        }
+        if !input.video_record_verified {
+            failed_axes.push("video_record_verified");
+        }
+        if !input.metadata_verified {
+            failed_axes.push("metadata_verified");
+        }
+        if !input.visibility_verified {
+            failed_axes.push("visibility_verified");
+        }
+        if task.visibility == "scheduled" && !input.schedule_verified {
+            failed_axes.push("schedule_verified");
+        }
+        let thumb_required = task.thumbnail_asset_id.is_some()
+            || repo::get_channel_upload_settings(ctx.db.pool(), &task.channel_id)
+                .await?
+                .map(|s| s.thumbnail_policy == "required")
+                .unwrap_or(false);
+        if thumb_required && !input.thumbnail_verified {
+            failed_axes.push("thumbnail_verified");
+        }
+        let has_video_id = input
+            .observed_video_id
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .is_some()
+            || task
+                .youtube_video_id
+                .as_deref()
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .is_some();
+        if !task.is_simulated && !has_video_id {
+            failed_axes.push("observed_video_id");
+        }
+        if !failed_axes.is_empty() {
+            v_status = VerificationStatus::PartiallyVerified;
+            limitations.push(format!(
+                "Core verification gate downgraded 'verified' to 'partially_verified' because required evidence was missing: {}",
+                failed_axes.join(", ")
+            ));
+        }
+    }
+
+    let target_stage = match v_status {
+        VerificationStatus::Verified => "completed",
+        VerificationStatus::PartiallyVerified | VerificationStatus::RequiresManualConfirmation => {
+            "requires_attention"
+        }
+        VerificationStatus::VerificationFailed => "failed",
+        VerificationStatus::NotVerified => &task.upload_stage,
+    };
+    if target_stage != task.upload_stage {
+        let from = UploadStage::from_str(&task.upload_stage).map_err(ServiceError::Validation)?;
+        let to = UploadStage::from_str(target_stage).map_err(ServiceError::Validation)?;
+        validate_stage_transition(from, to).map_err(ServiceError::Conflict)?;
+    }
+
     let now = Utc::now().to_rfc3339();
 
     let rec = UploadVerificationRecord {
@@ -1208,7 +1296,7 @@ pub async fn record_upload_verification(
         observed_title: input.observed_title.clone(),
         observed_visibility: input.observed_visibility.clone(),
         observed_schedule_text: input.observed_schedule_text.clone(),
-        limitations_json: serde_json::to_string(&input.limitations).unwrap_or_else(|_| "[]".to_string()),
+        limitations_json: serde_json::to_string(&limitations).unwrap_or_else(|_| "[]".to_string()),
         details_json: if input.details_json.trim().is_empty() {
             "{}".to_string()
         } else {
@@ -1270,15 +1358,6 @@ pub async fn record_upload_verification(
         }
     }
 
-    let target_stage = match v_status {
-        VerificationStatus::Verified => "completed",
-        VerificationStatus::PartiallyVerified | VerificationStatus::RequiresManualConfirmation => {
-            "requires_attention"
-        }
-        VerificationStatus::VerificationFailed => "failed",
-        VerificationStatus::NotVerified => &task.upload_stage,
-    };
-
     let updated = if target_stage != task.upload_stage {
         update_upload_stage(
             ctx,
@@ -1317,7 +1396,9 @@ pub async fn record_upload_verification(
         )
         .await?
     } else {
-        repo::get_task_v4_view(ctx.db.pool(), &task.id).await?.unwrap()
+        repo::get_task_v4_view(ctx.db.pool(), &task.id)
+            .await?
+            .ok_or_else(|| ServiceError::NotFound(format!("Upload task not found: {}", task.id)))?
     };
 
     if v_status == VerificationStatus::Verified {
@@ -1446,6 +1527,15 @@ pub async fn retry_upload_task(
     resolved_video_id: Option<String>,
     resolved_video_url: Option<String>,
 ) -> Result<UploadTaskV4View, ServiceError> {
+    let task = repo::get_task_v4_view(ctx.db.pool(), task_id)
+        .await?
+        .ok_or_else(|| ServiceError::NotFound(format!("Upload task not found: {task_id}")))?;
+    if task.upload_stage == "completed" {
+        return Err(ServiceError::Conflict(
+            "Cannot retry an already completed upload task. Create a new upload task to re-upload.".to_string(),
+        ));
+    }
+
     let assessment = inspect_interrupted_upload(ctx, task_id).await?;
     if assessment.recommendation == "inspect_remote_studio_required" && !remote_check_confirmed {
         return Err(ServiceError::Conflict(
@@ -1458,6 +1548,10 @@ pub async fn retry_upload_task(
         "UPDATE upload_tasks
          SET state = 'pending',
              upload_stage = 'queued',
+             verification_status = 'not_verified',
+             verified_at = NULL,
+             completed_at = NULL,
+             progress_percent = 0,
              retry_count = retry_count + 1,
              youtube_video_id = COALESCE(?, youtube_video_id),
              youtube_video_url = COALESCE(?, youtube_video_url),

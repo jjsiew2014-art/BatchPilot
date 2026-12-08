@@ -535,5 +535,209 @@ async fn phase4_verification_gate_scheduler_handoff_and_startup_recovery() {
                 .unwrap();
         assert_eq!(retried.upload_stage, "queued");
         assert_eq!(retried.retry_count, 1);
+        assert_eq!(retried.verification_status, "not_verified");
     }
+}
+
+#[tokio::test]
+async fn phase4_verification_gate_atomic_rejection_and_completed_retry_guard() {
+    let tmp = TempDir::new().unwrap();
+    let data_dir = tmp.path().join("appdata_gate");
+    let paths = AppPaths::resolve(Some(data_dir)).unwrap();
+    let db = Database::connect_and_migrate(&paths).await.unwrap();
+    let ctx = AppContext::new(db, paths, EventBus::new(64));
+
+    let (cid, vid, _ver_id) =
+        seed_channel_video_approved_desc(&ctx, &tmp, "Gate Hardening Channel").await;
+
+    let task = upload_service::create_upload_task_v4(
+        &ctx,
+        CreateUploadTaskV4Input {
+            video_id: vid.clone(),
+            channel_id: cid.clone(),
+            scheduled_publication_id: None,
+            description_version_id: None,
+            thumbnail_asset_id: None,
+            title: Some("Gate Guard Video".to_string()),
+            description: None,
+            visibility: Some("private".to_string()),
+            scheduled_publish_utc: None,
+            scheduled_timezone: None,
+            audience_setting: None,
+            tags: None,
+            playlist_name: None,
+            confirmation_mode: None,
+            is_simulated: false,
+            allow_reupload: false,
+            max_retries: 3,
+            ..Default::default()
+        },
+    )
+    .await
+    .unwrap();
+
+    // P0-3: Calling record_upload_verification on a `queued` task must fail BEFORE mutating DB!
+    let illegal = upload_service::record_upload_verification(
+        &ctx,
+        RecordVerificationInput {
+            task_id: task.id.clone(),
+            session_id: None,
+            overall_status: "verified".to_string(),
+            file_upload_verified: true,
+            video_record_verified: true,
+            metadata_verified: true,
+            thumbnail_verified: true,
+            visibility_verified: true,
+            schedule_verified: true,
+            observed_video_id: Some("YT_GATE_1".to_string()),
+            ..Default::default()
+        },
+    )
+    .await;
+    assert!(illegal.is_err());
+    let still_queued = upload_repo::get_task_v4_view(ctx.db.pool(), &task.id)
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(still_queued.upload_stage, "queued");
+    assert_eq!(still_queued.verification_status, "not_verified");
+
+    // Advance task to verifying
+    let (_, sess, _) = upload_service::start_upload_task(
+        &ctx,
+        &task.id,
+        "w-gate",
+        "playwright_youtube_studio",
+        None,
+        None,
+    )
+    .await
+    .unwrap();
+    for st in [
+        "browser_starting",
+        "authenticating",
+        "uploading",
+        "processing",
+        "details_saving",
+        "visibility_configuring",
+        "verifying",
+    ] {
+        upload_service::update_upload_stage(
+            &ctx,
+            UpdateUploadStageInput {
+                task_id: task.id.clone(),
+                stage: st.to_string(),
+                progress_percent: None,
+                progress_indeterminate: None,
+                session_id: Some(sess.id.clone()),
+                youtube_video_id: None,
+                youtube_video_url: None,
+                error_code: None,
+                error_message: None,
+                message: None,
+                event_name: None,
+            },
+        )
+        .await
+        .unwrap();
+    }
+
+    // P0-3: Passing overall_status='verified' with missing required axes must NOT reach completed!
+    let (downgraded, vrec) = upload_service::record_upload_verification(
+        &ctx,
+        RecordVerificationInput {
+            task_id: task.id.clone(),
+            session_id: Some(sess.id.clone()),
+            overall_status: "verified".to_string(),
+            file_upload_verified: false,
+            video_record_verified: false,
+            metadata_verified: false,
+            visibility_verified: false,
+            ..Default::default()
+        },
+    )
+    .await
+    .unwrap();
+    assert_eq!(vrec.overall_status, "partially_verified");
+    assert_eq!(downgraded.verification_status, "partially_verified");
+    assert_eq!(downgraded.upload_stage, "requires_attention");
+
+    // P0-4: Retry from requires_attention resets verification_status to not_verified
+    let retried = upload_service::retry_upload_task(&ctx, &task.id, true, None, None)
+        .await
+        .unwrap();
+    assert_eq!(retried.upload_stage, "queued");
+    assert_eq!(retried.verification_status, "not_verified");
+
+    // Complete properly with all required axes -> retry on completed MUST be rejected!
+    let (_, sess2, _) = upload_service::start_upload_task(
+        &ctx,
+        &task.id,
+        "w-gate-2",
+        "playwright_youtube_studio",
+        None,
+        None,
+    )
+    .await
+    .unwrap();
+    for st in [
+        "browser_starting",
+        "authenticating",
+        "uploading",
+        "processing",
+        "details_saving",
+        "visibility_configuring",
+        "verifying",
+    ] {
+        upload_service::update_upload_stage(
+            &ctx,
+            UpdateUploadStageInput {
+                task_id: task.id.clone(),
+                stage: st.to_string(),
+                progress_percent: None,
+                progress_indeterminate: None,
+                session_id: Some(sess2.id.clone()),
+                youtube_video_id: None,
+                youtube_video_url: None,
+                error_code: None,
+                error_message: None,
+                message: None,
+                event_name: None,
+            },
+        )
+        .await
+        .unwrap();
+    }
+    let (done_task, _) = upload_service::record_upload_verification(
+        &ctx,
+        RecordVerificationInput {
+            task_id: task.id.clone(),
+            session_id: Some(sess2.id.clone()),
+            overall_status: "verified".to_string(),
+            file_upload_verified: true,
+            video_record_verified: true,
+            metadata_verified: true,
+            thumbnail_verified: true,
+            visibility_verified: true,
+            schedule_verified: true,
+            observed_video_id: Some("YT_GATE_OK".to_string()),
+            observed_video_url: Some("https://youtu.be/YT_GATE_OK".to_string()),
+            observed_title: Some("Gate Guard Video".to_string()),
+            observed_visibility: Some("private".to_string()),
+            ..Default::default()
+        },
+    )
+    .await
+    .unwrap();
+    assert_eq!(done_task.upload_stage, "completed");
+
+    let retry_completed = upload_service::retry_upload_task(&ctx, &task.id, true, None, None).await;
+    assert!(retry_completed.is_err());
+
+    // P2-1: Rust scanner SRT strict timing validation
+    let bad_srt = tmp.path().join("bad_rust.srt");
+    std::fs::write(&bad_srt, "1\n00:99:99,000 --> 00:00:01,000\nBad\n").unwrap();
+    let (ok_bad, _, _, err_bad) = ytbs_core::quick_upload::scanner::inspect_srt_file(&bad_srt);
+    assert!(!ok_bad);
+    assert!(err_bad.is_some());
 }

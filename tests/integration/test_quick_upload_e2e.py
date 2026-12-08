@@ -173,10 +173,14 @@ def test_a_quick_upload_folder_scanning(qtbot, tmp_path: Path) -> None:
     core, _events, workers, win = _boot_styled_stack(data_dir, qtbot)
     try:
         quick = win.pages["quick_upload"]
+        assert quick.desc_mode_none.isChecked() is True
         summary = quick.scan_folder(str(media_dir), stability_ms=10)
         assert summary is not None
         assert summary["videos_found"] == 5
         assert any("Notes.pdf" in p for p in summary["unsupported_files"])
+
+        quick.desc_mode_txt.setChecked(True)
+        qtbot.wait(20)
 
         by_name = {it["filename"]: it for it in quick._items}
         res_by_name = {
@@ -286,9 +290,12 @@ def test_b_quick_upload_ui_config_playlists_audience_tags_srt_and_screenshots(
         assert quick.audience_not_kids.isChecked() is True
         assert quick.current_config().audience == "not_made_for_kids"
 
-        # Verify Approved Description option removed and remaining 3 options laid out on a single row
+        # Verify Approved Description option removed and remaining 3 options laid out equally on a single row (None -> Template -> TXT)
         assert not hasattr(quick, "desc_mode_approved")
-        assert quick.desc_mode_txt.y() == quick.desc_mode_template.y() == quick.desc_mode_none.y()
+        assert quick.desc_mode_none.y() == quick.desc_mode_template.y() == quick.desc_mode_txt.y()
+        assert quick.desc_mode_none.x() < quick.desc_mode_template.x() < quick.desc_mode_txt.x()
+        assert abs(quick.desc_mode_none.width() - quick.desc_mode_template.width()) <= 2
+        assert abs(quick.desc_mode_template.width() - quick.desc_mode_txt.width()) <= 2
 
         # Verify Template mode preview using our created template
         tpl_idx = quick.template_combo.findData(tpl["id"])
@@ -509,6 +516,7 @@ def test_d_quick_upload_e2e_playwright_mock_batch_upload(qtbot, tmp_path: Path) 
         quick = win.pages["quick_upload"]
         assert not hasattr(quick, "confirm_pub_btn")
         quick.refresh()
+        quick.desc_mode_txt.setChecked(True)
         quick.scan_folder(str(media_dir), stability_ms=10)
 
         with MultiChannelMockStudioServer() as server:
@@ -648,7 +656,8 @@ def test_d_quick_upload_e2e_playwright_mock_batch_upload(qtbot, tmp_path: Path) 
             assert two["subtitle_language"] == "ms"
 
             # Capture Screenshot 3: Expanded Advanced Sidebar + Live Batch Progress Panel
-            win.sidebar.set_advanced_expanded(True)
+            if hasattr(win.sidebar, "set_advanced_expanded"):
+                win.sidebar.set_advanced_expanded(True)
             quick._right_scroll.verticalScrollBar().setValue(
                 quick._right_scroll.verticalScrollBar().maximum()
             )
@@ -742,7 +751,8 @@ def test_e_quick_upload_draft_save_restart_and_reload(qtbot, tmp_path: Path, mon
         assert q2.vis_schedule.isChecked() is True
         assert q2.cooldown_min_spin.value() == 12
         assert q2.cooldown_max_spin.value() == 25
-        assert q2.sched_timezone_combo.currentText() == "Asia/Tokyo"
+        assert q2.sched_timezone_combo.selected_timezone_value() == "Asia/Tokyo"
+        assert "(UTC+09:00) Asia/Tokyo" in q2.sched_timezone_combo.currentText()
         assert q2._items[0]["title"] == "Draft Custom Title"
         assert q2._items[0]["description_override"] == "Custom overridden description in draft"
         assert q2._items[0]["manual_date"] == "2028-03-20"
@@ -814,14 +824,14 @@ def test_f_quick_upload_batch_rename(qtbot, tmp_path: Path) -> None:
             "龙飘飘 - 阿布 [Original Music Video]",
         ]
 
-        # Create a Description Template using {{ fixed_prefix_01 }}, {{ fixed_prefix_02 }}, {{ clean_title }}, {{ fixed_suffix }}
+        # Create a Description Template using {{ fixed_prefix_01 }}, #{{ fixed_prefix_02 }}, {{ clean_title }}, {{ fixed_suffix }}
         ch = _seed_channel(core, data_dir)
         tpl = core.call(
             "CREATE_DESCRIPTION_TEMPLATE",
             {
                 "name": "Batch Rename Vars Template",
                 "category": "Music",
-                "content": "Classic Studio推出{{ fixed_prefix_01 }}的好歌：{{ clean_title }}。({{ fixed_prefix_02 }}){{ fixed_suffix }}",
+                "content": "Classic Studio推出{{ fixed_prefix_01 }}的好歌：{{ clean_title }}。#{{ fixed_prefix_02 }}{{ fixed_suffix }}",
                 "channel_id": ch["id"],
             },
         )
@@ -832,12 +842,25 @@ def test_f_quick_upload_batch_rename(qtbot, tmp_path: Path) -> None:
         quick.desc_mode_template.setChecked(True)
         qtbot.wait(20)
 
-        assert quick._resolved_items[0]["description"] == "Classic Studio推出龙飘飘的好歌：阿飘。( - ) [Original Music Video]"
-        assert quick._resolved_items[1]["description"] == "Classic Studio推出龙飘飘的好歌：阿布。( - ) [Original Music Video]"
+        assert quick._resolved_items[0]["description"] == "Classic Studio推出龙飘飘的好歌：阿飘。# -  [Original Music Video]"
+        assert quick._resolved_items[1]["description"] == "Classic Studio推出龙飘飘的好歌：阿布。# -  [Original Music Video]"
+        assert "Classic Studio推出龙飘飘的好歌：阿飘。# -  [Original Music Video]" in quick.template_preview.toPlainText()
 
-        # Test literal remove_text
+        # Test literal remove_text (must preserve existing fixed_prefix_01 / fixed_prefix_02!)
         quick.apply_batch_rename(remove_text=" [Original Music Video]")
         assert [it["title"] for it in quick._items] == ["龙飘飘 - 阿飘", "龙飘飘 - 阿布"]
+        assert quick._items[0]["fixed_prefix_01"] == "龙飘飘"
+        assert quick._items[0]["fixed_prefix_02"] == " - "
+        assert "Classic Studio推出龙飘飘的好歌：阿飘。# -  [Original Music Video]" in quick._resolved_items[0]["description"]
+
+        # Test Batch Rename when focused item is unselected (must auto-focus first updated item for preview)
+        quick._items[0]["selected"] = False
+        quick._focused_item_key = quick._items[0]["item_key"]
+        quick.apply_batch_rename(fixed_prefix_01="新歌手", fixed_prefix_02="金曲")
+        assert quick._focused_item_key == quick._items[1]["item_key"]
+        assert "新歌手" in quick.template_preview.toPlainText()
+        assert "#金曲" in quick.template_preview.toPlainText()
+        quick._items[0]["selected"] = True
 
         # Test reset back to original filename stems (clears fixed_prefix_01 / fixed_prefix_02 / fixed_suffix)
         quick.reset_batch_titles()
@@ -1853,4 +1876,160 @@ def test_m_resubmit_scheduled_after_failure_or_delete_no_unique_error(tmp_path: 
         assert r3["errors"] == []
     finally:
         core.stop()
+
+
+def test_n_channel_scoped_duplicate_and_dynamic_selection_dedup(qtbot, tmp_path: Path) -> None:
+    """Test N: Unuploaded library videos are NOT marked duplicate; duplicate status is per-channel and dynamic for folder copies."""
+    data_dir = tmp_path / "appdata_n"
+    media_dir = tmp_path / "folder_n"
+    media_dir.mkdir(parents=True)
+
+    # Video 1 & Video 2 (distinct) + Video 2 Copy (identical bytes to Video 2)
+    (media_dir / "Track_01.mp4").write_bytes(b"TRACK_01_UNIQUE_BYTES_AAA")
+    (media_dir / "Track_01.txt").write_text("Track 01 desc", encoding="utf-8")
+    (media_dir / "Track_02.mp4").write_bytes(b"TRACK_02_SHARED_BYTES_BBB")
+    (media_dir / "Track_02.txt").write_text("Track 02 desc", encoding="utf-8")
+    (media_dir / "Track_02_Copy.mp4").write_bytes(b"TRACK_02_SHARED_BYTES_BBB")
+    (media_dir / "Track_02_Copy.txt").write_text("Track 02 copy desc", encoding="utf-8")
+
+    core, _events, workers, win = _boot_styled_stack(data_dir, qtbot)
+    try:
+        ch_a = core.call("CREATE_CHANNEL", {"name": "Channel A", "url": "https://youtube.com/@cha"})
+        ch_b = core.call("CREATE_CHANNEL", {"name": "Channel B", "url": "https://youtube.com/@chb"})
+
+        # Pre-import entire folder into Video Library without uploading anything
+        core.call("IMPORT_FOLDER", {"folder_path": str(media_dir), "recursive": False, "auto_match_captions": False})
+
+        quick = win.pages["quick_upload"]
+        quick.refresh()
+        idx_a = quick.channel_combo.findData(ch_a["id"])
+        assert idx_a >= 0
+        quick.channel_combo.setCurrentIndex(idx_a)
+        qtbot.wait(30)
+
+        summary = quick.scan_folder(str(media_dir), stability_ms=10)
+        assert summary is not None
+        res_by_name = {Path(r["video_path"]).name: r for r in quick._resolved_items}
+
+        # Track_01 & Track_02 were only imported (never uploaded) -> READY and selected!
+        assert res_by_name["Track_01.mp4"]["computed_status"] == "READY"
+        assert res_by_name["Track_01.mp4"]["selected"] is True
+        assert res_by_name["Track_02.mp4"]["computed_status"] == "READY"
+        assert res_by_name["Track_02.mp4"]["selected"] is True
+        # Track_02_Copy shares SHA-256 with Track_02 -> initially unselected
+        assert res_by_name["Track_02_Copy.mp4"]["selected"] is False
+
+        # Dynamic selection dedup: uncheck Track_02 and check Track_02_Copy -> Track_02_Copy becomes READY!
+        for it in quick._items:
+            if it["filename"] == "Track_02.mp4":
+                it["selected"] = False
+            elif it["filename"] == "Track_02_Copy.mp4":
+                it["selected"] = True
+        quick._recompute_and_refresh_tables()
+        res_dyn = {Path(r["video_path"]).name: r for r in quick._resolved_items}
+        assert res_dyn["Track_02_Copy.mp4"]["computed_status"] == "READY"
+        assert res_dyn["Track_02_Copy.mp4"]["is_duplicate"] is False
+
+        # Submit ONLY Track_01 to Channel A
+        core.call(
+            "SUBMIT_QUICK_UPLOAD_BATCH",
+            {
+                "quick_batch_id": "test-n-batch-1",
+                "channel_id": ch_a["id"],
+                "items": [
+                    {
+                        "item_key": str(media_dir / "Track_01.mp4"),
+                        "video_path": str(media_dir / "Track_01.mp4"),
+                        "title": "Track 01",
+                        "description": "Track 01 desc",
+                        "description_source": "custom",
+                        "visibility": "private",
+                        "allow_reupload": False,
+                    }
+                ],
+            },
+        )
+
+        # Re-scan on Channel A: Track_01 is now queued_on_channel (DUPLICATE / unselected), Track_02 is still READY
+        quick.scan_folder(str(media_dir), stability_ms=10)
+        res_a = {Path(r["video_path"]).name: r for r in quick._resolved_items}
+        assert res_a["Track_01.mp4"]["queued_on_channel"] is True
+        assert res_a["Track_01.mp4"]["is_duplicate"] is True
+        assert res_a["Track_02.mp4"]["is_duplicate"] is False
+
+        # Switch to Channel B without rescanning: Track_01 automatically refreshes to READY!
+        idx_b = quick.channel_combo.findData(ch_b["id"])
+        assert idx_b >= 0
+        quick.channel_combo.setCurrentIndex(idx_b)
+        qtbot.wait(50)
+        res_b = {Path(r["video_path"]).name: r for r in quick._resolved_items}
+        assert res_b["Track_01.mp4"]["queued_on_channel"] is False
+        assert res_b["Track_01.mp4"]["is_duplicate"] is False
+        assert res_b["Track_01.mp4"]["computed_status"] == "READY"
+        assert "Channel A" in res_b["Track_01.mp4"]["uploaded_channel_names"]
+    finally:
+        workers.shutdown()
+        win.close()
+        core.stop()
+
+
+def test_o_quick_upload_local_timezone_default_persistence_and_mismatch_warning(qtbot, tmp_path: Path) -> None:
+    """Test O: Quick Upload defaults to Use System Timezone, lists international UTC zones, warns on mismatch, and persists."""
+    from ytbs_workers.scheduling import (
+        SYSTEM_TIMEZONE_SENTINEL,
+        detect_system_iana_timezone,
+        timezones_have_same_offset,
+    )
+
+    data_dir = tmp_path / "appdata_o"
+    core, _events, workers, win = _boot_styled_stack(data_dir, qtbot)
+    try:
+        ch = core.call("CREATE_CHANNEL", {"name": "Channel Local TZ", "url": "https://youtube.com/@tz"})
+        win.switch_page("quick_upload")
+        quick = win.pages["quick_upload"]
+        quick.refresh()
+        idx = quick.channel_combo.findData(ch["id"])
+        assert idx >= 0
+        quick.channel_combo.setCurrentIndex(idx)
+        qtbot.wait(30)
+
+        sys_tz = detect_system_iana_timezone()
+        assert quick.sched_timezone_combo.count() >= 51
+        assert quick.sched_timezone_combo.selected_timezone_value() == SYSTEM_TIMEZONE_SENTINEL
+        assert quick.sched_timezone_combo.currentText().startswith("Use System Timezone (")
+        assert quick.current_config().timezone == sys_tz
+        assert "(UTC" in quick.sched_timezone_combo.itemText(1)
+
+        quick.vis_schedule.setChecked(True)
+        quick.sched_first_time.setTime(QTime(10, 0))
+        qtbot.wait(20)
+
+        mismatch_tz = "UTC" if not timezones_have_same_offset(sys_tz, "UTC") else "Asia/Kuala_Lumpur"
+        quick.sched_timezone_combo.setCurrentText(mismatch_tz)
+        qtbot.wait(20)
+
+        assert quick.use_local_tz_btn.isVisible() is True
+        assert mismatch_tz in quick._tz_notice_label.text()
+        assert "local time in YouTube Studio" in quick._tz_notice_label.text()
+
+        # Clicking "Use System TZ" reverts back to SYSTEM_TIMEZONE_SENTINEL and hides the button
+        quick.use_local_tz_btn.click()
+        qtbot.wait(20)
+        assert quick.sched_timezone_combo.selected_timezone_value() == SYSTEM_TIMEZONE_SENTINEL
+        assert quick.current_config().timezone == sys_tz
+        assert quick.use_local_tz_btn.isVisible() is False
+
+        # Selecting an explicit timezone persists across channel context reload
+        quick.sched_timezone_combo.setCurrentText("Asia/Tokyo")
+        qtbot.wait(20)
+        quick._load_channel_context(ch["id"], apply_defaults=True)
+        qtbot.wait(20)
+        assert quick.sched_timezone_combo.selected_timezone_value() == "Asia/Tokyo"
+        assert "(UTC+09:00) Asia/Tokyo" in quick.sched_timezone_combo.currentText()
+        assert quick.current_config().timezone == "Asia/Tokyo"
+    finally:
+        workers.shutdown()
+        win.close()
+        core.stop()
+
 

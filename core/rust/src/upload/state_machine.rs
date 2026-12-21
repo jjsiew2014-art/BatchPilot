@@ -166,7 +166,7 @@ pub fn can_transition_stage(from: UploadStage, to: UploadStage) -> bool {
         ),
         AwaitingConfirmation => matches!(
             to,
-            Verifying | VisibilityConfiguring | RequiresAttention | Failed | Cancelled
+            Verifying | VisibilityConfiguring | Completed | RequiresAttention | Failed | Cancelled
         ),
         Verifying => matches!(
             to,
@@ -174,7 +174,7 @@ pub fn can_transition_stage(from: UploadStage, to: UploadStage) -> bool {
         ),
         RequiresAttention => matches!(
             to,
-            Queued | Preparing | Authenticating | DetailsSaving | VisibilityConfiguring | Verifying | Cancelled | Failed
+            Queued | Preparing | Authenticating | DetailsSaving | VisibilityConfiguring | Verifying | Completed | Cancelled | Failed
         ),
         Failed => matches!(to, Queued | Preparing | RequiresAttention | Cancelled),
         Cancelled => matches!(to, Queued),

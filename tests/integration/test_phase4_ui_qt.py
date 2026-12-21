@@ -116,9 +116,15 @@ def test_phase4_desktop_ui_channels_queue_history_and_reports(
         qtbot.addWidget(ct_dlg)
         assert ct_dlg.payload()["is_simulated"] is False
 
-        # 3. Upload Queue page displays REAL task with YouTube ID & verified badge
+        # 3. Upload Queue defaults to Pending & Active (hides completed tasks), and Completed filter shows REAL task
         win.switch_page("upload_queue")
         uq_page = win.pages["upload_queue"]
+        assert uq_page._state_filter.currentData() == "pending_active"
+        qtbot.wait(120)
+        assert uq_page._table.rowCount() == 0
+        idx_comp = uq_page._state_filter.findData("completed")
+        assert idx_comp >= 0
+        uq_page._state_filter.setCurrentIndex(idx_comp)
         qtbot.waitUntil(lambda: uq_page._table.rowCount() >= 1, timeout=5000)
         assert uq_page._table.item(0, 7).text() == "UI_YT_ID_999"
 

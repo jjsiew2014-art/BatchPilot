@@ -786,6 +786,188 @@ pub async fn transition_publication_status(
         .ok_or_else(|| ServiceError::NotFound("Publication view missing".to_string()))
 }
 
+/// Manually confirms an uploaded publication currently in `requires_attention` as completed (`handed_off`),
+/// atomically syncing its linked `upload_tasks` record (and session/attempt checkpoints) to `completed`.
+pub async fn mark_publication_completed(
+    ctx: &AppContext,
+    id: &str,
+    note: Option<String>,
+) -> Result<ScheduledPublicationView, ServiceError> {
+    let existing = repo::get_publication(ctx.db.pool(), id)
+        .await?
+        .ok_or_else(|| ServiceError::NotFound(format!("Scheduled publication not found: {id}")))?;
+
+    if existing.status == "handed_off" {
+        return repo::get_publication_view(ctx.db.pool(), &existing.id)
+            .await?
+            .ok_or_else(|| ServiceError::NotFound("Publication view missing".to_string()));
+    }
+
+    if existing.status != "requires_attention" {
+        return Err(ServiceError::Conflict(format!(
+            "Only publications in 'requires_attention' status can be manually marked as completed (current: '{}').",
+            existing.status
+        )));
+    }
+
+    let linked_task: Option<(String, String, Option<String>, Option<String>, Option<String>)> =
+        sqlx::query_as(
+            "SELECT id, upload_stage, last_session_id, youtube_video_id, youtube_video_url
+             FROM upload_tasks
+             WHERE scheduled_publication_id = ?
+             ORDER BY created_at DESC
+             LIMIT 1",
+        )
+        .bind(&existing.id)
+        .fetch_optional(ctx.db.pool())
+        .await?;
+
+    let (task_id, task_stage, session_id, yt_vid_id, yt_vid_url) = linked_task.ok_or_else(|| {
+        ServiceError::Validation(
+            "Only uploaded publications with a linked upload task can be manually marked as completed."
+                .to_string(),
+        )
+    })?;
+
+    let now = Utc::now().to_rfc3339();
+    let msg = note
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .unwrap_or("Manually confirmed as completed by user in Publishing Calendar.")
+        .to_string();
+
+    let mut tx = ctx.db.pool().begin().await?;
+
+    sqlx::query(
+        "UPDATE scheduled_publications
+         SET status = 'handed_off',
+             validation_status = 'pass',
+             updated_at = ?
+         WHERE id = ?",
+    )
+    .bind(&now)
+    .bind(&existing.id)
+    .execute(&mut *tx)
+    .await?;
+
+    sqlx::query("DELETE FROM schedule_conflicts WHERE publication_id = ?")
+        .bind(&existing.id)
+        .execute(&mut *tx)
+        .await?;
+
+    sqlx::query("DELETE FROM schedule_validation_results WHERE publication_id = ?")
+        .bind(&existing.id)
+        .execute(&mut *tx)
+        .await?;
+
+    repo::insert_log_tx(
+        &mut tx,
+        &ScheduleExecutionLogRecord {
+            id: Uuid::new_v4().to_string(),
+            publication_id: existing.id.clone(),
+            event_type: "MANUAL_CONFIRMED_COMPLETED".to_string(),
+            from_status: Some(existing.status.clone()),
+            to_status: Some("handed_off".to_string()),
+            message: msg.clone(),
+            details_json: json!({ "upload_task_id": task_id, "previous_upload_stage": task_stage })
+                .to_string(),
+            created_at: now.clone(),
+        },
+    )
+    .await?;
+
+    if task_stage != "completed" {
+        sqlx::query(
+            "UPDATE upload_tasks
+             SET state = 'completed',
+                 upload_stage = 'completed',
+                 progress_percent = 100,
+                 progress_indeterminate = 0,
+                 verification_status = 'verified',
+                 error_code = NULL,
+                 error_message = NULL,
+                 completed_at = COALESCE(completed_at, ?),
+                 lock_owner = NULL,
+                 locked_at = NULL,
+                 updated_at = ?
+             WHERE id = ?",
+        )
+        .bind(&now)
+        .bind(&now)
+        .bind(&task_id)
+        .execute(&mut *tx)
+        .await?;
+
+        if let Some(ref sid) = session_id {
+            sqlx::query(
+                "UPDATE upload_sessions
+                 SET remote_stage_checkpoint = 'completed',
+                     status = 'completed',
+                     ended_at = COALESCE(ended_at, ?)
+                 WHERE id = ?",
+            )
+            .bind(&now)
+            .bind(sid)
+            .execute(&mut *tx)
+            .await?;
+
+            sqlx::query(
+                "UPDATE upload_attempts
+                 SET ended_stage = 'completed',
+                     error_code = NULL,
+                     error_message = NULL,
+                     outcome = 'completed',
+                     ended_at = COALESCE(ended_at, ?)
+                 WHERE session_id = ?",
+            )
+            .bind(&now)
+            .bind(sid)
+            .execute(&mut *tx)
+            .await?;
+        }
+
+        sqlx::query(
+            "INSERT INTO upload_logs (id, task_id, session_id, level, message, from_state, to_state, created_at)
+             VALUES (?, ?, ?, 'info', ?, ?, 'completed', ?)",
+        )
+        .bind(Uuid::new_v4().to_string())
+        .bind(&task_id)
+        .bind(&session_id)
+        .bind(&msg)
+        .bind(&task_stage)
+        .bind(&now)
+        .execute(&mut *tx)
+        .await?;
+    }
+
+    tx.commit().await?;
+
+    ctx.events.emit(
+        "SCHEDULE_UPDATED",
+        json!({
+            "publication_id": existing.id,
+            "from": existing.status,
+            "to": "handed_off",
+            "manual_confirmation": true
+        }),
+    );
+    ctx.events.emit(
+        "UPLOAD_COMPLETED",
+        json!({
+            "task_id": task_id,
+            "channel_id": existing.channel_id,
+            "youtube_video_id": yt_vid_id,
+            "youtube_video_url": yt_vid_url,
+            "message": msg
+        }),
+    );
+
+    repo::get_publication_view(ctx.db.pool(), &existing.id)
+        .await?
+        .ok_or_else(|| ServiceError::NotFound("Publication view missing".to_string()))
+}
+
 pub async fn bulk_reschedule_publications(
     ctx: &AppContext,
     publication_ids: &[String],

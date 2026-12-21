@@ -304,11 +304,14 @@ class _ThumbBatchDecodeRunnable(QRunnable):
         generation: int,
         paths: list[str],
         is_current_fn,
+        target_size: tuple[int, int] = (160, 90),
     ) -> None:
         super().__init__()
         self._generation = generation
         self._paths = paths
         self._is_current = is_current_fn
+        self._target_w = max(32, int(target_size[0]))
+        self._target_h = max(18, int(target_size[1]))
         self.signals = _ThumbBatchDecodeSignals()
 
     def run(self) -> None:
@@ -323,14 +326,15 @@ class _ThumbBatchDecodeRunnable(QRunnable):
                     sz = reader.size()
                     if sz.isValid() and sz.width() > 0 and sz.height() > 0:
                         scaled_sz = sz.scaled(
-                            QSize(64, 36), Qt.AspectRatioMode.KeepAspectRatioByExpanding
+                            QSize(self._target_w * 2, self._target_h * 2),
+                            Qt.AspectRatioMode.KeepAspectRatioByExpanding,
                         )
                         reader.setScaledSize(scaled_sz)
                     img = reader.read()
                     if not img.isNull():
                         img = img.scaled(
-                            32,
-                            18,
+                            self._target_w,
+                            self._target_h,
                             Qt.AspectRatioMode.KeepAspectRatioByExpanding,
                             Qt.TransformationMode.SmoothTransformation,
                         )

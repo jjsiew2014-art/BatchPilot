@@ -187,7 +187,7 @@ class SettingsPage(QWidget):
         self._about_title_label.setObjectName("AboutAppTitle")
         self._about_title_label.setAlignment(Qt.AlignmentFlag.AlignCenter)
 
-        self._about_version_label = QLabel("v1.0.4")
+        self._about_version_label = QLabel("v1.1.0")
         self._about_version_label.setObjectName("ChipBadge")
         self._about_version_label.setAlignment(Qt.AlignmentFlag.AlignCenter)
 

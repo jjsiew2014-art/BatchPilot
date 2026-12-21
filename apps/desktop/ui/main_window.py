@@ -2,6 +2,9 @@
 
 from __future__ import annotations
 
+import os
+
+from PySide6.QtCore import QTimer
 from PySide6.QtWidgets import (
     QApplication,
     QHBoxLayout,
@@ -43,6 +46,8 @@ class MainWindow(QMainWindow):
         event_listener: EventListener,
         worker_manager: WorkerManager,
         parent=None,
+        *,
+        enable_first_run_tutorial: bool | None = None,
     ) -> None:
         super().__init__(parent)
         self._core = core_client
@@ -127,7 +132,23 @@ class MainWindow(QMainWindow):
             saved_language = get_language() or "en"
         apply_theme(saved_appearance)
         apply_language(saved_language)
-        self.switch_page("dashboard")
+
+        if enable_first_run_tutorial is None:
+            is_offscreen = os.environ.get("QT_QPA_PLATFORM", "").strip().lower() == "offscreen"
+            disabled_env = os.environ.get("BATCHPILOT_DISABLE_AUTO_TUTORIAL", "").strip() == "1"
+            auto_tutorial_enabled = not is_offscreen and not disabled_env
+        else:
+            auto_tutorial_enabled = bool(enable_first_run_tutorial)
+
+        tutorial_done = bool(saved_settings.get("ui.quick_upload_tutorial_v1_done", False))
+        if auto_tutorial_enabled and not tutorial_done:
+            self.switch_page("quick_upload")
+            QTimer.singleShot(
+                350,
+                lambda: quick_page.start_tutorial(manual=False) if self._current_page_key == "quick_upload" else None,
+            )
+        else:
+            self.switch_page("dashboard")
 
     def _on_language_changed(self, _lang: str) -> None:
         current = getattr(self, "_current_page_key", "")

@@ -685,7 +685,29 @@ pub async fn create_upload_task_v4(
         Some(tags) => serde_json::to_string(&tags).unwrap_or_else(|_| "[]".to_string()),
         None => settings.default_tags_json,
     };
-    let playlist = input.playlist_name.unwrap_or(settings.default_playlist);
+    let mut normalized_playlists: Vec<String> = Vec::new();
+    let mut seen_pl: std::collections::HashSet<String> = std::collections::HashSet::new();
+    if let Some(ref raw_list) = input.playlist_names {
+        for raw in raw_list {
+            let trimmed = raw.trim();
+            if !trimmed.is_empty() && seen_pl.insert(trimmed.to_lowercase()) {
+                normalized_playlists.push(trimmed.to_string());
+            }
+        }
+    }
+    if normalized_playlists.is_empty() {
+        let fallback_pl = input
+            .playlist_name
+            .unwrap_or(settings.default_playlist)
+            .trim()
+            .to_string();
+        if !fallback_pl.is_empty() {
+            normalized_playlists.push(fallback_pl);
+        }
+    }
+    let playlist = normalized_playlists.first().cloned().unwrap_or_default();
+    let playlist_names_json =
+        serde_json::to_string(&normalized_playlists).unwrap_or_else(|_| "[]".to_string());
     let audience = input.audience_setting.unwrap_or(settings.default_audience);
     let tz = input
         .scheduled_timezone
@@ -717,6 +739,11 @@ pub async fn create_upload_task_v4(
     let sub_lang = input.subtitle_language.unwrap_or_default().trim().to_string();
     let sub_enabled = input.subtitle_enabled && sub_path.is_some();
     let set_as_premiere = visibility == "scheduled" && input.set_as_premiere;
+    let altered_content = match input.altered_content.trim().to_ascii_lowercase().as_str() {
+        "yes" => "yes".to_string(),
+        "no" => "no".to_string(),
+        _ => "unset".to_string(),
+    };
     let qb_id = input
         .quick_batch_id
         .clone()
@@ -730,18 +757,18 @@ pub async fn create_upload_task_v4(
             scheduled_at, started_at, completed_at, error_code, error_message, created_at, updated_at,
             scheduled_publication_id, description_version_id, browser_profile_id, thumbnail_asset_id,
             upload_stage, verification_status, visibility, scheduled_publish_utc, scheduled_timezone,
-            audience_setting, tags_json, playlist_name, confirmation_mode,
+            audience_setting, tags_json, playlist_name, playlist_names_json, confirmation_mode,
             retry_count, max_retries, progress_indeterminate,
-            subtitle_file_path, subtitle_language, subtitle_enabled, subtitle_verified, set_as_premiere, quick_batch_id
+            subtitle_file_path, subtitle_language, subtitle_enabled, subtitle_verified, set_as_premiere, altered_content, quick_batch_id
         ) VALUES (
             ?, ?, ?, NULL, 'pending', ?, ?, NULL,
             ?, ?, ?, 0,
             ?, NULL, NULL, NULL, NULL, ?, ?,
             ?, ?, ?, ?,
             'queued', 'not_verified', ?, ?, ?,
-            ?, ?, ?, ?,
+            ?, ?, ?, ?, ?,
             0, ?, 0,
-            ?, ?, ?, 0, ?, ?
+            ?, ?, ?, 0, ?, ?, ?
         )",
     )
     .bind(&task_id)
@@ -765,12 +792,14 @@ pub async fn create_upload_task_v4(
     .bind(&audience)
     .bind(&tags_json)
     .bind(&playlist)
+    .bind(&playlist_names_json)
     .bind(&confirmation_mode)
     .bind(input.max_retries.clamp(0, 10))
     .bind(&sub_path)
     .bind(&sub_lang)
     .bind(if sub_enabled { 1 } else { 0 })
     .bind(if set_as_premiere { 1 } else { 0 })
+    .bind(&altered_content)
     .bind(&qb_id)
     .execute(ctx.db.pool())
     .await?;

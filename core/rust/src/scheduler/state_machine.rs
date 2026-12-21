@@ -88,7 +88,7 @@ pub fn can_transition_schedule(from: ScheduleStatus, to: ScheduleStatus) -> bool
             Validating | Ready | Paused | RequiresAttention | ExecutionPending | Cancelled
         ),
         Paused => matches!(to, Scheduled | Validating | Ready | RequiresAttention | Cancelled),
-        RequiresAttention => matches!(to, Validating | Scheduled | Ready | Paused | Cancelled),
+        RequiresAttention => matches!(to, Validating | Scheduled | Ready | Paused | Cancelled | HandedOff),
         ExecutionPending => matches!(
             to,
             Executing | HandedOff | RequiresAttention | ExecutionFailed | Paused | Cancelled | Scheduled

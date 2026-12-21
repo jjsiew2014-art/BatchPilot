@@ -22,6 +22,9 @@ const MIGRATION_012: &str = include_str!("../../../../migrations/012_quick_uploa
 const MIGRATION_013: &str = include_str!("../../../../migrations/013_shared_google_accounts.sql");
 const MIGRATION_014: &str = include_str!("../../../../migrations/014_duplicate_detection_indexes.sql");
 const MIGRATION_015: &str = include_str!("../../../../migrations/015_upload_task_premiere.sql");
+const MIGRATION_016: &str = include_str!("../../../../migrations/016_channel_playlists_sort_order.sql");
+const MIGRATION_017: &str = include_str!("../../../../migrations/017_upload_task_multi_playlists.sql");
+const MIGRATION_018: &str = include_str!("../../../../migrations/018_upload_task_altered_content.sql");
 
 struct MigrationSpec {
     version: i64,
@@ -105,6 +108,21 @@ const MIGRATIONS: &[MigrationSpec] = &[
         name: "015_upload_task_premiere",
         sql: MIGRATION_015,
     },
+    MigrationSpec {
+        version: 16,
+        name: "016_channel_playlists_sort_order",
+        sql: MIGRATION_016,
+    },
+    MigrationSpec {
+        version: 17,
+        name: "017_upload_task_multi_playlists",
+        sql: MIGRATION_017,
+    },
+    MigrationSpec {
+        version: 18,
+        name: "018_upload_task_altered_content",
+        sql: MIGRATION_018,
+    },
 ];
 
 #[derive(Debug, Error)]
@@ -113,6 +131,12 @@ pub enum DatabaseError {
     Sqlx(#[from] sqlx::Error),
     #[error("I/O error during database operation: {0}")]
     Io(#[from] std::io::Error),
+}
+
+struct DatabaseContentStats {
+    domain_records: i64,
+    settings_count: i64,
+    legacy_migrated_flag: bool,
 }
 
 #[derive(Debug, Clone)]
@@ -132,6 +156,8 @@ impl Database {
                 e.to_string(),
             ))
         })?;
+
+        let migrated_from_legacy = Self::migrate_legacy_database_if_needed(paths).await?;
 
         let db_url = format!("sqlite://{}", paths.database_file.display());
         let options = SqliteConnectOptions::from_str(&db_url)?
@@ -155,6 +181,9 @@ impl Database {
         };
         db.run_migrations().await?;
         db.seed_defaults().await?;
+        if migrated_from_legacy {
+            db.record_legacy_migration_marker().await?;
+        }
         db.recover_interrupted_jobs_on_startup().await?;
         db.recover_interrupted_schedules_on_startup().await?;
         db.recover_interrupted_uploads_on_startup().await?;
@@ -167,6 +196,207 @@ impl Database {
 
     pub fn db_path(&self) -> &Path {
         &self.db_path
+    }
+
+    /// Flushes WAL changes into the main SQLite database file and closes the connection pool cleanly.
+    pub async fn checkpoint_and_close(&self) {
+        if let Err(err) = sqlx::query("PRAGMA wal_checkpoint(TRUNCATE);")
+            .execute(&self.pool)
+            .await
+        {
+            tracing::warn!(error = %err, "Failed running shutdown WAL checkpoint");
+        }
+        self.pool.close().await;
+    }
+
+    async fn inspect_database_stats(db_path: &Path) -> DatabaseContentStats {
+        let mut stats = DatabaseContentStats {
+            domain_records: 0,
+            settings_count: 0,
+            legacy_migrated_flag: false,
+        };
+        if !db_path.is_file() {
+            return stats;
+        }
+        let db_url = format!("sqlite://{}", db_path.display());
+        let Ok(options) = SqliteConnectOptions::from_str(&db_url) else {
+            return stats;
+        };
+        let Ok(pool) = SqlitePoolOptions::new()
+            .max_connections(1)
+            .connect_with(
+                options
+                    .create_if_missing(false)
+                    .busy_timeout(Duration::from_secs(5)),
+            )
+            .await
+        else {
+            return stats;
+        };
+
+        for table in [
+            "channels",
+            "videos",
+            "upload_tasks",
+            "schedules",
+            "quick_upload_drafts",
+            "watch_folders",
+            "batches",
+            "channel_playlists",
+            "tag_templates",
+        ] {
+            let exists: Option<(String,)> = sqlx::query_as(
+                "SELECT name FROM sqlite_master WHERE type='table' AND name = ?",
+            )
+            .bind(table)
+            .fetch_optional(&pool)
+            .await
+            .unwrap_or(None);
+            if exists.is_some() {
+                let sql = format!("SELECT COUNT(*) FROM {table}");
+                let count: (i64,) = sqlx::query_as(&sql).fetch_one(&pool).await.unwrap_or((0,));
+                stats.domain_records += count.0;
+            }
+        }
+
+        let has_settings: Option<(String,)> = sqlx::query_as(
+            "SELECT name FROM sqlite_master WHERE type='table' AND name = 'settings'",
+        )
+        .fetch_optional(&pool)
+        .await
+        .unwrap_or(None);
+        if has_settings.is_some() {
+            let sc: (i64,) = sqlx::query_as("SELECT COUNT(*) FROM settings")
+                .fetch_one(&pool)
+                .await
+                .unwrap_or((0,));
+            stats.settings_count = sc.0;
+            let flag: Option<(i64,)> = sqlx::query_as(
+                "SELECT 1 FROM settings WHERE key = 'core.legacy_db_migrated' LIMIT 1",
+            )
+            .fetch_optional(&pool)
+            .await
+            .unwrap_or(None);
+            stats.legacy_migrated_flag = flag.is_some();
+        }
+
+        pool.close().await;
+        stats
+    }
+
+    async fn migrate_legacy_database_if_needed(paths: &AppPaths) -> Result<bool, DatabaseError> {
+        let legacy_db = paths
+            .database_dir
+            .join(concat!("yt_", "batch_", "studio.db"));
+        if !legacy_db.is_file() {
+            return Ok(false);
+        }
+
+        let should_migrate = if !paths.database_file.exists() {
+            true
+        } else {
+            let new_stats = Self::inspect_database_stats(&paths.database_file).await;
+            if new_stats.legacy_migrated_flag || new_stats.domain_records > 0 {
+                false
+            } else {
+                let legacy_stats = Self::inspect_database_stats(&legacy_db).await;
+                legacy_stats.domain_records > 0
+                    || legacy_stats.settings_count > new_stats.settings_count
+            }
+        };
+
+        if !should_migrate {
+            return Ok(false);
+        }
+
+        let temp_path = paths.database_dir.join("batchpilot.db.migrating");
+        if temp_path.exists() {
+            let _ = std::fs::remove_file(&temp_path);
+        }
+
+        let legacy_url = format!("sqlite://{}", legacy_db.display());
+        let legacy_options = SqliteConnectOptions::from_str(&legacy_url)?
+            .create_if_missing(false)
+            .busy_timeout(Duration::from_secs(5));
+        let legacy_pool = SqlitePoolOptions::new()
+            .max_connections(1)
+            .connect_with(legacy_options)
+            .await?;
+
+        let escaped = temp_path.to_string_lossy().replace('\'', "''");
+        let vacuum_sql = format!("VACUUM INTO '{escaped}'");
+        let vacuum_res = sqlx::query(&vacuum_sql).execute(&legacy_pool).await;
+        legacy_pool.close().await;
+        if let Err(err) = vacuum_res {
+            let _ = std::fs::remove_file(&temp_path);
+            return Err(DatabaseError::Sqlx(err));
+        }
+
+        let integrity_ok = Self::verify_sqlite_file(&temp_path).await.unwrap_or(false);
+        if !integrity_ok {
+            let _ = std::fs::remove_file(&temp_path);
+            return Err(DatabaseError::Io(std::io::Error::new(
+                std::io::ErrorKind::InvalidData,
+                "Migrated legacy database failed SQLite integrity check",
+            )));
+        }
+
+        if paths.database_file.exists() {
+            let stamp = Utc::now().format("%Y%m%dT%H%M%SZ");
+            let pre_backup = paths
+                .backups_dir
+                .join(format!("batchpilot_pre_legacy_migration_{stamp}.db"));
+            let _ = std::fs::copy(&paths.database_file, &pre_backup);
+            let _ = std::fs::remove_file(&paths.database_file);
+        }
+        for suffix in ["-wal", "-shm"] {
+            let sidecar = PathBuf::from(format!("{}{}", paths.database_file.display(), suffix));
+            if sidecar.exists() {
+                let _ = std::fs::remove_file(&sidecar);
+            }
+        }
+
+        std::fs::rename(&temp_path, &paths.database_file)?;
+        Ok(true)
+    }
+
+    async fn record_legacy_migration_marker(&self) -> Result<(), DatabaseError> {
+        let now = Utc::now().to_rfc3339();
+        sqlx::query(
+            "INSERT INTO settings (key, value_json, updated_at)
+             VALUES ('core.legacy_db_migrated', 'true', ?)
+             ON CONFLICT(key) DO UPDATE SET value_json = excluded.value_json, updated_at = excluded.updated_at",
+        )
+        .bind(&now)
+        .execute(&self.pool)
+        .await?;
+
+        let channels: (i64,) = sqlx::query_as("SELECT COUNT(*) FROM channels")
+            .fetch_one(&self.pool)
+            .await
+            .unwrap_or((0,));
+        let videos: (i64,) = sqlx::query_as("SELECT COUNT(*) FROM videos")
+            .fetch_one(&self.pool)
+            .await
+            .unwrap_or((0,));
+        let upload_tasks: (i64,) = sqlx::query_as("SELECT COUNT(*) FROM upload_tasks")
+            .fetch_one(&self.pool)
+            .await
+            .unwrap_or((0,));
+        let settings: (i64,) = sqlx::query_as("SELECT COUNT(*) FROM settings")
+            .fetch_one(&self.pool)
+            .await
+            .unwrap_or((0,));
+
+        tracing::info!(
+            db = %self.db_path.display(),
+            channels = channels.0,
+            videos = videos.0,
+            upload_tasks = upload_tasks.0,
+            settings = settings.0,
+            "Migrated legacy database into batchpilot.db via VACUUM INTO"
+        );
+        Ok(())
     }
 
     async fn run_migrations(&self) -> Result<(), DatabaseError> {
@@ -621,7 +851,7 @@ impl Database {
             .unwrap_or_default();
         let backup_path = self
             .backups_dir
-            .join(format!("yt_batch_studio_{stamp}{suffix}.db"));
+            .join(format!("batchpilot_{stamp}{suffix}.db"));
 
         let escaped = backup_path.to_string_lossy().replace('\'', "''");
         let sql = format!("VACUUM INTO '{escaped}'");

@@ -7,10 +7,7 @@ import os
 from pathlib import Path
 from typing import Any
 
-from PySide6.QtCore import Qt, QUrl
-from PySide6.QtGui import QDesktopServices
-from PySide6.QtMultimedia import QAudioOutput, QMediaMetaData, QMediaPlayer
-from PySide6.QtMultimediaWidgets import QVideoWidget
+from PySide6.QtCore import Qt
 from PySide6.QtWidgets import (
     QCheckBox,
     QComboBox,
@@ -30,7 +27,6 @@ from PySide6.QtWidgets import (
     QPushButton,
     QScrollArea,
     QSizePolicy,
-    QSlider,
     QSplitter,
     QStackedWidget,
     QTableWidget,
@@ -41,7 +37,7 @@ from PySide6.QtWidgets import (
 
 from services.core_client import CoreClient
 from services.worker_manager import WorkerManager
-from ui.components import StatusBadge, VideoDropZone
+from ui.components import StatusBadge, VideoDropZone, VideoPreviewPlayer
 from ui.i18n import tr
 from ui.components.quick_upload_widgets import (
     OverrideBadge,
@@ -54,13 +50,7 @@ from ui.components.quick_upload_widgets import (
 from ui.dialogs import CreateTaskDialog
 
 
-def _fmt_ms(ms: int) -> str:
-    secs = max(0, int(ms) // 1000)
-    mins, rem = divmod(secs, 60)
-    hrs, mins = divmod(mins, 60)
-    if hrs > 0:
-        return f"{hrs}:{mins:02d}:{rem:02d}"
-    return f"{mins:02d}:{rem:02d}"
+_VideoPreviewPlayer = VideoPreviewPlayer
 
 
 def _has_sibling_srt(video_file_path: str) -> bool:
@@ -215,273 +205,7 @@ class WatchFolderDialog(QDialog):
         return pl
 
 
-class _VideoPreviewPlayer(QFrame):
-    """Embedded desktop video preview player with playback transport controls and safe fallback."""
-
-    def __init__(self, parent=None) -> None:
-        super().__init__(parent)
-        self.setObjectName("VideoPlayerFrame")
-        self.setMinimumWidth(0)
-        self.setSizePolicy(QSizePolicy.Policy.Expanding, QSizePolicy.Policy.Fixed)
-        self._current_path: str = ""
-        self._duration_ms: int = 0
-        self._seeking: bool = False
-        self._muted: bool = False
-        self._aspect_ratio: float = 16.0 / 9.0
-
-        lay = QVBoxLayout(self)
-        lay.setContentsMargins(0, 0, 0, 0)
-        lay.setSpacing(0)
-
-        viewport_row = QHBoxLayout()
-        viewport_row.setContentsMargins(0, 0, 0, 0)
-        viewport_row.setSpacing(0)
-        self._viewport_stack = QStackedWidget()
-        self._viewport_stack.setMinimumWidth(0)
-        self._viewport_stack.setSizePolicy(QSizePolicy.Policy.Expanding, QSizePolicy.Policy.Fixed)
-
-        ph = QWidget()
-        ph.setStyleSheet("background-color: #0B0E14; border-top-left-radius: 7px; border-top-right-radius: 7px;")
-        ph_lay = QVBoxLayout(ph)
-        ph_lay.setAlignment(Qt.AlignmentFlag.AlignCenter)
-        ph_lay.setSpacing(8)
-        self._ph_icon = QLabel()
-        self._ph_icon.setAlignment(Qt.AlignmentFlag.AlignCenter)
-        self._ph_icon.setPixmap(make_icon("video", "#64748B", 28).pixmap(28, 28))
-        self._ph_label = QLabel("Select a video to preview")
-        self._ph_label.setAlignment(Qt.AlignmentFlag.AlignCenter)
-        self._ph_label.setWordWrap(True)
-        self._ph_label.setStyleSheet("font-size: 12px; color: #8B95A5; background: transparent;")
-        ph_lay.addWidget(self._ph_icon)
-        ph_lay.addWidget(self._ph_label)
-        self._viewport_stack.addWidget(ph)
-
-        self._video_widget = QVideoWidget()
-        self._video_widget.setAspectRatioMode(Qt.AspectRatioMode.KeepAspectRatio)
-        self._video_widget.setStyleSheet("background-color: #080A0E;")
-        self._viewport_stack.addWidget(self._video_widget)
-        viewport_row.addWidget(self._viewport_stack, 1)
-        lay.addLayout(viewport_row)
-
-        bar = QFrame()
-        bar.setObjectName("PlayerTransportBar")
-        bl = QHBoxLayout(bar)
-        bl.setContentsMargins(10, 7, 10, 7)
-        bl.setSpacing(6)
-
-        self._play_btn = QPushButton()
-        self._play_btn.setObjectName("IconToolBtn")
-        self._play_btn.setToolTip("Play / Pause")
-        self._play_btn.setIcon(make_icon("play", "#E2E8F0", 13))
-        self._play_btn.clicked.connect(self.toggle_play)
-
-        self._stop_btn = QPushButton()
-        self._stop_btn.setObjectName("IconToolBtn")
-        self._stop_btn.setToolTip("Stop")
-        self._stop_btn.setIcon(make_icon("stop", "#CBD5E1", 12))
-        self._stop_btn.clicked.connect(self.stop_playback)
-
-        self._slider = QSlider(Qt.Orientation.Horizontal)
-        self._slider.setObjectName("VideoSeekSlider")
-        self._slider.setRange(0, 0)
-        self._slider.sliderPressed.connect(self._on_seek_start)
-        self._slider.sliderReleased.connect(self._on_seek_end)
-        self._slider.sliderMoved.connect(self._on_slider_moved)
-
-        self._time_lbl = QLabel("00:00 / 00:00")
-        self._time_lbl.setStyleSheet(
-            "font-family: Consolas, 'Cascadia Code', monospace; font-size: 11px; color: #A3B0C2; min-width: 78px;"
-        )
-        self._time_lbl.setAlignment(Qt.AlignmentFlag.AlignRight | Qt.AlignmentFlag.AlignVCenter)
-
-        self._mute_btn = QPushButton()
-        self._mute_btn.setObjectName("IconToolBtn")
-        self._mute_btn.setToolTip("Mute / Unmute")
-        self._mute_btn.setIcon(make_icon("volume", "#CBD5E1", 13))
-        self._mute_btn.clicked.connect(self._toggle_mute)
-
-        self._ext_btn = QPushButton()
-        self._ext_btn.setObjectName("IconToolBtn")
-        self._ext_btn.setToolTip("Open in system media player")
-        self._ext_btn.setIcon(make_icon("external", "#CBD5E1", 13))
-        self._ext_btn.clicked.connect(self._open_external)
-
-        bl.addWidget(self._play_btn)
-        bl.addWidget(self._stop_btn)
-        bl.addWidget(self._slider, 1)
-        bl.addWidget(self._time_lbl)
-        bl.addWidget(self._mute_btn)
-        bl.addWidget(self._ext_btn)
-        lay.addWidget(bar)
-
-        self._player = QMediaPlayer(self)
-        self._audio = QAudioOutput(self)
-        self._player.setAudioOutput(self._audio)
-        self._player.setVideoOutput(self._video_widget)
-        self._player.playbackStateChanged.connect(self._on_state_changed)
-        self._player.positionChanged.connect(self._on_position_changed)
-        self._player.durationChanged.connect(self._on_duration_changed)
-        self._player.metaDataChanged.connect(self._on_metadata_changed)
-        self._player.errorOccurred.connect(self._on_error)
-
-        self._set_controls_enabled(False, external_ok=False)
-        self._sync_viewport_geometry()
-
-    def _set_aspect_ratio(self, width: Any = None, height: Any = None) -> None:
-        try:
-            w = float(width or 0)
-            h = float(height or 0)
-            if w > 0 and h > 0:
-                self._aspect_ratio = max(9.0 / 16.0, min(21.0 / 9.0, w / h))
-            else:
-                self._aspect_ratio = 16.0 / 9.0
-        except (TypeError, ValueError):
-            self._aspect_ratio = 16.0 / 9.0
-        self._sync_viewport_geometry()
-
-    def _sync_viewport_geometry(self) -> None:
-        avail_w = max(220, self.width() - 2)
-        win = self.window()
-        win_h = win.height() if (win is not None and win.height() > 240) else 900
-        max_h = max(240, int(win_h * 0.56))
-        ideal_h = int(round(avail_w / self._aspect_ratio))
-        if ideal_h <= max_h:
-            target_w = avail_w
-            target_h = max(180, ideal_h)
-        else:
-            target_h = max_h
-            target_w = max(200, min(avail_w, int(round(target_h * self._aspect_ratio))))
-        # Keep minimumWidth=0 so dragging QSplitter narrower always shrinks the player without clipping
-        self._viewport_stack.setMinimumWidth(0)
-        self._viewport_stack.setMaximumWidth(target_w)
-        if self._viewport_stack.height() != target_h:
-            self._viewport_stack.setFixedHeight(target_h)
-
-    def resizeEvent(self, event) -> None:  # noqa: N802
-        super().resizeEvent(event)
-        self._sync_viewport_geometry()
-
-    def showEvent(self, event) -> None:  # noqa: N802
-        super().showEvent(event)
-        self._sync_viewport_geometry()
-
-    def _on_metadata_changed(self) -> None:
-        try:
-            res = self._player.metaData().value(QMediaMetaData.Key.Resolution)
-            if res is not None and hasattr(res, "width") and hasattr(res, "height"):
-                if res.width() > 0 and res.height() > 0:
-                    self._set_aspect_ratio(res.width(), res.height())
-        except Exception:
-            pass
-
-    def _set_controls_enabled(self, media_ok: bool, *, external_ok: bool = False) -> None:
-        self._play_btn.setEnabled(media_ok)
-        self._stop_btn.setEnabled(media_ok)
-        self._slider.setEnabled(media_ok)
-        self._mute_btn.setEnabled(media_ok)
-        self._ext_btn.setEnabled(external_ok)
-
-    def load_video(
-        self,
-        file_path: str,
-        *,
-        is_missing: bool = False,
-        autoplay: bool = True,
-        width: Any = None,
-        height: Any = None,
-    ) -> None:
-        self.stop_playback()
-        self._set_aspect_ratio(width, height)
-        self._duration_ms = 0
-        self._slider.setRange(0, 0)
-        self._slider.setValue(0)
-        self._time_lbl.setText("00:00 / 00:00")
-        self._current_path = str(file_path or "").strip()
-
-        if is_missing or not self._current_path or not Path(self._current_path).is_file():
-            self._player.setSource(QUrl())
-            self._viewport_stack.setCurrentIndex(0)
-            self._ph_label.setText(
-                "Video file missing on disk" if self._current_path else "Select a video to preview"
-            )
-            self._set_controls_enabled(False, external_ok=False)
-            return
-
-        self._viewport_stack.setCurrentIndex(1)
-        self._set_controls_enabled(True, external_ok=True)
-        self._player.setSource(QUrl.fromLocalFile(self._current_path))
-        if autoplay and os.environ.get("QT_QPA_PLATFORM", "").lower() != "offscreen":
-            self._player.play()
-
-    def clear(self) -> None:
-        self._current_path = ""
-        self._duration_ms = 0
-        self._set_aspect_ratio(None, None)
-        self._player.stop()
-        self._player.setSource(QUrl())
-        self._slider.setRange(0, 0)
-        self._time_lbl.setText("00:00 / 00:00")
-        self._viewport_stack.setCurrentIndex(0)
-        self._ph_label.setText("Select a video to preview")
-        self._set_controls_enabled(False, external_ok=False)
-
-    def stop_playback(self) -> None:
-        if self._player.playbackState() != QMediaPlayer.PlaybackState.StoppedState:
-            self._player.stop()
-        self._play_btn.setIcon(make_icon("play", "#E2E8F0", 13))
-
-    def toggle_play(self) -> None:
-        if not self._current_path:
-            return
-        if self._player.playbackState() == QMediaPlayer.PlaybackState.PlayingState:
-            self._player.pause()
-        else:
-            if self._viewport_stack.currentIndex() != 1:
-                self._viewport_stack.setCurrentIndex(1)
-            self._player.play()
-
-    def _toggle_mute(self) -> None:
-        self._muted = not self._muted
-        self._audio.setMuted(self._muted)
-        self._mute_btn.setIcon(make_icon("mute" if self._muted else "volume", "#CBD5E1", 13))
-
-    def _open_external(self) -> None:
-        if self._current_path and Path(self._current_path).is_file():
-            QDesktopServices.openUrl(QUrl.fromLocalFile(self._current_path))
-
-    def _on_state_changed(self, state: QMediaPlayer.PlaybackState) -> None:
-        is_playing = state == QMediaPlayer.PlaybackState.PlayingState
-        self._play_btn.setIcon(make_icon("pause" if is_playing else "play", "#E2E8F0", 13))
-
-    def _on_duration_changed(self, duration_ms: int) -> None:
-        self._duration_ms = max(0, int(duration_ms))
-        self._slider.setRange(0, self._duration_ms)
-        self._time_lbl.setText(f"{_fmt_ms(self._player.position())} / {_fmt_ms(self._duration_ms)}")
-
-    def _on_position_changed(self, pos_ms: int) -> None:
-        if not self._seeking:
-            self._slider.setValue(int(pos_ms))
-        self._time_lbl.setText(f"{_fmt_ms(pos_ms)} / {_fmt_ms(self._duration_ms)}")
-
-    def _on_seek_start(self) -> None:
-        self._seeking = True
-
-    def _on_seek_end(self) -> None:
-        self._seeking = False
-        self._player.setPosition(self._slider.value())
-
-    def _on_slider_moved(self, pos_ms: int) -> None:
-        self._time_lbl.setText(f"{_fmt_ms(pos_ms)} / {_fmt_ms(self._duration_ms)}")
-
-    def _on_error(self, _err, err_str: str) -> None:
-        has_file = bool(self._current_path and Path(self._current_path).is_file())
-        self._viewport_stack.setCurrentIndex(0)
-        self._ph_label.setText(
-            f"Preview unavailable ({err_str or 'unsupported format'}) — use External Player"
-            if has_file
-            else "Select a video to preview"
-        )
-        self._set_controls_enabled(False, external_ok=has_file)
+# VideoPreviewPlayer moved to ui.components.video_preview_player (aliased as _VideoPreviewPlayer above)
 
 
 class VideoLibraryPage(QWidget):
@@ -1164,7 +888,7 @@ class VideoLibraryPage(QWidget):
         self._player_widget.load_video(
             file_path,
             is_missing=is_missing,
-            autoplay=autoplay,
+            autoplay=False,
             width=v.get("width"),
             height=v.get("height"),
         )

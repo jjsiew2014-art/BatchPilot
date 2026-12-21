@@ -107,7 +107,15 @@ pub async fn update_template(
     existing.current_version += 1;
     existing.updated_at = Utc::now().to_rfc3339();
 
-    description_repo::update_template(ctx.db.pool(), &existing).await?;
+    description_repo::update_template(ctx.db.pool(), &existing)
+        .await
+        .map_err(|e| {
+            if e.to_string().contains("UNIQUE") {
+                ServiceError::Conflict(format!("Template name already exists: {}", existing.name))
+            } else {
+                ServiceError::Database(e)
+            }
+        })?;
     ctx.events.emit(
         "TEMPLATE_UPDATED",
         json!({ "action": "updated", "template_id": existing.id, "version": existing.current_version }),

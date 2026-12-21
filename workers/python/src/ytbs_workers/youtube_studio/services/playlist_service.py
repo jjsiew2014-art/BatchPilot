@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import asyncio
+import time
 from typing import Any
 
 from pydantic import BaseModel, Field
@@ -26,6 +27,26 @@ class PlaylistSyncResult(BaseModel):
     playlists: list[dict[str, Any]] = Field(default_factory=list)
     created_playlist: dict[str, Any] | None = None
     message: str = ""
+
+
+def _extract_created_playlist_id(node: Any) -> str | None:
+    """Extract a newly created playlistId from a youtubei playlist/create response."""
+    if isinstance(node, dict):
+        pid = node.get("playlistId")
+        if isinstance(pid, str) and len(pid.strip()) >= 4 and pid.strip().lower() != "playlists":
+            return pid.strip()
+        for val in node.values():
+            if isinstance(val, (dict, list)):
+                found = _extract_created_playlist_id(val)
+                if found:
+                    return found
+    elif isinstance(node, list):
+        for item in node:
+            if isinstance(item, (dict, list)):
+                found = _extract_created_playlist_id(item)
+                if found:
+                    return found
+    return None
 
 
 def _extract_playlists_from_youtubei_json(node: Any, out: list[dict[str, Any]]) -> None:
@@ -284,31 +305,19 @@ class PlaylistStudioService:
 
         if not await self._has_visible_playlists_surface(page):
             # 1. Prefer SPA click ('Content' sidebar -> 'Playlists' tab) whenever present on Studio Home
-            try:
-                tab = page.locator(tab_sel).first
-                if await tab.count() == 0 or not await tab.is_visible():
-                    content_nav = page.locator(
-                        "a#menu-item-1, a#menu-paper-icon-item-1, a[href*='/videos'], tp-yt-paper-icon-item#menu-paper-icon-item-1, tp-yt-paper-icon-item:has-text('Content'), tp-yt-paper-icon-item:has-text('内容'), tp-yt-paper-icon-item:has-text('內容')"
-                    ).first
-                    if await content_nav.count() > 0 and await content_nav.is_visible():
-                        await safe_click(content_nav, timeout_ms=5000)
-                        await page.wait_for_timeout(500)
+            await self._spa_click_playlists_tab(page, tab_sel)
 
-                tab = page.locator(tab_sel).first
-                if await tab.count() > 0 and await tab.is_visible():
-                    aria_sel = ((await tab.get_attribute("aria-selected")) or "").lower()
-                    if aria_sel != "true":
-                        await safe_click(tab, timeout_ms=5000)
-                        await page.wait_for_timeout(500)
-                    await self._wait_for_playlists_loaded(page, timeout_ms=6000)
-            except Exception:
-                pass
+        if await self._has_studio_oops_error(page):
+            # Recover once from transient post-navigation 'Oops, something went wrong' via Studio Home SPA
+            await page.goto(target_home, wait_until="domcontentloaded", timeout=20000)
+            await page.wait_for_timeout(500)
+            await self._spa_click_playlists_tab(page, tab_sel)
 
-        if not await self._has_visible_playlists_surface(page):
+        if not await self._has_visible_playlists_surface(page) and not await self._has_studio_oops_error(page):
             # 2. Fallback to /playlists (never cold /content/playlists on studio.youtube.com!)
             pl_url = f"{target_home.rstrip('/')}/playlists"
             if pl_url != page.url:
-                await page.goto(pl_url, wait_until="domcontentloaded", timeout=30000)
+                await page.goto(pl_url, wait_until="domcontentloaded", timeout=25000)
             await self._wait_for_playlists_loaded(
                 page, timeout_ms=8000 if self._is_real_studio_host(target_home) else 2500
             )
@@ -319,6 +328,18 @@ class PlaylistStudioService:
                 await page.goto(alt_url, wait_until="domcontentloaded", timeout=20000)
                 await self._wait_for_playlists_loaded(page, timeout_ms=3000)
 
+        if await self._has_studio_oops_error(page):
+            # Final single recovery attempt if fallback /playlists hit Oops
+            await page.goto(target_home, wait_until="domcontentloaded", timeout=20000)
+            await page.wait_for_timeout(500)
+            await self._spa_click_playlists_tab(page, tab_sel)
+            if await self._has_studio_oops_error(page):
+                raise BrowserError(
+                    "STUDIO_OOPS_ERROR",
+                    "YouTube Studio displayed 'Oops, something went wrong' while loading playlists.",
+                    channel_id=cid,
+                )
+
         title = await page.title()
         snippet = ""
         try:
@@ -326,6 +347,27 @@ class PlaylistStudioService:
         except Exception:
             pass
         BrowserManager.assert_no_security_challenge(cid, str(page.url), title, snippet[:1200])
+
+    async def _spa_click_playlists_tab(self, page: Any, tab_sel: str) -> None:
+        try:
+            tab = page.locator(tab_sel).first
+            if await tab.count() == 0 or not await tab.is_visible():
+                content_nav = page.locator(
+                    "a#menu-item-1, a#menu-paper-icon-item-1, a[href*='/videos'], tp-yt-paper-icon-item#menu-paper-icon-item-1, tp-yt-paper-icon-item:has-text('Content'), tp-yt-paper-icon-item:has-text('内容'), tp-yt-paper-icon-item:has-text('內容')"
+                ).first
+                if await content_nav.count() > 0 and await content_nav.is_visible():
+                    await safe_click(content_nav, timeout_ms=5000)
+                    await page.wait_for_timeout(500)
+
+            tab = page.locator(tab_sel).first
+            if await tab.count() > 0 and await tab.is_visible():
+                aria_sel = ((await tab.get_attribute("aria-selected")) or "").lower()
+                if aria_sel != "true":
+                    await safe_click(tab, timeout_ms=5000)
+                    await page.wait_for_timeout(500)
+                await self._wait_for_playlists_loaded(page, timeout_ms=6000)
+        except Exception:
+            pass
 
     @staticmethod
     async def _read_visible_dom_playlists(page: Any) -> list[dict[str, Any]]:
@@ -358,12 +400,12 @@ class PlaylistStudioService:
                         document.querySelectorAll(
                             "[data-testid='studio-playlist-row'], ytcp-playlist-row, ytcp-video-row, ytcp-table-row"
                         )
-                    );
+                    )
+                        .map((row, idx) => ({ row, idx, rect: row.getBoundingClientRect() }))
+                        .filter(({ row, rect }) => !row.closest("ytcp-table-header") && (rect.width > 0 || rect.height > 0))
+                        .sort((a, b) => (a.rect.top - b.rect.top) || (a.idx - b.idx));
 
-                    for (const row of rowNodes) {
-                        if (row.closest("ytcp-table-header")) continue;
-                        const rect = row.getBoundingClientRect();
-                        if (rect.width === 0 && rect.height === 0) continue;
+                    for (const { row } of rowNodes) {
                         const isMock = row.getAttribute("data-testid") === "studio-playlist-row";
                         let pid = (row.getAttribute("data-playlist-id") || "").trim() || null;
 
@@ -383,8 +425,11 @@ class PlaylistStudioService:
                                 row.querySelector("#video-title"),
                                 row.querySelector("#video-title-text"),
                                 row.querySelector("#playlist-title"),
+                                row.querySelector("#playlist-title-text"),
                                 row.querySelector(".playlist-title"),
+                                row.querySelector(".playlist-title-text"),
                                 row.querySelector("a#video-title"),
+                                row.querySelector("a#playlist-title"),
                                 ...plLinks.filter(a => a.id !== "thumbnail-anchor" && !a.closest("ytcp-thumbnail, ytcp-playlist-thumbnail"))
                             ];
                             for (const el of titleCandidates) {
@@ -497,6 +542,8 @@ class PlaylistStudioService:
         page_added += cls._merge_playlist_items(
             collected, seen_ids, seen_titles, await cls._read_visible_dom_playlists(page)
         )
+        if page_added == 0 and await cls._has_studio_oops_error(page):
+            return 0
 
         # Position mouse over playlist table body so wheel scrolling also drives iron-list/virtual scrollers
         try:
@@ -511,7 +558,10 @@ class PlaylistStudioService:
             pass
 
         idle_at_bottom_rounds = 0
+        deadline = time.monotonic() + 20.0
         for _step in range(50):
+            if time.monotonic() > deadline:
+                break
             scroll_info = await page.evaluate(
                 """(delta) => {
                     const cands = new Set([
@@ -613,6 +663,27 @@ class PlaylistStudioService:
             pass
         return False
 
+    @staticmethod
+    def _backfill_playlist_ids_from_api(
+        collected: list[dict[str, Any]],
+        api_captured: list[dict[str, Any]] | None,
+    ) -> None:
+        """Backfill missing youtube_playlist_id onto DOM-ordered entries without altering order."""
+        if not collected or not api_captured:
+            return
+        id_by_title: dict[str, str] = {}
+        for item in api_captured:
+            t = str(item.get("title") or "").strip().lower()
+            pid = str(item.get("youtube_playlist_id") or "").strip()
+            if t and pid and t not in id_by_title:
+                id_by_title[t] = pid
+        for existing in collected:
+            if existing.get("youtube_playlist_id"):
+                continue
+            t = str(existing.get("title") or "").strip().lower()
+            if t in id_by_title:
+                existing["youtube_playlist_id"] = id_by_title[t]
+
     @classmethod
     async def _read_playlists_from_dom(
         cls,
@@ -620,26 +691,25 @@ class PlaylistStudioService:
         *,
         api_captured: list[dict[str, Any]] | None = None,
     ) -> list[dict[str, Any]]:
-        """Read all channel playlists across virtualized scroll slices, 50-per-page view, and all pages."""
+        """Read all channel playlists in exact YouTube Studio top-to-bottom visual order."""
         collected: list[dict[str, Any]] = []
         seen_ids: set[str] = set()
         seen_titles: set[str] = set()
 
-        if api_captured:
-            cls._merge_playlist_items(collected, seen_ids, seen_titles, api_captured)
-
+        await cls._reset_scroll_to_top(page)
         switched_50 = False
         for page_idx in range(50):
             await cls._scroll_and_harvest_page(page, collected, seen_ids, seen_titles)
-            if api_captured:
-                cls._merge_playlist_items(collected, seen_ids, seen_titles, api_captured)
 
             if page_idx == 0 and not switched_50:
                 if await cls._try_expand_page_size_to_50(page):
                     switched_50 = True
+                    # Re-harvest cleanly from top after expanding page size so order is strictly contiguous
+                    collected.clear()
+                    seen_ids.clear()
+                    seen_titles.clear()
+                    await cls._reset_scroll_to_top(page)
                     await cls._scroll_and_harvest_page(page, collected, seen_ids, seen_titles)
-                    if api_captured:
-                        cls._merge_playlist_items(collected, seen_ids, seen_titles, api_captured)
 
             # Check YouTube Studio table footer Next Page button
             try:
@@ -672,14 +742,15 @@ class PlaylistStudioService:
                 await page.wait_for_timeout(550)
                 await cls._wait_for_playlists_loaded(page, timeout_ms=6000)
                 await cls._reset_scroll_to_top(page)
-                if api_captured:
-                    cls._merge_playlist_items(collected, seen_ids, seen_titles, api_captured)
-                # Guard against non-advancing custom buttons in mock pages after harvesting next page
                 if page_idx >= 2 and len(collected) == before_total:
-                    # Still allow _scroll_and_harvest_page on next iteration once; track via marker
                     pass
             except Exception:
                 break
+
+        if collected:
+            cls._backfill_playlist_ids_from_api(collected, api_captured)
+        elif api_captured:
+            cls._merge_playlist_items(collected, seen_ids, seen_titles, api_captured)
 
         return collected
 
@@ -728,18 +799,25 @@ class PlaylistStudioService:
             await self._navigate_to_playlists_view(page, target_home, cid)
             observed = await self._read_playlists_from_dom(page, api_captured=api_captured)
             if pending_tasks:
-                await asyncio.gather(*list(pending_tasks), return_exceptions=True)
-                self._merge_playlist_items(
-                    observed,
-                    {str(p["youtube_playlist_id"]) for p in observed if p.get("youtube_playlist_id")},
-                    {str(p["title"]).strip().lower() for p in observed if p.get("title")},
-                    api_captured,
-                )
+                try:
+                    await asyncio.wait_for(
+                        asyncio.gather(*list(pending_tasks), return_exceptions=True),
+                        timeout=2.0,
+                    )
+                except Exception:
+                    pass
+                if observed:
+                    self._backfill_playlist_ids_from_api(observed, api_captured)
+                elif api_captured:
+                    self._merge_playlist_items(observed, set(), set(), api_captured)
         finally:
             try:
                 page.remove_listener("response", _on_response)
             except Exception:
                 pass
+
+        for idx, item in enumerate(observed):
+            item["sort_order"] = idx
 
         confirmed_empty = await self._is_confirmed_empty_playlists(page)
         # Never wipe previously persisted playlists if DOM/API scrape returned 0 without an empty-state screen
@@ -960,40 +1038,72 @@ class PlaylistStudioService:
                 await self._navigate_to_playlists_view(page, target_home, cid)
 
         api_captured: list[dict[str, Any]] = []
+        pending_tasks: set[asyncio.Task[Any]] = set()
+        created_from_api: dict[str, Any] | None = None
+        api_created_event = asyncio.Event()
 
         async def _parse_create_resp(resp: Any) -> None:
+            nonlocal created_from_api
             try:
                 url = str(getattr(resp, "url", "") or "")
                 if "/youtubei/v1/" in url and int(getattr(resp, "status", 0) or 0) == 200:
                     data = await resp.json()
                     _extract_playlists_from_youtubei_json(data, api_captured)
-                    if isinstance(data, dict) and isinstance(data.get("playlistId"), str):
-                        api_captured.append(
-                            {
-                                "youtube_playlist_id": data["playlistId"],
-                                "title": clean_title,
-                                "visibility": clean_vis,
-                                "source": "studio_created",
-                            }
-                        )
+                    is_create_endpoint = "/playlist/create" in url.lower()
+                    pid = _extract_created_playlist_id(data) if (
+                        is_create_endpoint or (isinstance(data, dict) and isinstance(data.get("playlistId"), str))
+                    ) else None
+                    if pid:
+                        entry = {
+                            "youtube_playlist_id": pid,
+                            "title": clean_title,
+                            "visibility": clean_vis,
+                            "source": "studio_created",
+                        }
+                        api_captured.append(entry)
+                        if created_from_api is None:
+                            created_from_api = dict(entry)
+                            api_created_event.set()
             except Exception:
                 pass
 
         def _on_resp(resp: Any) -> None:
             try:
-                asyncio.create_task(_parse_create_resp(resp))
+                t = asyncio.create_task(_parse_create_resp(resp))
+                pending_tasks.add(t)
+                t.add_done_callback(pending_tasks.discard)
             except Exception:
                 pass
 
+        async def _flush_pending_responses(timeout_sec: float = 2.0) -> None:
+            if pending_tasks:
+                try:
+                    await asyncio.wait_for(
+                        asyncio.gather(*list(pending_tasks), return_exceptions=True),
+                        timeout=timeout_sec,
+                    )
+                except Exception:
+                    pass
+
         page.on("response", _on_resp)
+        observed: list[dict[str, Any]] = []
+        prepend_only = False
+        dialog_closed = True
         try:
             await self._submit_create_playlist_dialog(page, clean_title, clean_vis)
-            await page.wait_for_timeout(600)
 
-            # Self-healing recovery: if Brand/Manager session delegation wasn't synced and Studio showed
-            # 'Oops, something went wrong', explicitly switch channel via Studio avatar menu and retry once!
-            if await self._has_studio_oops_error(page):
-                await page.goto(target_home, wait_until="domcontentloaded", timeout=30000)
+            # Wait briefly for authoritative youtubei/v1/playlist/create HTTP 200 confirmation
+            try:
+                await asyncio.wait_for(api_created_event.wait(), timeout=3.0)
+            except asyncio.TimeoutError:
+                pass
+            await _flush_pending_responses(2.0)
+
+            # Self-healing recovery ONLY when creation has NOT been confirmed by YouTube's backend yet.
+            # If created_from_api is already set and Studio subsequently refreshes into 'Oops, something went wrong',
+            # NEVER retry creation (which would duplicate or hang!).
+            if created_from_api is None and await self._has_studio_oops_error(page):
+                await page.goto(target_home, wait_until="domcontentloaded", timeout=20000)
                 await StudioHomePage(page, cid).switch_channel_via_menu(
                     expected_channel_id=meta["expected_uc_id"],
                     expected_channel_name=meta["expected_name"],
@@ -1001,26 +1111,19 @@ class PlaylistStudioService:
                 )
                 await page.wait_for_timeout(500)
                 await self._submit_create_playlist_dialog(page, clean_title, clean_vis)
-                await page.wait_for_timeout(600)
-                if await self._has_studio_oops_error(page):
+                try:
+                    await asyncio.wait_for(api_created_event.wait(), timeout=3.0)
+                except asyncio.TimeoutError:
+                    pass
+                await _flush_pending_responses(2.0)
+                if created_from_api is None and await self._has_studio_oops_error(page):
                     raise BrowserError(
                         "STUDIO_PLAYLIST_CREATE_ERROR",
                         "YouTube Studio returned 'Oops, something went wrong' while creating the playlist.",
                         channel_id=cid,
                     )
 
-            # Wait for creation dialog to close cleanly
-            dialog_closed = True
-            try:
-                dlg = page.locator(
-                    "ytcp-playlist-creation-dialog, tp-yt-paper-dialog:has-text('Create a new playlist')"
-                ).first
-                if await dlg.count() > 0 and await dlg.is_visible():
-                    await dlg.wait_for(state="hidden", timeout=10000)
-            except Exception:
-                dialog_closed = False
-
-            async def _wait_for_title_row(wait_ms: int = 5000) -> bool:
+            async def _wait_for_title_row(wait_ms: int = 4000) -> bool:
                 try:
                     await page.wait_for_function(
                         """(t) => {
@@ -1039,13 +1142,42 @@ class PlaylistStudioService:
                 except Exception:
                     return False
 
-            found = await _wait_for_title_row(4000)
-            if not found:
-                # Navigate via SPA Content -> Playlists (NEVER cold /content/playlists!) to verify & harvest
-                await self._navigate_to_playlists_view(page, target_home, cid)
-                found = await _wait_for_title_row(6000)
+            if created_from_api is not None:
+                # Backend already confirmed creation with a real playlistId.
+                # Avoid navigating/refreshing into a potential post-create Studio 'Oops' screen!
+                if not await self._has_studio_oops_error(page) and await self._has_visible_playlists_surface(page):
+                    await _wait_for_title_row(2000)
+                    if not await self._has_studio_oops_error(page):
+                        observed = await self._read_playlists_from_dom(page, api_captured=api_captured)
+                has_created = any(
+                    str(p.get("title") or "").strip().lower() == clean_title.lower()
+                    for p in observed
+                )
+                if not has_created:
+                    # Persist immediately at top of cached list without risking a broken refresh
+                    observed = [dict(created_from_api)]
+                    prepend_only = True
+            else:
+                # Wait for creation dialog to close cleanly (e.g., mock servers or non-youtubei flow)
+                try:
+                    dlg = page.locator(
+                        "ytcp-playlist-creation-dialog, tp-yt-paper-dialog:has-text('Create a new playlist')"
+                    ).first
+                    if await dlg.count() > 0 and await dlg.is_visible():
+                        await dlg.wait_for(state="hidden", timeout=8000)
+                except Exception:
+                    dialog_closed = False
 
-            observed = await self._read_playlists_from_dom(page, api_captured=api_captured)
+                await _flush_pending_responses(1.5)
+                if created_from_api is not None:
+                    observed = [dict(created_from_api)]
+                    prepend_only = True
+                else:
+                    found = await _wait_for_title_row(3000)
+                    if not found:
+                        await self._navigate_to_playlists_view(page, target_home, cid)
+                        found = await _wait_for_title_row(5000)
+                    observed = await self._read_playlists_from_dom(page, api_captured=api_captured)
         finally:
             try:
                 page.remove_listener("response", _on_resp)
@@ -1056,13 +1188,18 @@ class PlaylistStudioService:
             (p for p in observed if p["title"].strip().lower() == clean_title.lower()),
             None,
         )
-        if created_entry is None and dialog_closed and self._is_real_studio_host(target_home) and api_captured:
+        if created_entry is None and created_from_api is not None:
+            created_entry = dict(created_from_api)
+            observed = [created_entry]
+            prepend_only = True
+        elif created_entry is None and dialog_closed and self._is_real_studio_host(target_home) and api_captured:
             created_entry = next(
                 (p for p in api_captured if p["title"].strip().lower() == clean_title.lower()),
                 None,
             )
             if created_entry:
-                observed.append(created_entry)
+                observed = [dict(created_entry)]
+                prepend_only = True
 
         if created_entry is None:
             raise BrowserError(
@@ -1072,12 +1209,16 @@ class PlaylistStudioService:
             )
 
         created_entry["source"] = "studio_created"
+        if not prepend_only:
+            for idx, item in enumerate(observed):
+                item["sort_order"] = idx
         res = core_client.call(
             "UPSERT_CHANNEL_PLAYLISTS",
             {
                 "channel_id": cid,
                 "playlists": observed,
                 "replace_synced": False,
+                "prepend": prepend_only,
             },
         )
         saved_list = list(res.get("playlists") or [])

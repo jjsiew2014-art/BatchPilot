@@ -35,7 +35,7 @@
 | 4 | Multi-channel Management Center | **Partial** | Channels table shows basic profile/auth status; **Missing:** per-channel task counts (scheduled/pending/completed/failed/attention), last successful upload, watch folder assignment, configurable per-channel `upload_concurrency` enforcement. |
 | 5 | Automatic Folder Monitoring | **Not Implemented** | Rust `notify` crate is in `Cargo.toml` with a helper stub (`create_folder_watcher`), but no `watch_folders`/`watched_file_events` tables, no stability detection, no thumbnail matching pipeline, no worker, and no UI page. |
 | 5 | System Notifications | **Not Implemented** | No `notification_preferences`, no Windows/macOS native adapters, no non-blocking notification dispatch, no test sink. |
-| 6 | Installers, Code Signing & Production Packaging | **Not Implemented** | Only dev launch scripts (`launch_yt_batch_studio.bat`/`.command`) exist; no Windows/macOS build scripts, installers, or version manifest. |
+| 6 | Installers, Code Signing & Production Packaging | **Not Implemented** | Only dev launch scripts (`launch_BatchPilot.bat`/`.command`) exist; no Windows/macOS build scripts, installers, or version manifest. |
 
 ---
 

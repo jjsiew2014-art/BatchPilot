@@ -98,6 +98,9 @@ const VIEW_SELECT: &str = "
         sp.status, sp.validation_status, sp.is_manually_modified,
         (SELECT COUNT(*) FROM schedule_conflicts sc WHERE sc.publication_id = sp.id AND sc.is_resolved = 0) AS conflict_count,
         (SELECT COUNT(*) FROM schedule_conflicts sc WHERE sc.publication_id = sp.id AND sc.is_resolved = 0 AND sc.severity = 'BLOCKED') AS blocked_conflict_count,
+        (SELECT ut.id FROM upload_tasks ut WHERE ut.scheduled_publication_id = sp.id ORDER BY ut.created_at DESC LIMIT 1) AS linked_upload_task_id,
+        (SELECT ut.upload_stage FROM upload_tasks ut WHERE ut.scheduled_publication_id = sp.id ORDER BY ut.created_at DESC LIMIT 1) AS linked_upload_stage,
+        (SELECT ut.youtube_video_url FROM upload_tasks ut WHERE ut.scheduled_publication_id = sp.id ORDER BY ut.created_at DESC LIMIT 1) AS youtube_video_url,
         sp.notes, sp.created_at, sp.updated_at
     FROM scheduled_publications sp
     INNER JOIN videos v ON v.id = sp.video_id

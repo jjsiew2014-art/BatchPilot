@@ -8,9 +8,9 @@ from collections.abc import Callable
 from functools import lru_cache
 from pathlib import Path
 
-from PySide6.QtCore import Qt
+from PySide6.QtCore import QEvent, QObject, Qt
 from PySide6.QtGui import QColor, QGuiApplication, QIcon, QPainter, QPalette, QPixmap
-from PySide6.QtWidgets import QAbstractButton, QApplication, QLabel
+from PySide6.QtWidgets import QAbstractButton, QApplication, QDialog, QLabel, QMenu, QWidget
 
 _THEME_MODE: str = "dark"  # "system" | "light" | "dark"
 _EFFECTIVE_THEME: str = "dark"  # "light" | "dark"
@@ -26,25 +26,35 @@ _DARK_TO_LIGHT_HEX: dict[str, str] = {
     # App / outer canvas backgrounds
     "#080A0E": "#0F172A",  # Video stage stays crisp dark
     "#0B0E14": "#111827",  # Video preview placeholder stays sleek studio dark
+    "#0B0E17": "#F4F6FA",
     "#0D0F14": "#F3F5F9",
+    "#0E121D": "#FFFFFF",
+    "#0F131F": "#F8FAFC",
     "#0F1420": "#F3F5F9",
     "#101319": "#F4F6FA",
     "#10131B": "#FFFFFF",
+    "#101420": "#FFFFFF",
     # Sidebar
     "#11141C": "#EAEFF6",
     "#11151C": "#EAEFF6",
     "#11151E": "#EAEFF6",
     # Elevated cards, headers & input surfaces
+    "#111522": "#F8FAFC",
+    "#121624": "#FFFFFF",
     "#13171F": "#FFFFFF",
     "#131722": "#FFFFFF",
     "#131822": "#FFFFFF",
+    "#131828": "#FFFFFF",
     "#141720": "#FFFFFF",
     "#141822": "#FFFFFF",
     "#141922": "#FFFFFF",
+    "#141928": "#F8FAFC",
     "#151923": "#FFFFFF",
     "#151A22": "#FFFFFF",
     "#151B26": "#FFFFFF",
     "#161B23": "#F8FAFC",
+    "#171C2E": "#F8FAFC",
+    "#181E30": "#FFFFFF",
     "#191E25": "#FFFFFF",
     # Subtle groups, alternate rows & table headers
     "#121620": "#FFFFFF",
@@ -66,12 +76,19 @@ _DARK_TO_LIGHT_HEX: dict[str, str] = {
     "#1E2530": "#F3F6FB",
     "#1E2533": "#EEF2F7",
     # Hover / secondary control fills
+    "#1B2032": "#E2E8F0",
+    "#1C2235": "#E2E8F0",
+    "#1C2338": "#EEF2F7",
     "#1E2330": "#EAEFF7",
     "#1E2332": "#EAEFF7",
     "#1E242E": "#EAEFF7",
+    "#1E2438": "#E2E8F0",
+    "#1E243B": "#EEF2FF",
     "#1E2536": "#E8EEF7",
+    "#1E253A": "#E2E8F0",
     "#1F2735": "#E8EEF7",
     "#202736": "#E6ECF5",
+    "#202840": "#EAEFF7",
     "#222936": "#EAEFF7",
     "#222A34": "#E8EEF7",
     "#252D3A": "#E2E8F0",
@@ -81,6 +98,7 @@ _DARK_TO_LIGHT_HEX: dict[str, str] = {
     "#1A2136": "#EEF2FF",
     "#1B2133": "#EEF2FF",
     "#1B2236": "#EEF2FF",
+    "#1D2340": "#EEF2FF",
     "#1D243C": "#EEF2FF",
     "#1E2436": "#E0E7FF",
     "#1F2640": "#E8EEFF",
@@ -89,33 +107,42 @@ _DARK_TO_LIGHT_HEX: dict[str, str] = {
     "#242A4A": "#E0E7FF",
     "#242B49": "#E0E7FF",
     "#252C42": "#E0E7FF",
+    "#252D52": "#E0E7FF",
     "#252E4A": "#E0E7FF",
     "#252E4D": "#E0E7FF",
+    "#28315A": "#DCE4FF",
     "#2B3358": "#DCE4FF",
     "#313E63": "#D4DEFF",
     "#35406B": "#CFD9FF",
     "#36407A": "#C7D2FE",
     "#38446B": "#C7D2FE",
+    "#3A4580": "#A5B4FC",
     "#3E4680": "#C7D2FE",
     # Borders & dividers
     "#222736": "#DDE4EE",
+    "#22293F": "#DCE3EE",
     "#232838": "#DCE3EE",
     "#242C38": "#E2E8F0",
     "#242C3A": "#DCE3EE",
+    "#252D45": "#CBD5E1",
     "#262C3D": "#CBD5E1",
     "#262D40": "#CBD5E1",
+    "#27304A": "#CBD5E1",
     "#283045": "#CBD5E1",
     "#283347": "#CBD5E1",
     "#2A3145": "#CBD5E1",
     "#2A3248": "#CBD5E1",
     "#2A3342": "#DCE3EE",
     "#2A334A": "#CBD5E1",
+    "#2A334D": "#CBD5E1",
+    "#2A334E": "#CBD5E1",
     "#2C3347": "#CBD5E1",
     "#2C3646": "#CBD5E1",
     "#2D3752": "#C7D2FE",
     "#2E3752": "#C7D2FE",
     "#2E3760": "#C7D2FE",
     "#2E3849": "#CBD5E1",
+    "#2F3954": "#CBD5E1",
     "#303A4A": "#CBD5E1",
     "#303B4C": "#CBD5E1",
     "#323B52": "#C7D2FE",
@@ -124,6 +151,7 @@ _DARK_TO_LIGHT_HEX: dict[str, str] = {
     "#3A465C": "#B6C2D4",
     "#3B4666": "#A5B4FC",
     "#3D4763": "#A5B4FC",
+    "#3D496E": "#94A3B8",
     "#3F4966": "#A5B4FC",
     "#415068": "#94A3B8",
     "#465469": "#94A3B8",
@@ -154,10 +182,12 @@ _DARK_TO_LIGHT_HEX: dict[str, str] = {
     "#A1A6FF": "#4338CA",
     "#9DA9FF": "#4338CA",
     "#8D93FF": "#4F46E5",
+    "#818CF8": "#4F46E5",
     "#7C83FF": "#4F46E5",
     "#6F7BF0": "#4F46E5",
     "#6D79E3": "#4F46E5",
     "#686FE8": "#4338CA",
+    "#6366F1": "#4F46E5",
     "#5E6AD2": "#4F46E5",
     "#5860B8": "#4F46E5",
     "#4950A8": "#A5B4FC",
@@ -200,6 +230,31 @@ _DARK_TO_LIGHT_HEX: dict[str, str] = {
     "#F16D75": "#DC2626",
     "#FCA5A5": "#B91C1C",
     "#FFA3A9": "#B91C1C",
+    # Additional dark surfaces, borders & calendar tints
+    "#0F172A": "#F1F5F9",
+    "#131924": "#FFFFFF",
+    "#1D2432": "#F1F5F9",
+    "#262E3D": "#CBD5E1",
+    "#263042": "#CBD5E1",
+    "#2A3241": "#DCE3EE",
+    "#2B3546": "#CBD5E1",
+    "#2D3748": "#CBD5E1",
+    "#424E63": "#94A3B8",
+    "#49506A": "#94A3B8",
+    "#8892B0": "#475569",
+    # Calendar & dialog semantic tints
+    "#152923": "#ECFDF5",
+    "#182336": "#EFF6FF",
+    "#1D222B": "#F1F5F9",
+    "#1E223D": "#EEF2FF",
+    "#282115": "#FFFBEB",
+    "#291A20": "#FEF2F2",
+    "#2A2112": "#FFFBEB",
+    "#78531A": "#FCD34D",
+    "#2F191E": "#FEF2F2",
+    "#6E2832": "#FCA5A5",
+    "#60A5FA": "#2563EB",
+    "#93C5FD": "#1D4ED8",
 }
 
 _LIGHT_QSS_OVERRIDES = """
@@ -207,39 +262,141 @@ _LIGHT_QSS_OVERRIDES = """
    BatchPilot Curated Light Mode Contrast & Polish Overrides
    ============================================================================ */
 
-QPushButton#PrimaryButton {
+QPushButton#PrimaryButton,
+QWidget#DashboardPage QPushButton#PrimaryButton,
+QWidget#QuickUploadPage QPushButton#PrimaryButton,
+QWidget#ChannelManagementPage QPushButton#PrimaryButton,
+QWidget#DescriptionTemplatePage QPushButton#PrimaryButton,
+QWidget#VideoLibraryPage QPushButton#PrimaryButton,
+QWidget#UploadQueuePage QPushButton#PrimaryButton,
+QWidget#PublishingCalendarPage QPushButton#PrimaryButton,
+QWidget#UploadHistoryPage QPushButton#PrimaryButton,
+QWidget#SettingsPage QPushButton#PrimaryButton,
+QDialog#BatchRenameDialog QPushButton#PrimaryButton {
     background-color: #4F46E5;
     border: 1px solid #4338CA;
     color: #FFFFFF;
 }
-QPushButton#PrimaryButton:hover {
+QPushButton#PrimaryButton:hover,
+QWidget#DashboardPage QPushButton#PrimaryButton:hover,
+QWidget#QuickUploadPage QPushButton#PrimaryButton:hover,
+QWidget#ChannelManagementPage QPushButton#PrimaryButton:hover,
+QWidget#DescriptionTemplatePage QPushButton#PrimaryButton:hover,
+QWidget#VideoLibraryPage QPushButton#PrimaryButton:hover,
+QWidget#UploadQueuePage QPushButton#PrimaryButton:hover,
+QWidget#PublishingCalendarPage QPushButton#PrimaryButton:hover,
+QWidget#UploadHistoryPage QPushButton#PrimaryButton:hover,
+QWidget#SettingsPage QPushButton#PrimaryButton:hover,
+QDialog#BatchRenameDialog QPushButton#PrimaryButton:hover {
     background-color: #4338CA;
     border-color: #3730A3;
     color: #FFFFFF;
 }
-QPushButton#PrimaryButton:pressed {
+QPushButton#PrimaryButton:pressed,
+QWidget#DashboardPage QPushButton#PrimaryButton:pressed,
+QWidget#QuickUploadPage QPushButton#PrimaryButton:pressed,
+QWidget#ChannelManagementPage QPushButton#PrimaryButton:pressed,
+QWidget#DescriptionTemplatePage QPushButton#PrimaryButton:pressed,
+QWidget#VideoLibraryPage QPushButton#PrimaryButton:pressed,
+QWidget#UploadQueuePage QPushButton#PrimaryButton:pressed,
+QWidget#PublishingCalendarPage QPushButton#PrimaryButton:pressed,
+QWidget#UploadHistoryPage QPushButton#PrimaryButton:pressed,
+QWidget#SettingsPage QPushButton#PrimaryButton:pressed,
+QDialog#BatchRenameDialog QPushButton#PrimaryButton:pressed {
     background-color: #3730A3;
     color: #FFFFFF;
 }
-QPushButton#PrimaryButton:disabled {
+QPushButton#PrimaryButton:disabled,
+QWidget#DashboardPage QPushButton#PrimaryButton:disabled,
+QWidget#QuickUploadPage QPushButton#PrimaryButton:disabled,
+QWidget#ChannelManagementPage QPushButton#PrimaryButton:disabled,
+QWidget#DescriptionTemplatePage QPushButton#PrimaryButton:disabled,
+QWidget#VideoLibraryPage QPushButton#PrimaryButton:disabled,
+QWidget#UploadQueuePage QPushButton#PrimaryButton:disabled,
+QWidget#PublishingCalendarPage QPushButton#PrimaryButton:disabled,
+QWidget#UploadHistoryPage QPushButton#PrimaryButton:disabled,
+QWidget#SettingsPage QPushButton#PrimaryButton:disabled,
+QDialog#BatchRenameDialog QPushButton#PrimaryButton:disabled {
     background-color: #E2E8F0;
     border-color: #CBD5E1;
     color: #94A3B8;
 }
 
+QPushButton#AccentButton,
+QWidget#DashboardPage QPushButton#AccentButton,
+QWidget#QuickUploadPage QPushButton#AccentButton,
+QWidget#SettingsPage QPushButton#AccentButton {
+    background-color: #4F46E5;
+    border: 1px solid #4338CA;
+    color: #FFFFFF;
+}
+QPushButton#AccentButton:hover,
+QWidget#DashboardPage QPushButton#AccentButton:hover,
+QWidget#QuickUploadPage QPushButton#AccentButton:hover,
+QWidget#SettingsPage QPushButton#AccentButton:hover {
+    background-color: #4338CA;
+    border-color: #3730A3;
+    color: #FFFFFF;
+}
+
 QPushButton#SecondaryButton,
+QWidget#DashboardPage QPushButton#SecondaryButton,
 QWidget#QuickUploadPage QPushButton#SecondaryButton,
-QWidget#SettingsPage QPushButton#SecondaryButton {
+QWidget#ChannelManagementPage QPushButton#SecondaryButton,
+QWidget#DescriptionTemplatePage QPushButton#SecondaryButton,
+QWidget#VideoLibraryPage QPushButton#SecondaryButton,
+QWidget#UploadQueuePage QPushButton#SecondaryButton,
+QWidget#PublishingCalendarPage QPushButton#SecondaryButton,
+QWidget#UploadHistoryPage QPushButton#SecondaryButton,
+QWidget#SettingsPage QPushButton#SecondaryButton,
+QDialog#BatchRenameDialog QPushButton#SecondaryButton {
     background-color: #FFFFFF;
     border: 1px solid #CBD5E1;
     color: #1E293B;
 }
 QPushButton#SecondaryButton:hover,
+QWidget#DashboardPage QPushButton#SecondaryButton:hover,
 QWidget#QuickUploadPage QPushButton#SecondaryButton:hover,
-QWidget#SettingsPage QPushButton#SecondaryButton:hover {
+QWidget#ChannelManagementPage QPushButton#SecondaryButton:hover,
+QWidget#DescriptionTemplatePage QPushButton#SecondaryButton:hover,
+QWidget#VideoLibraryPage QPushButton#SecondaryButton:hover,
+QWidget#UploadQueuePage QPushButton#SecondaryButton:hover,
+QWidget#PublishingCalendarPage QPushButton#SecondaryButton:hover,
+QWidget#UploadHistoryPage QPushButton#SecondaryButton:hover,
+QWidget#SettingsPage QPushButton#SecondaryButton:hover,
+QDialog#BatchRenameDialog QPushButton#SecondaryButton:hover {
     background-color: #F1F5F9;
     border-color: #94A3B8;
     color: #0F172A;
+}
+
+QPushButton#DangerButton,
+QWidget#DashboardPage QPushButton#DangerButton,
+QWidget#QuickUploadPage QPushButton#DangerButton,
+QWidget#ChannelManagementPage QPushButton#DangerButton,
+QWidget#DescriptionTemplatePage QPushButton#DangerButton,
+QWidget#VideoLibraryPage QPushButton#DangerButton,
+QWidget#UploadQueuePage QPushButton#DangerButton,
+QWidget#PublishingCalendarPage QPushButton#DangerButton,
+QWidget#UploadHistoryPage QPushButton#DangerButton,
+QWidget#SettingsPage QPushButton#DangerButton {
+    background-color: #FEF2F2;
+    border: 1px solid #FCA5A5;
+    color: #B91C1C;
+}
+QPushButton#DangerButton:hover,
+QWidget#DashboardPage QPushButton#DangerButton:hover,
+QWidget#QuickUploadPage QPushButton#DangerButton:hover,
+QWidget#ChannelManagementPage QPushButton#DangerButton:hover,
+QWidget#DescriptionTemplatePage QPushButton#DangerButton:hover,
+QWidget#VideoLibraryPage QPushButton#DangerButton:hover,
+QWidget#UploadQueuePage QPushButton#DangerButton:hover,
+QWidget#PublishingCalendarPage QPushButton#DangerButton:hover,
+QWidget#UploadHistoryPage QPushButton#DangerButton:hover,
+QWidget#SettingsPage QPushButton#DangerButton:hover {
+    background-color: #FEE2E2;
+    border-color: #F87171;
+    color: #991B1B;
 }
 
 QPushButton#NavButton {
@@ -256,10 +413,27 @@ QPushButton#NavButton[active="true"] {
 }
 
 QPushButton#ViewSegBtn[active="true"],
+QWidget#PublishingCalendarPage QPushButton#ViewSegBtn[active="true"],
 QWidget#QuickUploadPage QRadioButton#SegmentedOption:checked {
     background-color: #E0E7FF;
     border: 1px solid #6366F1;
     color: #312E81;
+}
+
+QFrame#CalDayCell,
+QWidget#PublishingCalendarPage QFrame#CalDayCell {
+    background-color: #FFFFFF;
+    border: 1px solid #E2E8F0;
+}
+QFrame#CalDayCell[outside="true"],
+QWidget#PublishingCalendarPage QFrame#CalDayCell[outside="true"] {
+    background-color: #F8FAFC;
+    border: 1px solid #E2E8F0;
+}
+QFrame#CalDayCell[today="true"],
+QWidget#PublishingCalendarPage QFrame#CalDayCell[today="true"] {
+    background-color: #EEF2FF;
+    border: 1px solid #6366F1;
 }
 
 QTableWidget, QTableView {
@@ -303,6 +477,154 @@ QWidget#QuickUploadPage QToolButton#DateStepBtn:hover {
 }
 QWidget#QuickUploadPage QToolButton#DateStepBtn:pressed {
     background-color: #C7D2FE;
+}
+
+QWidget#QuickUploadPage QFrame#SettingTileCard[active="true"] {
+    background-color: #EEF2FF;
+    border: 1px solid #4F46E5;
+}
+
+QWidget#QuickUploadPage QPushButton#InspectorTabBtn[active="true"] {
+    background-color: #4F46E5;
+    border: 1px solid #4338CA;
+    color: #FFFFFF;
+}
+
+QWidget#QuickUploadPage QPushButton#TutorialBtn {
+    background-color: #EEF2FF;
+    border: 1px solid #C7D2FE;
+    color: #4338CA;
+}
+
+QWidget#QuickUploadPage QPushButton#TutorialBtn:hover {
+    background-color: #E0E7FF;
+    border-color: #6366F1;
+    color: #312E81;
+}
+
+QWidget#QuickUploadPage QLabel#GridDurationPill {
+    background-color: #0F172A;
+    border: 1px solid #334155;
+    color: #F8FAFC;
+}
+
+QWidget#QuickUploadPage QFrame#MediaGridThumbBox {
+    background-color: #111827;
+    border: 1px solid #CBD5E1;
+}
+
+QWidget#QuickUploadPage QFrame#VideoPlayerFrame {
+    background-color: #F8FAFC;
+    border: 1px solid #CBD5E1;
+}
+
+QWidget#QuickUploadPage QFrame#PlayerTransportBar {
+    background-color: #FFFFFF;
+    border-top: 1px solid #CBD5E1;
+}
+
+QDialog#BatchRenameDialog QLabel#DialogTitle {
+    color: #0F172A;
+}
+
+QDialog#BatchRenameDialog QPushButton#PrimaryButton {
+    background-color: #4F46E5;
+    border: 1px solid #4338CA;
+    color: #FFFFFF;
+}
+
+QDialog#BatchRenameDialog QPushButton#PrimaryButton:hover {
+    background-color: #4338CA;
+}
+
+/* Batch Upload -> Publish Light Mode */
+QWidget#QuickUploadPage QFrame#ProgressCard,
+QWidget#QuickUploadPage QFrame#CurrentUploadCard,
+QWidget#QuickUploadPage QFrame#QueueCard,
+QWidget#QuickUploadPage QFrame#LiveActivityCard,
+QWidget#QuickUploadPage QFrame#PublishSummaryBar {
+    background-color: #FFFFFF;
+    border: 1px solid #E2E8F0;
+    border-radius: 14px;
+}
+
+QWidget#QuickUploadPage QLabel#PublishElapsedLabel {
+    color: #64748B;
+    background: transparent;
+}
+
+QWidget#QuickUploadPage QLabel#PublishHeadline,
+QWidget#QuickUploadPage QLabel#PublishKpiValue {
+    color: #0F172A;
+    background: transparent;
+}
+
+QWidget#QuickUploadPage QFrame#PublishKpiDivider {
+    background-color: #E2E8F0;
+    border: none;
+    max-width: 1px;
+}
+
+QWidget#QuickUploadPage QLabel#CurrentUploadPctLabel {
+    color: #1E293B;
+    background: transparent;
+}
+
+QWidget#QuickUploadPage QPushButton#AccentLinkButton {
+    background: transparent;
+    border: none;
+    color: #4F46E5;
+}
+
+QWidget#QuickUploadPage QPushButton#AccentLinkButton:hover {
+    color: #4338CA;
+}
+
+QWidget#QuickUploadPage QPushButton#QueueUrlLinkButton {
+    background: transparent;
+    border: none;
+    color: #2563EB;
+}
+
+QWidget#QuickUploadPage QPushButton#QueueUrlLinkButton:hover {
+    color: #1D4ED8;
+    text-decoration: underline;
+}
+
+QWidget#QuickUploadPage QTableWidget#LiveProgressTable {
+    background-color: transparent;
+    border: none;
+    gridline-color: transparent;
+    selection-background-color: #EEF2FF;
+    selection-color: #0F172A;
+}
+
+QWidget#QuickUploadPage QTableWidget#LiveProgressTable QHeaderView::section {
+    background-color: transparent;
+    color: #64748B;
+    border: none;
+    border-bottom: 1px solid #E2E8F0;
+}
+
+QWidget#QuickUploadPage QTableWidget#LiveProgressTable::item {
+    border-bottom: 1px solid #EEF2F7;
+}
+
+QWidget#QuickUploadPage QTableWidget#LiveProgressTable::item:hover {
+    background-color: #F8FAFC;
+}
+
+QWidget#QuickUploadPage QProgressBar#BatchUploadProgressBar {
+    background-color: #E2E8F0;
+    border: none;
+    border-radius: 5px;
+    min-height: 10px;
+    max-height: 10px;
+}
+
+QWidget#QuickUploadPage QProgressBar#BatchUploadProgressBar::chunk {
+    background: qlineargradient(x1:0, y1:0, x2:1, y2:0, stop:0 #6366F1, stop:1 #4F46E5);
+    border-radius: 5px;
 }
 """
 
@@ -394,19 +716,21 @@ def _tint_pixmap(src: QPixmap, color_hex: str) -> QPixmap:
     return tinted
 
 
+_TINTED_ICON_CACHE: dict[tuple[int, str], QIcon] = {}
+
+
 def _tint_icon(icon: QIcon, color_hex: str) -> QIcon:
+    cache_key = (int(icon.cacheKey()), color_hex)
+    cached = _TINTED_ICON_CACHE.get(cache_key)
+    if cached is not None:
+        return cached
     out = QIcon()
-    avail = icon.availableSizes() or [QIcon().actualSize]
     sizes = [s for s in icon.availableSizes() if not s.isEmpty()]
-    if not sizes:
-        pm = icon.pixmap(16, 16)
-        if not pm.isNull():
-            out.addPixmap(_tint_pixmap(pm, color_hex))
-        return out
-    for sz in sizes:
-        pm = icon.pixmap(sz)
-        if not pm.isNull():
-            out.addPixmap(_tint_pixmap(pm, color_hex))
+    target_sz = sizes[0] if sizes else None
+    pm = icon.pixmap(target_sz) if target_sz is not None else icon.pixmap(16, 16)
+    if not pm.isNull():
+        out.addPixmap(_tint_pixmap(pm, color_hex))
+    _TINTED_ICON_CACHE[cache_key] = out
     return out
 
 
@@ -427,10 +751,12 @@ def _apply_app_palette(app: QApplication, effective: str) -> None:
         pal.setColor(QPalette.ColorRole.Dark, QColor("#94A3B8"))
         pal.setColor(QPalette.ColorRole.Highlight, QColor("#E0E7FF"))
         pal.setColor(QPalette.ColorRole.HighlightedText, QColor("#1E1B4B"))
+        pal.setColor(QPalette.ColorRole.ToolTipBase, QColor("#0F172A"))
+        pal.setColor(QPalette.ColorRole.ToolTipText, QColor("#F8FAFC"))
         if hasattr(QPalette.ColorRole, "Accent"):
             pal.setColor(QPalette.ColorRole.Accent, QColor("#4F46E5"))
     else:
-        pal.setColor(QPalette.ColorRole.Window, QColor("#0D0F14"))
+        pal.setColor(QPalette.ColorRole.Window, QColor("#0B0E17"))
         pal.setColor(QPalette.ColorRole.WindowText, QColor("#E6E8EF"))
         pal.setColor(QPalette.ColorRole.Base, QColor("#10131B"))
         pal.setColor(QPalette.ColorRole.AlternateBase, QColor("#151A25"))
@@ -443,79 +769,214 @@ def _apply_app_palette(app: QApplication, effective: str) -> None:
         pal.setColor(QPalette.ColorRole.Dark, QColor("#0B0E14"))
         pal.setColor(QPalette.ColorRole.Highlight, QColor("#252E4A"))
         pal.setColor(QPalette.ColorRole.HighlightedText, QColor("#FFFFFF"))
+        pal.setColor(QPalette.ColorRole.ToolTipBase, QColor("#121624"))
+        pal.setColor(QPalette.ColorRole.ToolTipText, QColor("#E6E8EF"))
         if hasattr(QPalette.ColorRole, "Accent"):
             pal.setColor(QPalette.ColorRole.Accent, QColor("#7C83FF"))
     app.setPalette(pal)
 
 
+_PAGE_QSS_RE = re.compile(r"QWidget#([A-Za-z0-9_]+Page)\b")
+_QSS_BLOCK_RE = re.compile(r"([^{}]+)\{([^{}]*)\}")
+
+
+@lru_cache(maxsize=2)
+def _get_split_stylesheets(effective: str) -> tuple[str, dict[str, str]]:
+    """Split full QSS into (global_qss, per_page_qss) so hidden pages don't slow down app.setStyleSheet."""
+    full_qss = build_light_stylesheet() if effective == "light" else load_dark_stylesheet()
+    stripped = re.sub(r"/\*.*?\*/", "", full_qss, flags=re.S)
+    global_blocks: list[str] = []
+    page_blocks: dict[str, list[str]] = {}
+    for sel, body in _QSS_BLOCK_RE.findall(stripped):
+        sel_clean = sel.strip()
+        if not sel_clean:
+            continue
+        parts = [p.strip() for p in sel_clean.split(",") if p.strip()]
+        if not parts:
+            continue
+        rem_global: list[str] = []
+        for part in parts:
+            m = _PAGE_QSS_RE.match(part)
+            if m:
+                page_blocks.setdefault(m.group(1), []).append(f"{part} {{{body}}}")
+            else:
+                rem_global.append(part)
+        if rem_global:
+            global_blocks.append(f"{', '.join(rem_global)} {{{body}}}")
+    return "\n".join(global_blocks), {k: "\n".join(v) for k, v in page_blocks.items()}
+
+
+class _PageThemeFilter(QObject):
+    """Applies a page's scoped QSS + subtree widget sync lazily on Show after a theme change."""
+
+    def eventFilter(self, watched: QObject, event: QEvent) -> bool:  # noqa: N802
+        if event.type() == QEvent.Type.Show and isinstance(watched, QWidget):
+            if watched.property("_ytbs_applied_page_theme") != _EFFECTIVE_THEME:
+                _apply_page_theme(watched, _EFFECTIVE_THEME)
+        return False
+
+
+class _PopupThemeFilter(QObject):
+    """Applies global QSS + widget sync lazily to newly shown QDialog / QMenu popups."""
+
+    def eventFilter(self, watched: QObject, event: QEvent) -> bool:  # noqa: N802
+        if event.type() == QEvent.Type.Show and isinstance(watched, (QDialog, QMenu)):
+            if watched.property("_ytbs_applied_popup_theme") != _EFFECTIVE_THEME:
+                global_qss, _ = _get_split_stylesheets(_EFFECTIVE_THEME)
+                if watched.styleSheet() != global_qss:
+                    watched.setStyleSheet(global_qss)
+                _sync_subtree(watched, _EFFECTIVE_THEME)
+                watched.setProperty("_ytbs_applied_popup_theme", _EFFECTIVE_THEME)
+        return False
+
+
+_PAGE_THEME_FILTER: _PageThemeFilter | None = None
+_POPUP_THEME_FILTER: _PopupThemeFilter | None = None
+
+
+def _apply_page_theme(page: QWidget, effective: str) -> None:
+    global_qss, page_map = _get_split_stylesheets(effective)
+    page_qss = page_map.get(page.objectName(), "")
+    combined = f"{global_qss}\n{page_qss}" if page_qss else global_qss
+    if page.styleSheet() != combined:
+        page.setStyleSheet(combined)
+    _sync_subtree(page, effective)
+    if hasattr(page, "refresh_theme"):
+        try:
+            page.refresh_theme()
+        except Exception:
+            pass
+    page.setProperty("_ytbs_applied_page_theme", effective)
+
+
+def _ensure_page_theme(page: QWidget, effective: str, *, force_if_visible: bool = True) -> None:
+    global _PAGE_THEME_FILTER
+    if _PAGE_THEME_FILTER is None:
+        _PAGE_THEME_FILTER = _PageThemeFilter(QApplication.instance())
+    if not page.property("_ytbs_page_filter_installed"):
+        page.installEventFilter(_PAGE_THEME_FILTER)
+        page.setProperty("_ytbs_page_filter_installed", True)
+    if force_if_visible and page.isVisible():
+        if page.property("_ytbs_applied_page_theme") != effective:
+            _apply_page_theme(page, effective)
+
+
+def _sync_single_widget(w: QWidget, light: bool) -> None:
+    if w.property("_ytbs_self_themed"):
+        return
+
+    inline = w.styleSheet()
+    orig_prop = w.property("_ytbs_dark_qss")
+    if inline and orig_prop is None:
+        w.setProperty("_ytbs_dark_qss", inline)
+        orig_prop = inline
+    if isinstance(orig_prop, str) and orig_prop:
+        if light:
+            target_qss = w.property("_ytbs_light_qss")
+            if not isinstance(target_qss, str) or not target_qss:
+                target_qss = transform_inline_qss_for_light(orig_prop)
+                w.setProperty("_ytbs_light_qss", target_qss)
+        else:
+            target_qss = orig_prop
+        if inline != target_qss:
+            w.setStyleSheet(target_qss)
+
+    if isinstance(w, QAbstractButton):
+        obj = w.objectName()
+        if obj not in (
+            "PrimaryButton",
+            "AccentButton",
+            "NavButton",
+            "StepNodeBtn",
+            "InspectorTabBtn",
+        ):
+            ic = w.icon()
+            if not ic.isNull():
+                orig_ic = w.property("_ytbs_dark_icon")
+                if orig_ic is None:
+                    w.setProperty("_ytbs_dark_icon", ic)
+                    orig_ic = ic
+                if isinstance(orig_ic, QIcon) and not orig_ic.isNull():
+                    if light:
+                        light_ic = w.property("_ytbs_light_icon")
+                        if not isinstance(light_ic, QIcon) or light_ic.isNull():
+                            tint = "#475569"
+                            if obj == "TutorialBtn":
+                                tint = "#4338CA"
+                            elif obj in ("DangerButton", "DangerGhostButton"):
+                                tint = "#DC2626"
+                            light_ic = _tint_icon(orig_ic, tint)
+                            w.setProperty("_ytbs_light_icon", light_ic)
+                        w.setIcon(light_ic)
+                    else:
+                        w.setIcon(orig_ic)
+
+    if isinstance(w, QLabel) and w.objectName() == "PageTitleIcon":
+        pm = w.pixmap()
+        if pm is not None and not pm.isNull():
+            orig_pm = w.property("_ytbs_dark_pm")
+            if orig_pm is None:
+                w.setProperty("_ytbs_dark_pm", pm)
+                orig_pm = pm
+            if isinstance(orig_pm, QPixmap) and not orig_pm.isNull():
+                if light:
+                    light_pm = w.property("_ytbs_light_pm")
+                    if not isinstance(light_pm, QPixmap) or light_pm.isNull():
+                        light_pm = _tint_pixmap(orig_pm, "#4F46E5")
+                        w.setProperty("_ytbs_light_pm", light_pm)
+                    w.setPixmap(light_pm)
+                else:
+                    w.setPixmap(orig_pm)
+
+
+def _sync_subtree(root: QWidget, effective: str) -> None:
+    light = effective == "light"
+    stack: list[QWidget] = [root]
+    while stack:
+        cur = stack.pop()
+        for child in cur.children():
+            if not isinstance(child, QWidget):
+                continue
+            try:
+                if child.property("_ytbs_self_themed"):
+                    continue
+                if hasattr(child, "refresh_theme"):
+                    try:
+                        child.refresh_theme()
+                    except Exception:
+                        pass
+                    continue
+                _sync_single_widget(child, light)
+                stack.append(child)
+            except RuntimeError:
+                continue
+
+
 def _sync_widgets_for_theme(app: QApplication, effective: str) -> None:
     light = effective == "light"
+    global_qss, _ = _get_split_stylesheets(effective)
 
-    for w in list(app.allWidgets()):
+    for tw in list(app.topLevelWidgets()):
         try:
-            if hasattr(w, "refresh_theme"):
-                try:
-                    w.refresh_theme()
-                    continue
-                except Exception:
-                    pass
+            if isinstance(tw, (QDialog, QMenu)):
+                if tw.isVisible():
+                    if tw.styleSheet() != global_qss:
+                        tw.setStyleSheet(global_qss)
+                    _sync_subtree(tw, effective)
+                    tw.setProperty("_ytbs_applied_popup_theme", effective)
+                continue
 
-            inline = w.styleSheet()
-            orig_prop = w.property("_ytbs_dark_qss")
-            if inline and orig_prop is None:
-                w.setProperty("_ytbs_dark_qss", inline)
-                orig_prop = inline
-            if isinstance(orig_prop, str) and orig_prop:
-                if light:
-                    target_qss = w.property("_ytbs_light_qss")
-                    if not isinstance(target_qss, str) or not target_qss:
-                        target_qss = transform_inline_qss_for_light(orig_prop)
-                        w.setProperty("_ytbs_light_qss", target_qss)
-                else:
-                    target_qss = orig_prop
-                if inline != target_qss:
-                    w.setStyleSheet(target_qss)
+            # MainWindow or other top-level shell: update Sidebar & visible Page only
+            for sb in tw.findChildren(QWidget, "Sidebar"):
+                if sb.styleSheet() != global_qss:
+                    sb.setStyleSheet(global_qss)
+                _sync_subtree(sb, effective)
+                sb.setProperty("_ytbs_applied_sidebar_theme", effective)
 
-            if isinstance(w, QAbstractButton):
-                obj = w.objectName()
-                if obj not in ("PrimaryButton", "NavButton"):
-                    ic = w.icon()
-                    if not ic.isNull():
-                        orig_ic = w.property("_ytbs_dark_icon")
-                        if orig_ic is None:
-                            w.setProperty("_ytbs_dark_icon", ic)
-                            orig_ic = ic
-                        if isinstance(orig_ic, QIcon) and not orig_ic.isNull():
-                            if light:
-                                light_ic = w.property("_ytbs_light_icon")
-                                if not isinstance(light_ic, QIcon) or light_ic.isNull():
-                                    tint = "#475569"
-                                    if obj == "AccentButton":
-                                        tint = "#4F46E5"
-                                    elif obj in ("DangerButton", "DangerGhostButton"):
-                                        tint = "#DC2626"
-                                    light_ic = _tint_icon(orig_ic, tint)
-                                    w.setProperty("_ytbs_light_icon", light_ic)
-                                w.setIcon(light_ic)
-                            else:
-                                w.setIcon(orig_ic)
-
-            if isinstance(w, QLabel) and w.objectName() == "PageTitleIcon":
-                pm = w.pixmap()
-                if pm is not None and not pm.isNull():
-                    orig_pm = w.property("_ytbs_dark_pm")
-                    if orig_pm is None:
-                        w.setProperty("_ytbs_dark_pm", pm)
-                        orig_pm = pm
-                    if isinstance(orig_pm, QPixmap) and not orig_pm.isNull():
-                        if light:
-                            light_pm = w.property("_ytbs_light_pm")
-                            if not isinstance(light_pm, QPixmap) or light_pm.isNull():
-                                light_pm = _tint_pixmap(orig_pm, "#4F46E5")
-                                w.setProperty("_ytbs_light_pm", light_pm)
-                            w.setPixmap(light_pm)
-                        else:
-                            w.setPixmap(orig_pm)
+            for child in tw.findChildren(QWidget):
+                obj_name = child.objectName()
+                if obj_name.endswith("Page"):
+                    _ensure_page_theme(child, effective, force_if_visible=True)
         except RuntimeError:
             continue
 
@@ -527,7 +988,7 @@ def _on_system_color_scheme_changed(*_args: object) -> None:
 
 def apply_theme(mode: str | None = None, app: QApplication | None = None) -> str:
     """Apply `"system" | "light" | "dark"` across the entire QApplication."""
-    global _THEME_MODE, _EFFECTIVE_THEME, _HAS_APPLIED_THEME, _OS_SIGNAL_CONNECTED, _APPLYING_GUARD
+    global _THEME_MODE, _EFFECTIVE_THEME, _HAS_APPLIED_THEME, _OS_SIGNAL_CONNECTED, _APPLYING_GUARD, _POPUP_THEME_FILTER
 
     clean_mode = str(mode or _THEME_MODE or "dark").strip().lower()
     if clean_mode not in ("system", "light", "dark"):
@@ -543,8 +1004,6 @@ def apply_theme(mode: str | None = None, app: QApplication | None = None) -> str
                 if not _OS_SIGNAL_CONNECTED:
                     hints.colorSchemeChanged.connect(_on_system_color_scheme_changed)
                     _OS_SIGNAL_CONNECTED = True
-                if clean_mode == "system" and hasattr(hints, "unsetColorScheme"):
-                    hints.unsetColorScheme()
             except Exception:
                 pass
 
@@ -552,14 +1011,20 @@ def apply_theme(mode: str | None = None, app: QApplication | None = None) -> str
         if _HAS_APPLIED_THEME and next_effective == _EFFECTIVE_THEME:
             _THEME_MODE = clean_mode
             if qt_app is not None:
-                try:
-                    hints = qt_app.styleHints()
-                    if clean_mode != "system" and hasattr(hints, "setColorScheme"):
-                        hints.setColorScheme(
-                            Qt.ColorScheme.Light if next_effective == "light" else Qt.ColorScheme.Dark
-                        )
-                except Exception:
-                    pass
+                global_qss, _ = _get_split_stylesheets(next_effective)
+                for tw in list(qt_app.topLevelWidgets()):
+                    try:
+                        for sb in tw.findChildren(QWidget, "Sidebar"):
+                            if sb.property("_ytbs_applied_sidebar_theme") != next_effective:
+                                if sb.styleSheet() != global_qss:
+                                    sb.setStyleSheet(global_qss)
+                                _sync_subtree(sb, next_effective)
+                                sb.setProperty("_ytbs_applied_sidebar_theme", next_effective)
+                        for child in tw.findChildren(QWidget):
+                            if child.objectName().endswith("Page"):
+                                _ensure_page_theme(child, next_effective, force_if_visible=True)
+                    except RuntimeError:
+                        continue
             return _EFFECTIVE_THEME
 
         _THEME_MODE = clean_mode
@@ -574,21 +1039,22 @@ def apply_theme(mode: str | None = None, app: QApplication | None = None) -> str
                 except RuntimeError:
                     pass
 
-            try:
-                hints = qt_app.styleHints()
-                if clean_mode != "system" and hasattr(hints, "setColorScheme"):
-                    hints.setColorScheme(
-                        Qt.ColorScheme.Light if _EFFECTIVE_THEME == "light" else Qt.ColorScheme.Dark
-                    )
-            except Exception:
-                pass
+            global _POPUP_THEME_FILTER
+            if _POPUP_THEME_FILTER is None:
+                _POPUP_THEME_FILTER = _PopupThemeFilter(qt_app)
+                qt_app.installEventFilter(_POPUP_THEME_FILTER)
 
             _apply_app_palette(qt_app, _EFFECTIVE_THEME)
-            qss = build_light_stylesheet() if _EFFECTIVE_THEME == "light" else load_dark_stylesheet()
-            if qss and qt_app.styleSheet() != qss:
-                qt_app.setStyleSheet(qss)
+            if qt_app.styleSheet():
+                qt_app.setStyleSheet("")
             _sync_widgets_for_theme(qt_app, _EFFECTIVE_THEME)
             _HAS_APPLIED_THEME = True
+
+        for cb in list(_LISTENERS):
+            try:
+                cb(_EFFECTIVE_THEME)
+            except Exception:
+                pass
     finally:
         for tw in frozen_windows:
             try:
@@ -597,11 +1063,5 @@ def apply_theme(mode: str | None = None, app: QApplication | None = None) -> str
             except RuntimeError:
                 pass
         _APPLYING_GUARD = False
-
-    for cb in list(_LISTENERS):
-        try:
-            cb(_EFFECTIVE_THEME)
-        except Exception:
-            pass
 
     return _EFFECTIVE_THEME

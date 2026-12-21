@@ -2,36 +2,39 @@
 
 from __future__ import annotations
 
-from PySide6.QtCore import QPoint, QRect, QRectF, QSize, Qt
-from PySide6.QtGui import QColor, QIcon, QPainter, QPainterPath, QPen, QPixmap
+from PySide6.QtCore import QPoint, QRect, QRectF, QSize, Qt, Signal
+from PySide6.QtGui import QColor, QIcon, QLinearGradient, QPainter, QPainterPath, QPen, QPixmap
 
 from ui.i18n import tr
 from ui.styles.theme_manager import is_light_theme
 from PySide6.QtWidgets import (
+    QCheckBox,
     QFrame,
     QHBoxLayout,
     QLabel,
     QLayout,
     QLayoutItem,
     QPushButton,
+    QScrollArea,
     QSizePolicy,
+    QStackedWidget,
     QVBoxLayout,
     QWidget,
 )
 
 
 QU_TOKENS: dict[str, str] = {
-    "app_bg": "#101319",
-    "header_bg": "#151A22",
-    "surface": "#191E25",
-    "subtle": "#1E2530",
-    "elevated": "#222A34",
-    "hover": "#293341",
-    "divider": "#343E4D",
-    "border": "#2A3342",
-    "primary": "#7C83FF",
-    "primary_hover": "#8D93FF",
-    "primary_pressed": "#686FE8",
+    "app_bg": "#0B0E17",
+    "header_bg": "#101420",
+    "surface": "#121624",
+    "subtle": "#171C2E",
+    "elevated": "#181E30",
+    "hover": "#202840",
+    "divider": "#252D45",
+    "border": "#22293F",
+    "primary": "#6366F1",
+    "primary_hover": "#7C83FF",
+    "primary_pressed": "#4F46E5",
     "success": "#38C998",
     "warning": "#F0AD55",
     "error": "#F16D75",
@@ -53,6 +56,23 @@ def format_file_size(num_bytes: int) -> str:
     if size < 1024.0 * 1024.0 * 1024.0:
         return f"{size / (1024.0 * 1024.0):.1f} MB"
     return f"{size / (1024.0 * 1024.0 * 1024.0):.2f} GB"
+
+
+def format_duration(seconds: float | int | None) -> str:
+    """Format duration seconds into MM:SS or H:MM:SS, returning '—' when unavailable."""
+    if seconds is None:
+        return "—"
+    try:
+        total = int(round(float(seconds)))
+    except (TypeError, ValueError):
+        return "—"
+    if total < 0:
+        return "—"
+    hrs, rem = divmod(total, 3600)
+    mins, secs = divmod(rem, 60)
+    if hrs > 0:
+        return f"{hrs:d}:{mins:02d}:{secs:02d}"
+    return f"{mins:02d}:{secs:02d}"
 
 
 def make_icon(name: str, color: str = "#CBD5E1", size: int = 15) -> QIcon:
@@ -381,9 +401,215 @@ def make_icon(name: str, color: str = "#CBD5E1", size: int = 15) -> QIcon:
         painter.drawEllipse(QRectF(4.4 * p, 3.0 * p, 2.8 * p, 2.8 * p))
         painter.drawEllipse(QRectF(9.0 * p, 6.6 * p, 2.8 * p, 2.8 * p))
         painter.drawEllipse(QRectF(5.2 * p, 10.2 * p, 2.8 * p, 2.8 * p))
+    elif name == "grid":
+        painter.drawRoundedRect(QRectF(2.4 * p, 2.4 * p, 4.6 * p, 4.6 * p), 1.0 * p, 1.0 * p)
+        painter.drawRoundedRect(QRectF(9.0 * p, 2.4 * p, 4.6 * p, 4.6 * p), 1.0 * p, 1.0 * p)
+        painter.drawRoundedRect(QRectF(2.4 * p, 9.0 * p, 4.6 * p, 4.6 * p), 1.0 * p, 1.0 * p)
+        painter.drawRoundedRect(QRectF(9.0 * p, 9.0 * p, 4.6 * p, 4.6 * p), 1.0 * p, 1.0 * p)
+    elif name == "list":
+        for y in (4.2, 8.0, 11.8):
+            painter.drawLine(QPoint(int(2.8 * p), int(y * p)), QPoint(int(13.2 * p), int(y * p)))
+    elif name == "filter":
+        path = QPainterPath()
+        path.moveTo(2.4 * p, 3.4 * p)
+        path.lineTo(13.6 * p, 3.4 * p)
+        path.lineTo(9.4 * p, 8.2 * p)
+        path.lineTo(9.4 * p, 12.6 * p)
+        path.lineTo(6.6 * p, 11.4 * p)
+        path.lineTo(6.6 * p, 8.2 * p)
+        path.closeSubpath()
+        painter.drawPath(path)
+    elif name == "sort":
+        painter.drawLine(QPoint(int(5.2 * p), int(3.0 * p)), QPoint(int(5.2 * p), int(13.0 * p)))
+        painter.drawLine(QPoint(int(3.0 * p), int(5.2 * p)), QPoint(int(5.2 * p), int(3.0 * p)))
+        painter.drawLine(QPoint(int(7.4 * p), int(5.2 * p)), QPoint(int(5.2 * p), int(3.0 * p)))
+        painter.drawLine(QPoint(int(10.8 * p), int(3.0 * p)), QPoint(int(10.8 * p), int(13.0 * p)))
+        painter.drawLine(QPoint(int(8.6 * p), int(10.8 * p)), QPoint(int(10.8 * p), int(13.0 * p)))
+        painter.drawLine(QPoint(int(13.0 * p), int(10.8 * p)), QPoint(int(10.8 * p), int(13.0 * p)))
+    elif name == "more_vert":
+        painter.setBrush(QColor(color))
+        for y in (3.8, 8.0, 12.2):
+            painter.drawEllipse(QRectF(7.1 * p, (y - 0.9) * p, 1.8 * p, 1.8 * p))
+    elif name == "help":
+        painter.drawEllipse(QRectF(2.2 * p, 2.2 * p, 11.6 * p, 11.6 * p))
+        path = QPainterPath()
+        path.moveTo(6.0 * p, 6.2 * p)
+        path.cubicTo(6.0 * p, 4.4 * p, 10.0 * p, 4.4 * p, 10.0 * p, 6.4 * p)
+        path.cubicTo(10.0 * p, 7.8 * p, 8.0 * p, 7.8 * p, 8.0 * p, 9.4 * p)
+        painter.drawPath(path)
+        painter.setBrush(QColor(color))
+        painter.drawEllipse(QRectF(7.3 * p, 11.0 * p, 1.4 * p, 1.4 * p))
+    elif name == "lock":
+        painter.drawRoundedRect(QRectF(3.4 * p, 7.2 * p, 9.2 * p, 6.2 * p), 1.6 * p, 1.6 * p)
+        path = QPainterPath()
+        path.moveTo(5.2 * p, 7.2 * p)
+        path.lineTo(5.2 * p, 5.2 * p)
+        path.cubicTo(5.2 * p, 3.0 * p, 10.8 * p, 3.0 * p, 10.8 * p, 5.2 * p)
+        path.lineTo(10.8 * p, 7.2 * p)
+        painter.drawPath(path)
+    elif name == "link":
+        painter.drawRoundedRect(QRectF(2.2 * p, 6.0 * p, 6.0 * p, 4.0 * p), 2.0 * p, 2.0 * p)
+        painter.drawRoundedRect(QRectF(7.8 * p, 6.0 * p, 6.0 * p, 4.0 * p), 2.0 * p, 2.0 * p)
+    elif name == "globe":
+        painter.drawEllipse(QRectF(2.4 * p, 2.4 * p, 11.2 * p, 11.2 * p))
+        painter.drawEllipse(QRectF(5.2 * p, 2.4 * p, 5.6 * p, 11.2 * p))
+        painter.drawLine(QPoint(int(2.6 * p), int(8.0 * p)), QPoint(int(13.4 * p), int(8.0 * p)))
+    elif name == "clock":
+        painter.drawEllipse(QRectF(2.4 * p, 2.4 * p, 11.2 * p, 11.2 * p))
+        painter.drawLine(QPoint(int(8.0 * p), int(4.6 * p)), QPoint(int(8.0 * p), int(8.2 * p)))
+        painter.drawLine(QPoint(int(8.0 * p), int(8.2 * p)), QPoint(int(10.6 * p), int(9.8 * p)))
+    elif name == "check":
+        path = QPainterPath()
+        path.moveTo(3.4 * p, 8.4 * p)
+        path.lineTo(6.6 * p, 11.6 * p)
+        path.lineTo(12.6 * p, 4.6 * p)
+        painter.drawPath(path)
+    elif name == "sparkles":
+        path = QPainterPath()
+        path.moveTo(8.0 * p, 2.0 * p)
+        path.lineTo(9.4 * p, 6.6 * p)
+        path.lineTo(14.0 * p, 8.0 * p)
+        path.lineTo(9.4 * p, 9.4 * p)
+        path.lineTo(8.0 * p, 14.0 * p)
+        path.lineTo(6.6 * p, 9.4 * p)
+        path.lineTo(2.0 * p, 8.0 * p)
+        path.lineTo(6.6 * p, 6.6 * p)
+        path.closeSubpath()
+        painter.drawPath(path)
+    elif name == "rocket":
+        path = QPainterPath()
+        path.moveTo(8.0 * p, 2.2 * p)
+        path.cubicTo(11.4 * p, 4.2 * p, 12.2 * p, 8.0 * p, 10.2 * p, 11.0 * p)
+        path.lineTo(5.8 * p, 11.0 * p)
+        path.cubicTo(3.8 * p, 8.0 * p, 4.6 * p, 4.2 * p, 8.0 * p, 2.2 * p)
+        painter.drawPath(path)
+        painter.drawLine(QPoint(int(6.4 * p), int(12.8 * p)), QPoint(int(9.6 * p), int(12.8 * p)))
+    elif name == "playlist":
+        painter.drawLine(QPoint(int(2.6 * p), int(4.4 * p)), QPoint(int(11.0 * p), int(4.4 * p)))
+        painter.drawLine(QPoint(int(2.6 * p), int(8.0 * p)), QPoint(int(11.0 * p), int(8.0 * p)))
+        painter.drawLine(QPoint(int(2.6 * p), int(11.6 * p)), QPoint(int(7.8 * p), int(11.6 * p)))
+        painter.drawLine(QPoint(int(11.6 * p), int(9.4 * p)), QPoint(int(11.6 * p), int(13.4 * p)))
+        painter.drawLine(QPoint(int(9.6 * p), int(11.4 * p)), QPoint(int(13.6 * p), int(11.4 * p)))
+    elif name == "tag":
+        path = QPainterPath()
+        path.moveTo(3.0 * p, 3.0 * p)
+        path.lineTo(8.2 * p, 3.0 * p)
+        path.lineTo(13.2 * p, 8.0 * p)
+        path.lineTo(8.0 * p, 13.2 * p)
+        path.lineTo(3.0 * p, 8.2 * p)
+        path.closeSubpath()
+        painter.drawPath(path)
+        painter.setBrush(QColor(color))
+        painter.drawEllipse(QRectF(5.0 * p, 5.0 * p, 1.4 * p, 1.4 * p))
+    elif name == "users":
+        painter.drawEllipse(QRectF(4.0 * p, 3.2 * p, 4.2 * p, 4.2 * p))
+        path = QPainterPath()
+        path.moveTo(2.4 * p, 13.0 * p)
+        path.cubicTo(2.4 * p, 10.0 * p, 9.8 * p, 10.0 * p, 9.8 * p, 13.0 * p)
+        painter.drawPath(path)
+        painter.drawEllipse(QRectF(9.4 * p, 4.2 * p, 3.2 * p, 3.2 * p))
+    elif name == "sliders":
+        painter.drawLine(QPoint(int(2.6 * p), int(4.4 * p)), QPoint(int(13.4 * p), int(4.4 * p)))
+        painter.drawLine(QPoint(int(2.6 * p), int(8.0 * p)), QPoint(int(13.4 * p), int(8.0 * p)))
+        painter.drawLine(QPoint(int(2.6 * p), int(11.6 * p)), QPoint(int(13.4 * p), int(11.6 * p)))
+        painter.setBrush(QColor(color))
+        painter.drawEllipse(QRectF(4.6 * p, 3.3 * p, 2.2 * p, 2.2 * p))
+        painter.drawEllipse(QRectF(9.2 * p, 6.9 * p, 2.2 * p, 2.2 * p))
+        painter.drawEllipse(QRectF(5.4 * p, 10.5 * p, 2.2 * p, 2.2 * p))
+    elif name == "waveform":
+        painter.setPen(Qt.PenStyle.NoPen)
+        painter.setBrush(QColor(color))
+        bars = [(2.2, 6.2, 3.6), (5.0, 4.0, 8.0), (7.8, 2.2, 11.6), (10.6, 4.8, 6.4), (13.4, 6.2, 3.6)]
+        for bx, by, bh in bars:
+            painter.drawRoundedRect(QRectF(bx * p, by * p, 1.5 * p, bh * p), 0.75 * p, 0.75 * p)
+    elif name == "check_circle_filled":
+        painter.setPen(Qt.PenStyle.NoPen)
+        painter.setBrush(QColor(color))
+        painter.drawEllipse(QRectF(1.6 * p, 1.6 * p, 12.8 * p, 12.8 * p))
+        wpen = QPen(QColor("#FFFFFF"), 1.8 * p)
+        wpen.setCapStyle(Qt.PenCapStyle.RoundCap)
+        wpen.setJoinStyle(Qt.PenJoinStyle.RoundJoin)
+        painter.setPen(wpen)
+        painter.setBrush(Qt.BrushStyle.NoBrush)
+        path = QPainterPath()
+        path.moveTo(4.7 * p, 8.2 * p)
+        path.lineTo(7.1 * p, 10.5 * p)
+        path.lineTo(11.4 * p, 5.6 * p)
+        painter.drawPath(path)
+    elif name == "clock_filled":
+        painter.setPen(Qt.PenStyle.NoPen)
+        painter.setBrush(QColor(color))
+        painter.drawEllipse(QRectF(1.6 * p, 1.6 * p, 12.8 * p, 12.8 * p))
+        cpen = QPen(QColor("#0F1422"), 1.55 * p)
+        cpen.setCapStyle(Qt.PenCapStyle.RoundCap)
+        painter.setPen(cpen)
+        painter.drawLine(QPoint(int(8.0 * p), int(4.4 * p)), QPoint(int(8.0 * p), int(8.2 * p)))
+        painter.drawLine(QPoint(int(8.0 * p), int(8.2 * p)), QPoint(int(10.6 * p), int(9.8 * p)))
+    elif name == "alert_circle_filled":
+        painter.setPen(Qt.PenStyle.NoPen)
+        painter.setBrush(QColor(color))
+        painter.drawEllipse(QRectF(1.6 * p, 1.6 * p, 12.8 * p, 12.8 * p))
+        epen = QPen(QColor("#0F1422"), 1.8 * p)
+        epen.setCapStyle(Qt.PenCapStyle.RoundCap)
+        painter.setPen(epen)
+        painter.drawLine(QPoint(int(8.0 * p), int(4.6 * p)), QPoint(int(8.0 * p), int(8.8 * p)))
+        painter.setPen(Qt.PenStyle.NoPen)
+        painter.setBrush(QColor("#0F1422"))
+        painter.drawEllipse(QRectF(7.1 * p, 10.4 * p, 1.8 * p, 1.8 * p))
+    elif name == "upload_circle_filled":
+        painter.setPen(Qt.PenStyle.NoPen)
+        painter.setBrush(QColor(color))
+        painter.drawEllipse(QRectF(1.6 * p, 1.6 * p, 12.8 * p, 12.8 * p))
+        upen = QPen(QColor("#FFFFFF"), 1.7 * p)
+        upen.setCapStyle(Qt.PenCapStyle.RoundCap)
+        upen.setJoinStyle(Qt.PenJoinStyle.RoundJoin)
+        painter.setPen(upen)
+        painter.drawLine(QPoint(int(8.0 * p), int(10.8 * p)), QPoint(int(8.0 * p), int(5.0 * p)))
+        painter.drawLine(QPoint(int(5.4 * p), int(7.4 * p)), QPoint(int(8.0 * p), int(4.8 * p)))
+        painter.drawLine(QPoint(int(10.6 * p), int(7.4 * p)), QPoint(int(8.0 * p), int(4.8 * p)))
+    elif name == "play_total":
+        tri = QPainterPath()
+        tri.moveTo(4.0 * p, 3.0 * p)
+        tri.lineTo(13.2 * p, 8.0 * p)
+        tri.lineTo(4.0 * p, 13.0 * p)
+        tri.closeSubpath()
+        painter.drawPath(tri)
+        painter.drawLine(QPoint(int(3.6 * p), int(8.0 * p)), QPoint(int(9.2 * p), int(8.0 * p)))
 
     painter.end()
     return QIcon(px)
+
+
+def make_rounded_pixmap(
+    src: QPixmap,
+    width: int,
+    height: int,
+    radius: float = 6.0,
+) -> QPixmap:
+    """Scale `src` to cover `(width, height)` cleanly and clip with antialiased rounded corners."""
+    if src.isNull() or width <= 0 or height <= 0:
+        return QPixmap()
+    scaled = src.scaled(
+        width,
+        height,
+        Qt.AspectRatioMode.KeepAspectRatioByExpanding,
+        Qt.TransformationMode.SmoothTransformation,
+    )
+    cx = max(0, (scaled.width() - width) // 2)
+    cy = max(0, (scaled.height() - height) // 2)
+    cropped = scaled.copy(cx, cy, width, height)
+
+    out = QPixmap(width, height)
+    out.fill(Qt.GlobalColor.transparent)
+    painter = QPainter(out)
+    painter.setRenderHint(QPainter.RenderHint.Antialiasing, True)
+    painter.setRenderHint(QPainter.RenderHint.SmoothPixmapTransform, True)
+    clip = QPainterPath()
+    clip.addRoundedRect(QRectF(0.0, 0.0, float(width), float(height)), radius, radius)
+    painter.setClipPath(clip)
+    painter.drawPixmap(0, 0, cropped)
+    painter.end()
+    return out
 
 
 NAV_ICON_MAP: dict[str, str] = {
@@ -631,25 +857,27 @@ class EmptyStateWidget(QFrame):
         box_sz = 34 if compact else 44
         icon_sz = 16 if compact else 20
         icon_box.setFixedSize(box_sz, box_sz)
-        icon_box.setPixmap(make_icon(icon_name, "#8B95A5", icon_sz).pixmap(icon_sz, icon_sz))
-        icon_box.setStyleSheet(
-            f"background-color: #222A34; border: 1px solid #343E4D; border-radius: {box_sz // 2}px;"
-        )
-        lay.addWidget(icon_box, 0, Qt.AlignmentFlag.AlignCenter)
+        self._icon_lbl = icon_box
+        self._icon_sz = icon_sz
+        self._icon_name = icon_name
+        icon_box.setProperty("_ytbs_self_themed", True)
+        lay.addWidget(icon_box, 0, Qt.AlignmentFlag.AlignHCenter | Qt.AlignmentFlag.AlignVCenter)
 
         title = QLabel(title_text)
         title.setAlignment(Qt.AlignmentFlag.AlignCenter)
-        title.setStyleSheet(
-            f"font-size: {'13px' if compact else '15px'}; font-weight: 600; color: #F1F5F9;"
-        )
+        self._title_lbl = title
+        title.setProperty("_ytbs_self_themed", True)
         lay.addWidget(title)
 
         desc = QLabel(description_text)
         desc.setAlignment(Qt.AlignmentFlag.AlignCenter)
         desc.setWordWrap(True)
         desc.setMaximumWidth(420)
-        desc.setStyleSheet("font-size: 12px; color: #8B95A5;")
+        self._desc_lbl = desc
+        desc.setProperty("_ytbs_self_themed", True)
+        self._compact = compact
         lay.addWidget(desc)
+        self.refresh_theme()
 
         self.action_btn: QPushButton | None = None
         if action_text:
@@ -661,6 +889,23 @@ class EmptyStateWidget(QFrame):
             lay.addSpacing(4)
             lay.addWidget(btn, 0, Qt.AlignmentFlag.AlignCenter)
             self.action_btn = btn
+
+    def refresh_theme(self) -> None:
+        light = is_light_theme()
+        box_sz = 34 if self._compact else 44
+        ic_col = "#4F46E5" if light else "#8B95A5"
+        box_bg = "#EEF2FF" if light else "#222A34"
+        box_bd = "#C7D2FE" if light else "#343E4D"
+        title_col = "#0F172A" if light else "#F1F5F9"
+        desc_col = "#475569" if light else "#8B95A5"
+        self._icon_lbl.setPixmap(make_icon(self._icon_name, ic_col, self._icon_sz).pixmap(self._icon_sz, self._icon_sz))
+        self._icon_lbl.setStyleSheet(
+            f"background-color: {box_bg}; border: 1px solid {box_bd}; border-radius: {box_sz // 2}px;"
+        )
+        self._title_lbl.setStyleSheet(
+            f"font-size: {'13px' if self._compact else '15px'}; font-weight: 600; color: {title_col};"
+        )
+        self._desc_lbl.setStyleSheet(f"font-size: 12px; color: {desc_col};")
 
 
 def make_field_group(label_text: str, widget: QWidget, badge: QWidget | None = None) -> QWidget:
@@ -698,3 +943,604 @@ def make_vdivider() -> QFrame:
     line.setFixedWidth(1)
     line.setFixedHeight(20)
     return line
+
+
+class SettingTileCard(QFrame):
+    """Clickable summary tile inside Batch Settings that toggles its inline editor drawer."""
+
+    clicked = Signal(str)
+
+    def __init__(
+        self,
+        key: str,
+        icon_name: str,
+        title_text: str,
+        summary_text: str = "",
+        parent=None,
+    ) -> None:
+        super().__init__(parent)
+        self.key = key
+        self._icon_name = icon_name
+        self._raw_title = title_text
+        self._raw_summary = summary_text
+        self._active = False
+        self._override_count = 0
+
+        self.setObjectName("SettingTileCard")
+        self.setProperty("active", False)
+        self.setCursor(Qt.CursorShape.PointingHandCursor)
+        self.setSizePolicy(QSizePolicy.Policy.Expanding, QSizePolicy.Policy.Fixed)
+        self.setMinimumHeight(54)
+
+        lay = QHBoxLayout(self)
+        lay.setContentsMargins(10, 8, 10, 8)
+        lay.setSpacing(8)
+
+        self._icon_lbl = QLabel()
+        self._icon_lbl.setProperty("_ytbs_self_themed", True)
+        self._icon_lbl.setFixedSize(26, 26)
+        self._icon_lbl.setAlignment(Qt.AlignmentFlag.AlignCenter)
+        self._icon_lbl.setAttribute(Qt.WidgetAttribute.WA_TransparentForMouseEvents, True)
+
+        col = QVBoxLayout()
+        col.setContentsMargins(0, 0, 0, 0)
+        col.setSpacing(2)
+
+        top_row = QHBoxLayout()
+        top_row.setContentsMargins(0, 0, 0, 0)
+        top_row.setSpacing(4)
+        self._title_lbl = QLabel(tr(title_text))
+        self._title_lbl.setObjectName("SettingTileTitle")
+        self._title_lbl.setAttribute(Qt.WidgetAttribute.WA_TransparentForMouseEvents, True)
+        self._ovr_dot = QLabel("")
+        self._ovr_dot.setObjectName("SettingTileOverrideBadge")
+        self._ovr_dot.setVisible(False)
+        self._ovr_dot.setAttribute(Qt.WidgetAttribute.WA_TransparentForMouseEvents, True)
+        top_row.addWidget(self._title_lbl, 1)
+        top_row.addWidget(self._ovr_dot, 0)
+
+        self._summary_lbl = QLabel(tr(summary_text))
+        self._summary_lbl.setObjectName("SettingTileSummary")
+        self._summary_lbl.setAttribute(Qt.WidgetAttribute.WA_TransparentForMouseEvents, True)
+
+        col.addLayout(top_row)
+        col.addWidget(self._summary_lbl)
+
+        lay.addWidget(self._icon_lbl, 0, Qt.AlignmentFlag.AlignVCenter)
+        lay.addLayout(col, 1)
+        self._sync_styles()
+
+    def set_active(self, active: bool) -> None:
+        if self._active == active:
+            return
+        self._active = active
+        self.setProperty("active", active)
+        self.style().unpolish(self)
+        self.style().polish(self)
+        self._sync_styles()
+
+    def set_summary(self, summary_text: str, override_count: int = 0) -> None:
+        self._raw_summary = summary_text
+        self._override_count = max(0, int(override_count))
+        self._summary_lbl.setText(tr(summary_text))
+        if self._override_count > 0:
+            self._ovr_dot.setText(f"{self._override_count}")
+            self._ovr_dot.setToolTip(tr(f"{self._override_count} video(s) have custom overrides"))
+            self._ovr_dot.setVisible(True)
+        else:
+            self._ovr_dot.setVisible(False)
+
+    def refresh_language(self) -> None:
+        self._title_lbl.setText(tr(self._raw_title))
+        self._summary_lbl.setText(tr(self._raw_summary))
+        if self._override_count > 0:
+            self._ovr_dot.setToolTip(tr(f"{self._override_count} video(s) have custom overrides"))
+
+    def refresh_theme(self) -> None:
+        self._sync_styles()
+
+    def _sync_styles(self) -> None:
+        light = is_light_theme()
+        if self._active:
+            ic_color = "#4F46E5" if light else "#A5AAFF"
+            bg_col = "#E0E7FF" if light else "#252D52"
+        else:
+            ic_color = "#475569" if light else "#8E95FF"
+            bg_col = "#F1F5F9" if light else "#1D243C"
+        self._icon_lbl.setPixmap(make_icon(self._icon_name, ic_color, 14).pixmap(14, 14))
+        self._icon_lbl.setStyleSheet(f"background-color: {bg_col}; border-radius: 7px;")
+
+    def mouseReleaseEvent(self, event) -> None:  # noqa: N802
+        if event.button() == Qt.MouseButton.LeftButton and self.rect().contains(event.pos()):
+            self.clicked.emit(self.key)
+        super().mouseReleaseEvent(event)
+
+
+class PublishProgressPillBar(QWidget):
+    """Slim antialiased gradient progress bar for Upload Queue rows (Dark & Light self-themed)."""
+
+    def __init__(self, height: int = 7, parent=None) -> None:
+        super().__init__(parent)
+        self._ytbs_self_themed = True
+        self._percent = 0
+        self._tone = "active"
+        self.setFixedHeight(max(6, int(height)))
+        self.setMinimumWidth(68)
+        self.setSizePolicy(QSizePolicy.Policy.Expanding, QSizePolicy.Policy.Fixed)
+
+    def set_progress(self, percent: int, tone: str = "active") -> None:
+        self._percent = max(0, min(100, int(percent)))
+        self._tone = str(tone or "active").lower()
+        self.update()
+
+    def refresh_theme(self) -> None:
+        self.update()
+
+    def paintEvent(self, _event) -> None:  # noqa: N802
+        light = is_light_theme()
+        painter = QPainter(self)
+        painter.setRenderHint(QPainter.RenderHint.Antialiasing, True)
+        rect = QRectF(0.0, 0.0, float(self.width()), float(self.height()))
+        radius = rect.height() / 2.0
+
+        track = QColor("#E2E8F0" if light else "#232A42")
+        painter.setPen(Qt.PenStyle.NoPen)
+        painter.setBrush(track)
+        painter.drawRoundedRect(rect, radius, radius)
+
+        if self._percent > 0:
+            fill_w = max(rect.height(), rect.width() * (self._percent / 100.0))
+            fill_w = min(rect.width(), fill_w)
+            fill_rect = QRectF(0.0, 0.0, fill_w, rect.height())
+            grad = QLinearGradient(0.0, 0.0, fill_w, 0.0)
+            if self._tone in ("completed", "scheduled", "verified"):
+                grad.setColorAt(0.0, QColor("#22C55E" if light else "#34D399"))
+                grad.setColorAt(1.0, QColor("#10B981"))
+            elif self._tone in ("failed", "cancelled", "error"):
+                grad.setColorAt(0.0, QColor("#EF4444"))
+                grad.setColorAt(1.0, QColor("#F87171"))
+            elif self._tone in ("warning", "requires_attention", "awaiting_confirmation", "paused", "stopped"):
+                grad.setColorAt(0.0, QColor("#F59E0B"))
+                grad.setColorAt(1.0, QColor("#FBBF24"))
+            else:
+                grad.setColorAt(0.0, QColor("#4F46E5" if light else "#5B6BFF"))
+                grad.setColorAt(1.0, QColor("#7C3AED" if light else "#917BFF"))
+            painter.setBrush(grad)
+            painter.drawRoundedRect(fill_rect, radius, radius)
+        painter.end()
+
+
+class PublishStatusBadge(QFrame):
+    """Icon + soft-tinted rounded capsule badge for Upload Queue status column."""
+
+    def __init__(self, text: str, status_key: str, parent=None) -> None:
+        super().__init__(parent)
+        self._ytbs_self_themed = True
+        self._raw_text = text
+        self._status_key = status_key
+        self.setFixedHeight(26)
+        self.setSizePolicy(QSizePolicy.Policy.Maximum, QSizePolicy.Policy.Fixed)
+
+        lay = QHBoxLayout(self)
+        lay.setContentsMargins(7, 2, 8, 2)
+        lay.setSpacing(5)
+
+        self._ic_lbl = QLabel()
+        self._ic_lbl._ytbs_self_themed = True
+        self._ic_lbl.setFixedSize(14, 14)
+        self._txt_lbl = QLabel()
+        self._txt_lbl._ytbs_self_themed = True
+        lay.addWidget(self._ic_lbl)
+        lay.addWidget(self._txt_lbl)
+        self.set_status(text, status_key)
+
+    def set_status(self, text: str, status_key: str) -> None:
+        self._raw_text = text
+        self._status_key = status_key
+        self._txt_lbl.setText(tr(text))
+        light = is_light_theme()
+        key = (status_key or "").strip().lower()
+        if key in ("completed", "scheduled", "verified"):
+            bg, bd, ic_col, fg = (
+                ("#ECFDF5", "#6EE7B7", "#10B981", "#047857")
+                if light
+                else ("#11322A", "#1F5D4A", "#22C55E", "#4ADE80")
+            )
+            ic_name = "check_circle_filled"
+        elif key in (
+            "uploading",
+            "processing",
+            "details_saving",
+            "thumbnail_saving",
+            "visibility_configuring",
+            "verifying",
+            "authenticating",
+            "preparing",
+            "browser_starting",
+        ):
+            bg, bd, ic_col, fg = (
+                ("#EEF2FF", "#A5B4FC", "#4F46E5", "#3730A3")
+                if light
+                else ("#1D254D", "#3B4A96", "#6B78FF", "#97A5FF")
+            )
+            ic_name = "upload_circle_filled"
+        elif key in ("failed", "cancelled", "error"):
+            bg, bd, ic_col, fg = (
+                ("#FEF2F2", "#FCA5A5", "#DC2626", "#991B1B")
+                if light
+                else ("#341822", "#7C2D3A", "#EF4444", "#FCA5A5")
+            )
+            ic_name = "alert_circle_filled"
+        elif key in ("requires_attention", "awaiting_confirmation", "paused", "stopped"):
+            bg, bd, ic_col, fg = (
+                ("#FFFBEB", "#FCD34D", "#D97706", "#92400E")
+                if light
+                else ("#312414", "#785322", "#F59E0B", "#FCD34D")
+            )
+            ic_name = "alert_circle_filled"
+        else:
+            bg, bd, ic_col, fg = (
+                ("#F1F5F9", "#CBD5E1", "#64748B", "#475569")
+                if light
+                else ("#21273A", "#333D58", "#8A96B0", "#CBD5E1")
+            )
+            ic_name = "clock_filled"
+
+        self.setStyleSheet(
+            f"PublishStatusBadge {{ background-color: {bg}; border: 1px solid {bd}; border-radius: 13px; }}"
+        )
+        self._ic_lbl.setPixmap(make_icon(ic_name, ic_col, 14).pixmap(14, 14))
+        self._ic_lbl.setStyleSheet("background: transparent; border: none;")
+        self._txt_lbl.setStyleSheet(
+            f"background: transparent; border: none; color: {fg}; font-size: 12px; font-weight: 600;"
+        )
+
+    def refresh_theme(self) -> None:
+        self.set_status(self._raw_text, self._status_key)
+
+    def refresh_language(self) -> None:
+        self.set_status(self._raw_text, self._status_key)
+
+
+class _TimelineGutter(QWidget):
+    """Left vertical rail + node indicator for one Live Activity event row."""
+
+    def __init__(self, tone: str = "info", parent=None) -> None:
+        super().__init__(parent)
+        self._ytbs_self_themed = True
+        self._tone = tone
+        self._has_prev = False
+        self._has_next = False
+        self.setFixedWidth(22)
+        self.setMinimumHeight(26)
+
+    def set_links(self, *, has_prev: bool, has_next: bool) -> None:
+        self._has_prev = bool(has_prev)
+        self._has_next = bool(has_next)
+        self.update()
+
+    def set_tone(self, tone: str) -> None:
+        self._tone = tone
+        self.update()
+
+    def paintEvent(self, _event) -> None:  # noqa: N802
+        light = is_light_theme()
+        painter = QPainter(self)
+        painter.setRenderHint(QPainter.RenderHint.Antialiasing, True)
+
+        cx = self.width() / 2.0
+        cy = 12.0
+        r = 6.5
+
+        if self._tone == "success":
+            node_col = QColor("#10B981" if light else "#22C55E")
+            rail_col = QColor("#A7F3D0" if light else "#1E6B47")
+        elif self._tone == "error":
+            node_col = QColor("#DC2626" if light else "#EF4444")
+            rail_col = QColor("#FECACA" if light else "#7A2D39")
+        elif self._tone == "warning":
+            node_col = QColor("#D97706" if light else "#F59E0B")
+            rail_col = QColor("#FDE68A" if light else "#7A5622")
+        else:
+            node_col = QColor("#4F46E5" if light else "#6172FF")
+            rail_col = QColor("#C7D2FE" if light else "#384685")
+
+        rail_pen = QPen(rail_col, 2.0)
+        painter.setPen(rail_pen)
+        if self._has_prev:
+            painter.drawLine(QPoint(int(cx), 0), QPoint(int(cx), int(cy - r)))
+        if self._has_next:
+            painter.drawLine(QPoint(int(cx), int(cy + r)), QPoint(int(cx), self.height()))
+
+        # Subtle glow ring on active/info nodes in Dark Mode
+        if self._tone == "info":
+            halo = QColor(node_col)
+            halo.setAlpha(60 if not light else 45)
+            painter.setPen(Qt.PenStyle.NoPen)
+            painter.setBrush(halo)
+            painter.drawEllipse(QRectF(cx - (r + 3.0), cy - (r + 3.0), (r + 3.0) * 2, (r + 3.0) * 2))
+
+        painter.setPen(Qt.PenStyle.NoPen)
+        painter.setBrush(node_col)
+        painter.drawEllipse(QRectF(cx - r, cy - r, r * 2, r * 2))
+
+        if self._tone == "success":
+            cpen = QPen(QColor("#FFFFFF"), 1.65)
+            cpen.setCapStyle(Qt.PenCapStyle.RoundCap)
+            cpen.setJoinStyle(Qt.PenJoinStyle.RoundJoin)
+            painter.setPen(cpen)
+            path = QPainterPath()
+            path.moveTo(cx - 3.1, cy + 0.3)
+            path.lineTo(cx - 0.8, cy + 2.6)
+            path.lineTo(cx + 3.3, cy - 2.3)
+            painter.drawPath(path)
+        elif self._tone == "warning":
+            cpen = QPen(QColor("#FFFFFF"), 1.65)
+            cpen.setCapStyle(Qt.PenCapStyle.RoundCap)
+            painter.setPen(cpen)
+            painter.drawLine(QPoint(int(cx), int(cy - 3)), QPoint(int(cx), int(cy + 1)))
+            painter.drawPoint(QPoint(int(cx), int(cy + 3)))
+        elif self._tone == "error":
+            cpen = QPen(QColor("#FFFFFF"), 1.6)
+            cpen.setCapStyle(Qt.PenCapStyle.RoundCap)
+            painter.setPen(cpen)
+            painter.drawLine(QPoint(int(cx - 2.5), int(cy - 2.5)), QPoint(int(cx + 2.5), int(cy + 2.5)))
+            painter.drawLine(QPoint(int(cx + 2.5), int(cy - 2.5)), QPoint(int(cx - 2.5), int(cy + 2.5)))
+        painter.end()
+
+
+class ActivityTimelineWidget(QFrame):
+    """Continuous vertical event timeline for Publish Live Activity feed."""
+
+    def __init__(self, parent=None) -> None:
+        super().__init__(parent)
+        self._ytbs_self_themed = True
+        self.setObjectName("LiveActivityFeedHost")
+        outer = QVBoxLayout(self)
+        outer.setContentsMargins(0, 0, 0, 0)
+        outer.setSpacing(0)
+
+        self._scroll = QScrollArea()
+        self._scroll.setWidgetResizable(True)
+        self._scroll.setFrameShape(QFrame.Shape.NoFrame)
+        self._scroll.setHorizontalScrollBarPolicy(Qt.ScrollBarPolicy.ScrollBarAlwaysOff)
+
+        self._host = QWidget()
+        self._host.setObjectName("QuickScrollHost")
+        self._list_lay = QVBoxLayout(self._host)
+        self._list_lay.setContentsMargins(2, 4, 4, 4)
+        self._list_lay.setSpacing(0)
+        self._list_lay.addStretch(1)
+
+        self._empty_lbl = QLabel(tr("Activity events will appear here when upload starts."))
+        self._empty_lbl.setObjectName("MetaText")
+        self._empty_lbl.setWordWrap(True)
+        self._list_lay.insertWidget(0, self._empty_lbl)
+
+        self._scroll.setWidget(self._host)
+        outer.addWidget(self._scroll)
+        self._rows: list[tuple[_TimelineGutter, QLabel, QLabel, str]] = []
+
+    def _update_rail_links(self) -> None:
+        # Layout order: index 0 is newest (top), index n-1 is oldest (bottom) above the stretch.
+        total = len(self._rows)
+        for i in range(self._list_lay.count() - 1):
+            w = self._list_lay.itemAt(i).widget()
+            if w is None or w is self._empty_lbl:
+                continue
+            gutter = w.findChild(_TimelineGutter)
+            if gutter is not None:
+                gutter.set_links(has_prev=(i > 0), has_next=(i < total - 1))
+
+    def clear_events(self) -> None:
+        while self._list_lay.count() > 1:
+            it = self._list_lay.takeAt(0)
+            w = it.widget()
+            if w is not None and w is not self._empty_lbl:
+                w.deleteLater()
+        self._rows.clear()
+        self._empty_lbl.setText(tr("Activity events will appear here when upload starts."))
+        self._list_lay.insertWidget(0, self._empty_lbl)
+        self._empty_lbl.setVisible(True)
+
+    def add_event(self, timestamp: str, message: str, tone: str = "info") -> None:
+        self._empty_lbl.setVisible(False)
+        row_w = QWidget()
+        row_w._ytbs_self_themed = True
+        rlay = QHBoxLayout(row_w)
+        rlay.setContentsMargins(2, 0, 2, 0)
+        rlay.setSpacing(10)
+
+        gutter = _TimelineGutter(tone)
+        ts_lbl = QLabel(timestamp)
+        ts_lbl._ytbs_self_themed = True
+        ts_lbl.setFixedWidth(56)
+
+        msg_lbl = QLabel(message)
+        msg_lbl._ytbs_self_themed = True
+        msg_lbl.setWordWrap(True)
+
+        ts_wrap = QVBoxLayout()
+        ts_wrap.setContentsMargins(0, 4, 0, 11)
+        ts_wrap.addWidget(ts_lbl)
+        ts_wrap.addStretch(1)
+
+        msg_wrap = QVBoxLayout()
+        msg_wrap.setContentsMargins(0, 4, 0, 11)
+        msg_wrap.addWidget(msg_lbl)
+        msg_wrap.addStretch(1)
+
+        rlay.addWidget(gutter, 0)
+        rlay.addLayout(ts_wrap, 0)
+        rlay.addLayout(msg_wrap, 1)
+
+        self._style_row_text(ts_lbl, msg_lbl)
+        self._list_lay.insertWidget(0, row_w)
+        self._rows.append((gutter, ts_lbl, msg_lbl, tone))
+
+        # Keep bounded history for UI snappiness
+        while len(self._rows) > 80:
+            self._rows.pop(0)
+            idx = self._list_lay.count() - 2
+            if idx >= 0:
+                it = self._list_lay.takeAt(idx)
+                w = it.widget()
+                if w is not None and w is not self._empty_lbl:
+                    w.deleteLater()
+        self._update_rail_links()
+
+    @staticmethod
+    def _style_row_text(ts_lbl: QLabel, msg_lbl: QLabel) -> None:
+        light = is_light_theme()
+        ts_fg = "#64748B" if light else "#8B95A5"
+        msg_fg = "#1E293B" if light else "#E2E8F0"
+        ts_lbl.setStyleSheet(f"color: {ts_fg}; font-size: 12px;")
+        msg_lbl.setStyleSheet(f"color: {msg_fg}; font-size: 12.5px;")
+
+    def refresh_theme(self) -> None:
+        for gutter, ts_lbl, msg_lbl, tone in self._rows:
+            gutter.set_tone(tone)
+            self._style_row_text(ts_lbl, msg_lbl)
+
+
+class MediaGridCard(QFrame):
+    """Frame.io-inspired 16:9 media card for Grid View inside Media Queue."""
+
+    focused = Signal(str)
+    toggled = Signal(str, bool)
+
+    def __init__(self, item_key: str, parent=None) -> None:
+        super().__init__(parent)
+        self.item_key = item_key
+        self.setObjectName("MediaGridCard")
+        self.setFixedWidth(214)
+        self.setCursor(Qt.CursorShape.PointingHandCursor)
+
+        lay = QVBoxLayout(self)
+        lay.setContentsMargins(8, 8, 8, 8)
+        lay.setSpacing(6)
+
+        thumb_box = QFrame()
+        thumb_box.setObjectName("MediaGridThumbBox")
+        thumb_box.setFixedSize(196, 110)
+        tb_lay = QVBoxLayout(thumb_box)
+        tb_lay.setContentsMargins(6, 6, 6, 6)
+        tb_lay.setSpacing(0)
+
+        top_overlay = QHBoxLayout()
+        self.check_cb = QCheckBox()
+        self.check_cb.setObjectName("TableRowCheckBox")
+        self.check_cb.stateChanged.connect(
+            lambda st: self.toggled.emit(self.item_key, st != 0)
+        )
+        self.dur_pill = QLabel("—")
+        self.dur_pill.setObjectName("GridDurationPill")
+        top_overlay.addWidget(self.check_cb)
+        top_overlay.addStretch(1)
+        top_overlay.addWidget(self.dur_pill)
+
+        self.thumb_lbl = QLabel("No Thumbnail")
+        self.thumb_lbl.setAlignment(Qt.AlignmentFlag.AlignCenter)
+        self.thumb_lbl.setScaledContents(False)
+        self.thumb_lbl.setAttribute(Qt.WidgetAttribute.WA_TransparentForMouseEvents, True)
+
+        tb_lay.addLayout(top_overlay)
+        tb_lay.addWidget(self.thumb_lbl, 1)
+        lay.addWidget(thumb_box)
+
+        self.title_lbl = QLabel("")
+        self.title_lbl.setObjectName("GridCardTitle")
+        self.title_lbl.setWordWrap(False)
+        lay.addWidget(self.title_lbl)
+
+        bot_row = QHBoxLayout()
+        bot_row.setContentsMargins(0, 0, 0, 0)
+        bot_row.setSpacing(6)
+        self.meta_lbl = QLabel("")
+        self.meta_lbl.setObjectName("MetaText")
+        self.status_badge = OverrideBadge("Ready", "ready")
+        bot_row.addWidget(self.meta_lbl, 1)
+        bot_row.addWidget(self.status_badge, 0)
+        lay.addLayout(bot_row)
+
+    def set_focused_state(self, is_focused: bool) -> None:
+        self.setProperty("focused", is_focused)
+        self.style().unpolish(self)
+        self.style().polish(self)
+
+    def mouseReleaseEvent(self, event) -> None:  # noqa: N802
+        if event.button() == Qt.MouseButton.LeftButton:
+            self.focused.emit(self.item_key)
+        super().mouseReleaseEvent(event)
+
+
+class AutoSizeStackedWidget(QStackedWidget):
+    """QStackedWidget that sizes itself to the current active page instead of the tallest hidden page."""
+
+    def __init__(self, parent=None) -> None:
+        super().__init__(parent)
+        self.currentChanged.connect(self._on_page_changed)
+
+    def addWidget(self, widget: QWidget) -> int:  # noqa: N802
+        idx = super().addWidget(widget)
+        self._sync_policies(self.currentIndex())
+        return idx
+
+    def _sync_policies(self, active_idx: int) -> None:
+        for i in range(self.count()):
+            w = self.widget(i)
+            if w is None:
+                continue
+            pol = w.sizePolicy()
+            pol.setVerticalPolicy(
+                QSizePolicy.Policy.Preferred if i == active_idx else QSizePolicy.Policy.Ignored
+            )
+            w.setSizePolicy(pol)
+            w.updateGeometry()
+        self.updateGeometry()
+
+    def _on_page_changed(self, idx: int) -> None:
+        self._sync_policies(idx)
+        cur = self.currentWidget()
+        if cur is not None and cur.layout() is not None:
+            cur.layout().activate()
+        p = self.parentWidget()
+        while p is not None:
+            if p.layout() is not None:
+                p.layout().activate()
+            p.updateGeometry()
+            if p.objectName() in ("BatchSettingsDrawer", "InspectorCard", "QuickSectionCard"):
+                break
+            p = p.parentWidget()
+
+    def hasHeightForWidth(self) -> bool:  # noqa: N802
+        cur = self.currentWidget()
+        return bool(cur is not None and cur.hasHeightForWidth())
+
+    def heightForWidth(self, width: int) -> int:  # noqa: N802
+        cur = self.currentWidget()
+        if cur is not None and cur.hasHeightForWidth():
+            return cur.heightForWidth(width)
+        return self.sizeHint().height()
+
+    def sizeHint(self) -> QSize:  # noqa: N802
+        cur = self.currentWidget()
+        if cur is not None:
+            sh = cur.sizeHint()
+            if cur.hasHeightForWidth() and self.width() > 60:
+                h = cur.heightForWidth(self.width())
+                if h > 0:
+                    return QSize(sh.width(), h)
+            return sh
+        return super().sizeHint()
+
+    def minimumSizeHint(self) -> QSize:  # noqa: N802
+        cur = self.currentWidget()
+        if cur is not None:
+            sh = cur.minimumSizeHint()
+            if cur.hasHeightForWidth() and self.width() > 60:
+                h = cur.heightForWidth(self.width())
+                if h > 0:
+                    return QSize(sh.width(), h)
+            return sh
+        return super().minimumSizeHint()

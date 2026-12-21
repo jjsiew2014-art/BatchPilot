@@ -167,7 +167,7 @@ class DashboardPage(QWidget):
         refresh_btn.setIcon(make_icon("refresh", "#CBD5E1", 14))
         refresh_btn.clicked.connect(self.refresh)
 
-        quick_btn = QPushButton("Quick Upload")
+        quick_btn = QPushButton("Batch Upload")
         quick_btn.setObjectName("PrimaryButton")
         quick_btn.setIcon(make_icon("video", "#FFFFFF", 14))
         quick_btn.clicked.connect(lambda: self.open_page_requested.emit("quick_upload"))

@@ -480,6 +480,13 @@ def test_upload_queue_upload_selected_and_remove_selected(qtbot, tmp_path: Path)
             {"task_id": t3["id"], "stage": "completed", "youtube_video_id": "YT_DONE_123"},
         )
         uq.refresh()
+        # Completed task automatically leaves the default Pending & Active queue view
+        qtbot.waitUntil(lambda: uq._table.rowCount() == 0, timeout=5000)
+
+        # Switching to Completed (History) filter shows the completed task with upload controls disabled
+        idx_comp = uq._state_filter.findData("completed")
+        assert idx_comp >= 0
+        uq._state_filter.setCurrentIndex(idx_comp)
         qtbot.waitUntil(
             lambda: any(
                 t["id"] == t3["id"] and t.get("upload_stage") == "completed"

@@ -35,8 +35,25 @@ from services.core_client import CoreClient
 from ui.components import StatusBadge, make_icon, make_page_title_icon, make_vdivider
 from ui.dialogs import ConflictResolutionDialog, CreateScheduleDialog
 from ui.i18n import tr
+from ui.styles.theme_manager import is_light_theme
 
 MIME_PUB_TYPE = "application/x-ytbs-publication"
+
+
+def _status_display_label(status: str) -> str:
+    st = str(status or "").strip().lower()
+    if st == "handed_off":
+        return "Completed"
+    return st.replace("_", " ").title()
+
+
+def _can_manually_mark_completed(pub: dict[str, Any] | None) -> bool:
+    if not pub:
+        return False
+    return (
+        str(pub.get("status") or "").strip().lower() == "requires_attention"
+        and bool(str(pub.get("linked_upload_task_id") or "").strip())
+    )
 
 
 def _status_accent(status: str, val_status: str) -> str:
@@ -55,7 +72,23 @@ def _status_accent(status: str, val_status: str) -> str:
     return "#7C83FF"
 
 
-def _status_tint(accent: str) -> str:
+def _status_tint(accent: str, *, light: bool = False) -> str:
+    if light:
+        mapping = {
+            "#F16D75": "#FEF2F2",
+            "#DC2626": "#FEF2F2",
+            "#F0AD55": "#FFFBEB",
+            "#B45309": "#FFFBEB",
+            "#38C998": "#ECFDF5",
+            "#047857": "#ECFDF5",
+            "#60A5FA": "#EFF6FF",
+            "#2563EB": "#EFF6FF",
+            "#8B95A5": "#F1F5F9",
+            "#475569": "#F1F5F9",
+            "#7C83FF": "#EEF2FF",
+            "#4F46E5": "#EEF2FF",
+        }
+        return mapping.get(accent, "#EEF2FF")
     mapping = {
         "#F16D75": "#291A20",
         "#F0AD55": "#282115",
@@ -65,6 +98,17 @@ def _status_tint(accent: str) -> str:
         "#7C83FF": "#1E223D",
     }
     return mapping.get(accent, "#1E223D")
+
+
+def _light_accent_for(accent: str) -> str:
+    return {
+        "#F16D75": "#DC2626",
+        "#F0AD55": "#B45309",
+        "#38C998": "#047857",
+        "#60A5FA": "#2563EB",
+        "#8B95A5": "#475569",
+        "#7C83FF": "#4F46E5",
+    }.get(accent, "#4F46E5")
 
 
 class _ElidedLabel(QLabel):
@@ -95,6 +139,7 @@ class _DraggableEventChip(QFrame):
     clicked = Signal(dict)
     double_clicked = Signal(dict)
     edit_requested = Signal(dict)
+    mark_completed_requested = Signal(dict)
     cancel_requested = Signal(dict)
     delete_requested = Signal(dict)
 
@@ -110,10 +155,13 @@ class _DraggableEventChip(QFrame):
         self.pub = pub
         self._compact = compact
         self._drag_start = None
-        self._accent = _status_accent(
+        light = is_light_theme()
+        raw_accent = _status_accent(
             str(pub.get("status", "")), str(pub.get("validation_status", ""))
         )
-        self._tint = _status_tint(self._accent)
+        self._accent = _light_accent_for(raw_accent) if light else raw_accent
+        self._tint = _status_tint(raw_accent, light=light)
+        self._light = light
         self.setMinimumWidth(0)
         self.setSizePolicy(QSizePolicy.Policy.Expanding, QSizePolicy.Policy.Fixed)
         self.setCursor(Qt.CursorShape.OpenHandCursor)
@@ -122,7 +170,7 @@ class _DraggableEventChip(QFrame):
         hhmm = local_dt.split("T")[1][:5] if "T" in local_dt else "--:--"
         title = str(pub.get("title") or pub.get("video_filename") or "Untitled")
         ch = str(pub.get("channel_name") or "")
-        st_label = str(pub.get("status") or "").replace("_", " ").title()
+        st_label = _status_display_label(str(pub.get("status") or ""))
         val_label = str(pub.get("validation_status") or "").upper()
 
         self.setToolTip(
@@ -130,6 +178,8 @@ class _DraggableEventChip(QFrame):
             f"Status: {st_label} · Validation: {val_label}"
         )
 
+        title_color = "#0F172A" if self._light else "#F1F5F9"
+        bot_color = "#475569" if self._light else "#A3B0C2"
         if compact:
             self.setFixedHeight(24)
             lay = QHBoxLayout(self)
@@ -142,7 +192,7 @@ class _DraggableEventChip(QFrame):
             time_lbl.setSizePolicy(QSizePolicy.Policy.Fixed, QSizePolicy.Policy.Preferred)
             title_lbl = _ElidedLabel(title)
             title_lbl.setStyleSheet(
-                "font-size: 11px; font-weight: 500; color: #F1F5F9; border: none; background: transparent;"
+                f"font-size: 11px; font-weight: 500; color: {title_color}; border: none; background: transparent;"
             )
             lay.addWidget(time_lbl)
             lay.addWidget(title_lbl, 1)
@@ -152,11 +202,11 @@ class _DraggableEventChip(QFrame):
             lay.setSpacing(2)
             top = _ElidedLabel(f"{hhmm}  {title}")
             top.setStyleSheet(
-                "font-size: 12px; font-weight: 600; color: #F1F5F9; border: none; background: transparent;"
+                f"font-size: 12px; font-weight: 600; color: {title_color}; border: none; background: transparent;"
             )
             bot = _ElidedLabel(f"{ch} · {st_label}")
             bot.setStyleSheet(
-                "font-size: 11px; color: #A3B0C2; border: none; background: transparent;"
+                f"font-size: 11px; color: {bot_color}; border: none; background: transparent;"
             )
             lay.addWidget(top)
             lay.addWidget(bot)
@@ -164,6 +214,19 @@ class _DraggableEventChip(QFrame):
         self.set_selected(selected)
 
     def set_selected(self, selected: bool) -> None:
+        if self._light:
+            if selected:
+                self.setStyleSheet(
+                    f"QFrame {{ background: #E0E7FF; border: 1px solid #4F46E5; "
+                    f"border-left: 3px solid {self._accent}; border-radius: 5px; }}"
+                )
+            else:
+                self.setStyleSheet(
+                    f"QFrame {{ background: {self._tint}; border: 1px solid #CBD5E1; "
+                    f"border-left: 3px solid {self._accent}; border-radius: 5px; }}"
+                    f"QFrame:hover {{ background: #E2E8F0; border-color: #94A3B8; }}"
+                )
+            return
         if selected:
             self.setStyleSheet(
                 f"QFrame {{ background: #242A4A; border: 1px solid #7C83FF; "
@@ -211,12 +274,18 @@ class _DraggableEventChip(QFrame):
     def contextMenuEvent(self, event) -> None:  # noqa: N802
         self.clicked.emit(self.pub)
         menu = QMenu(self)
+        act_mark_done = None
+        if _can_manually_mark_completed(self.pub):
+            act_mark_done = menu.addAction(tr("Mark as Completed…"))
+            menu.addSeparator()
         act_edit = menu.addAction("Edit Content & Schedule…")
         act_cancel = menu.addAction("Cancel Publication")
         menu.addSeparator()
         act_delete = menu.addAction("Delete from Calendar")
         chosen = menu.exec(event.globalPos())
-        if chosen == act_edit:
+        if act_mark_done is not None and chosen == act_mark_done:
+            self.mark_completed_requested.emit(self.pub)
+        elif chosen == act_edit:
             self.edit_requested.emit(self.pub)
         elif chosen == act_cancel:
             self.cancel_requested.emit(self.pub)
@@ -316,13 +385,19 @@ class _CalendarDropCell(QFrame):
             hdr.setContentsMargins(0, 0, 0, 0)
             hdr.setSpacing(4)
             lbl = QLabel(day_label)
+            light = is_light_theme()
             if is_today:
+                pill_bg = "#4F46E5" if light else "#7C83FF"
                 lbl.setStyleSheet(
-                    "background-color: #7C83FF; color: #FFFFFF; border-radius: 10px; "
+                    f"background-color: {pill_bg}; color: #FFFFFF; border-radius: 10px; "
                     "padding: 1px 7px; font-size: 11px; font-weight: 700;"
                 )
             else:
-                color = "#E2E8F0" if is_current_month else "#596477"
+                color = (
+                    ("#1E293B" if is_current_month else "#94A3B8")
+                    if light
+                    else ("#E2E8F0" if is_current_month else "#596477")
+                )
                 lbl.setStyleSheet(f"font-size: 11px; font-weight: 600; color: {color};")
 
             add_btn = QPushButton("+")
@@ -401,9 +476,23 @@ class PublishingCalendarPage(QWidget):
         self._profiles_by_ch: dict[str, dict[str, Any]] = {}
         self._selected_pub: dict[str, Any] | None = None
         self._chips_by_pub_id: dict[str, list[_DraggableEventChip]] = {}
+        self._theme_dirty = False
 
         self._build_ui()
         self.set_view_mode("month")
+
+    def refresh_theme(self) -> None:
+        if self.isVisible():
+            self._theme_dirty = False
+            self._render_current_view()
+        else:
+            self._theme_dirty = True
+
+    def showEvent(self, event) -> None:  # noqa: N802
+        super().showEvent(event)
+        if self._theme_dirty:
+            self._theme_dirty = False
+            self._render_current_view()
 
     def _build_ui(self) -> None:
         root = QVBoxLayout(self)
@@ -433,7 +522,7 @@ class PublishingCalendarPage(QWidget):
         sub.setObjectName("PageSubtitle")
         sub.setToolTip(
             "Local Scheduler Notice: Scheduled tasks run locally while BatchPilot is open and your computer is powered on and awake. "
-            "Use Quick Upload or Upload Queue to submit scheduled videos to YouTube Studio."
+            "Use Batch Upload or Upload Queue to submit scheduled videos to YouTube Studio."
         )
         tbox.addLayout(title_row)
         tbox.addWidget(sub)
@@ -547,13 +636,14 @@ class PublishingCalendarPage(QWidget):
         for st in (
             "scheduled",
             "ready",
+            "handed_off",
             "requires_attention",
             "paused",
             "execution_pending",
             "execution_failed",
             "cancelled",
         ):
-            self.status_filter.addItem(st.replace("_", " ").title(), st)
+            self.status_filter.addItem(_status_display_label(st), st)
         self.status_filter.currentIndexChanged.connect(self._on_filter_changed)
         flt.addWidget(self.status_filter)
 
@@ -763,6 +853,16 @@ class PublishingCalendarPage(QWidget):
         dlay.addWidget(iss_card)
 
         # Hierarchical Inspector Actions
+        self.btn_mark_completed = QPushButton("Mark as Completed")
+        self.btn_mark_completed.setObjectName("PrimaryButton")
+        self.btn_mark_completed.setIcon(make_icon("check", "#FFFFFF", 13))
+        self.btn_mark_completed.setToolTip(
+            "After manually confirming/publishing this uploaded video in YouTube Studio, mark it as Completed."
+        )
+        self.btn_mark_completed.clicked.connect(self._mark_selected_completed)
+        self.btn_mark_completed.setVisible(False)
+        dlay.addWidget(self.btn_mark_completed)
+
         self.btn_edit = QPushButton("Edit Content / Time")
         self.btn_edit.setObjectName("PrimaryButton")
         self.btn_edit.setIcon(make_icon("rename", "#FFFFFF", 13))
@@ -1146,7 +1246,7 @@ class PublishingCalendarPage(QWidget):
             if st == "handed_off" and vs == "warning":
                 vs = "pass"
             self.list_table.setCellWidget(r, 5, self._wrap_badge(vs.upper(), vs))
-            self.list_table.setCellWidget(r, 6, self._wrap_badge(st.replace("_", " ").title(), st))
+            self.list_table.setCellWidget(r, 6, self._wrap_badge(_status_display_label(st), st))
 
     @staticmethod
     def _wrap_badge(text: str, status_key: str) -> QWidget:
@@ -1192,6 +1292,8 @@ class PublishingCalendarPage(QWidget):
         dst_line = (
             f"\nDST Note: {pub['dst_resolution_note']}" if pub.get("dst_resolution_note") else ""
         )
+        yt_url = str(pub.get("youtube_video_url") or "").strip()
+        yt_line = f"\nYouTube URL: {yt_url}" if yt_url else ""
         self.det_meta.setText(
             tr(
                 f"Video: {pub.get('video_filename', '')}\n"
@@ -1199,21 +1301,22 @@ class PublishingCalendarPage(QWidget):
                 f"Local: {pub.get('intended_local_datetime', '')} ({pub.get('timezone', '')})\n"
                 f"UTC: {pub.get('scheduled_at_utc', '')}\n"
                 f"Visibility: {pub.get('visibility', '')} · Mode: {pub.get('publishing_mode', '')}\n"
-                f"Description: {pub.get('description_status', '')}{dst_line}"
+                f"Description: {pub.get('description_status', '')}{yt_line}{dst_line}"
             )
         )
         st = str(pub.get("status", "scheduled"))
         vs = str(pub.get("validation_status", "warning"))
         if st == "handed_off" and vs == "warning":
             vs = "pass"
-        self.det_status_badge.set_status(st.replace("_", " ").title(), st)
+        self.det_status_badge.set_status(_status_display_label(st), st)
         self.det_val_badge.set_status(f"Val: {vs.upper()}", vs)
+        self.btn_mark_completed.setVisible(_can_manually_mark_completed(pub))
         self.det_issues.setStyleSheet("font-size: 11px; color: #8B95A5;")
         self.det_issues.setText(tr("Checking validation & conflicts..."))
 
         if st == "handed_off":
             self.det_issues.setStyleSheet("font-size: 11px; color: #38C998;")
-            self.det_issues.setText(tr("Uploaded / handed off to YouTube Studio."))
+            self.det_issues.setText(tr("Completed · Uploaded and confirmed in YouTube Studio."))
             self.btn_resolve.setEnabled(False)
             return
 
@@ -1309,6 +1412,7 @@ class PublishingCalendarPage(QWidget):
         chip.clicked.connect(self._select_publication)
         chip.double_clicked.connect(self._edit_publication)
         chip.edit_requested.connect(self._edit_publication)
+        chip.mark_completed_requested.connect(self._mark_publication_completed)
         chip.cancel_requested.connect(
             lambda pub: self._transition_publication(pub, "CANCEL_SCHEDULED_PUBLICATION")
         )
@@ -1320,12 +1424,18 @@ class PublishingCalendarPage(QWidget):
             pub = self._publications[row]
             self._select_publication(pub)
             menu = QMenu(self)
+            act_mark_done = None
+            if _can_manually_mark_completed(pub):
+                act_mark_done = menu.addAction(tr("Mark as Completed…"))
+                menu.addSeparator()
             act_edit = menu.addAction("Edit Content & Schedule…")
             act_cancel = menu.addAction("Cancel Publication")
             menu.addSeparator()
             act_delete = menu.addAction("Delete from Calendar")
             chosen = menu.exec(self.list_table.viewport().mapToGlobal(pos))
-            if chosen == act_edit:
+            if act_mark_done is not None and chosen == act_mark_done:
+                self._mark_publication_completed(pub)
+            elif chosen == act_edit:
                 self._edit_publication(pub)
             elif chosen == act_cancel:
                 self._transition_publication(pub, "CANCEL_SCHEDULED_PUBLICATION")
@@ -1392,6 +1502,44 @@ class PublishingCalendarPage(QWidget):
             self._notify("Conflicts resolved.")
             self._load_publications()
 
+    def _mark_selected_completed(self) -> None:
+        if not self._selected_pub:
+            return
+        self._mark_publication_completed(self._selected_pub)
+
+    def _mark_publication_completed(self, pub: dict[str, Any]) -> None:
+        if not _can_manually_mark_completed(pub):
+            self._notify(
+                "Only uploaded publications in Requires Attention status can be marked as Completed.",
+                True,
+            )
+            return
+        title = str(pub.get("title") or pub.get("video_filename") or pub.get("id") or "")
+        ans = QMessageBox.question(
+            self,
+            tr("Confirm Manual Completion"),
+            tr(
+                f"Have you manually confirmed / published '{title}' in YouTube Studio?\n\n"
+                "This will mark this publication and its linked upload task as Completed."
+            ),
+            QMessageBox.StandardButton.Yes | QMessageBox.StandardButton.No,
+            QMessageBox.StandardButton.Yes,
+        )
+        if ans != QMessageBox.StandardButton.Yes:
+            return
+        self._core.call_async(
+            "MARK_PUBLICATION_COMPLETED",
+            {
+                "id": pub["id"],
+                "note": "Manually confirmed as completed by user in Publishing Calendar.",
+            },
+            on_success=lambda _r: (
+                self._notify("Publication marked as Completed."),
+                self._load_publications(),
+            ),
+            on_error=lambda err: self._notify(f"Mark completed failed: {err}", True),
+        )
+
     def _transition_selected(self, cmd: str) -> None:
         if not self._selected_pub:
             return
@@ -1436,6 +1584,7 @@ class PublishingCalendarPage(QWidget):
             self.det_issues.setText("")
             self.det_status_badge.set_status("—", "draft")
             self.det_val_badge.set_status("—", "draft")
+            self.btn_mark_completed.setVisible(False)
             self._inspector_drawer.setVisible(False)
         self._notify(f"Deleted scheduled publication '{title}'.")
         self._load_publications()

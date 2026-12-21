@@ -741,3 +741,150 @@ async fn phase4_verification_gate_atomic_rejection_and_completed_retry_guard() {
     assert!(!ok_bad);
     assert!(err_bad.is_some());
 }
+
+#[tokio::test]
+async fn publishing_calendar_manual_confirm_requires_attention_uploaded_video() {
+    let tmp = TempDir::new().unwrap();
+    let data_dir = tmp.path().join("appdata_manual_confirm");
+    let paths = AppPaths::resolve(Some(data_dir)).unwrap();
+    let db = Database::connect_and_migrate(&paths).await.unwrap();
+    let ctx = AppContext::new(db, paths, EventBus::new(64));
+
+    let (cid, vid, _ver_id) =
+        seed_channel_video_approved_desc(&ctx, &tmp, "Manual Confirm Channel").await;
+
+    // 1. Publication in requires_attention WITHOUT any linked upload task must be rejected
+    let pub_unlinked = sched_service::create_immediate_publication(
+        &ctx,
+        &vid,
+        &cid,
+        Some("Unlinked Attention Video"),
+        "public",
+        Some("UTC"),
+        "Pre-upload conflict",
+        true,
+        "requires_attention",
+    )
+    .await
+    .unwrap();
+    assert!(pub_unlinked.linked_upload_task_id.is_none());
+    let reject_unlinked = sched_service::mark_publication_completed(&ctx, &pub_unlinked.id, None).await;
+    assert!(reject_unlinked.is_err());
+
+    // 2. Publication in requires_attention WITH a linked upload task in requires_attention -> succeeds & syncs both!
+    let pub_uploaded = sched_service::create_immediate_publication(
+        &ctx,
+        &vid,
+        &cid,
+        Some("Uploaded Attention Video"),
+        "public",
+        Some("UTC"),
+        "Manual confirmation flow",
+        true,
+        "requires_attention",
+    )
+    .await
+    .unwrap();
+
+    let task = upload_service::create_upload_task_v4(
+        &ctx,
+        CreateUploadTaskV4Input {
+            video_id: vid.clone(),
+            channel_id: cid.clone(),
+            scheduled_publication_id: Some(pub_uploaded.id.clone()),
+            title: Some("Uploaded Attention Video".to_string()),
+            visibility: Some("public".to_string()),
+            allow_reupload: true,
+            ..Default::default()
+        },
+    )
+    .await
+    .unwrap();
+
+    // Move upload task to requires_attention (simulating manual_confirmation stop)
+    upload_service::update_upload_stage(
+        &ctx,
+        UpdateUploadStageInput {
+            task_id: task.id.clone(),
+            stage: "requires_attention".to_string(),
+            progress_percent: Some(95),
+            progress_indeterminate: Some(false),
+            session_id: None,
+            youtube_video_id: Some("YT_MAN_001".to_string()),
+            youtube_video_url: Some("https://youtu.be/YT_MAN_001".to_string()),
+            error_code: None,
+            error_message: Some("Awaiting manual confirmation in YouTube Studio".to_string()),
+            message: None,
+            event_name: None,
+        },
+    )
+    .await
+    .unwrap();
+
+    let view_before = ytbs_core::scheduler::repo::get_publication_view(ctx.db.pool(), &pub_uploaded.id)
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(view_before.status, "requires_attention");
+    assert_eq!(view_before.linked_upload_task_id.as_deref(), Some(task.id.as_str()));
+    assert_eq!(view_before.linked_upload_stage.as_deref(), Some("requires_attention"));
+    assert_eq!(view_before.youtube_video_url.as_deref(), Some("https://youtu.be/YT_MAN_001"));
+
+    let completed_view = sched_service::mark_publication_completed(
+        &ctx,
+        &pub_uploaded.id,
+        Some("Confirmed manually in Studio".to_string()),
+    )
+    .await
+    .unwrap();
+    assert_eq!(completed_view.status, "handed_off");
+    assert_eq!(completed_view.validation_status, "pass");
+    assert_eq!(completed_view.linked_upload_stage.as_deref(), Some("completed"));
+
+    let synced_task = upload_repo::get_task_v4_view(ctx.db.pool(), &task.id)
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(synced_task.upload_stage, "completed");
+    assert_eq!(synced_task.state, "completed");
+    assert_eq!(synced_task.verification_status, "verified");
+    assert_eq!(synced_task.progress_percent, 100);
+    assert!(synced_task.completed_at.is_some());
+
+    // Verify pending_active filter excludes completed tasks while all/completed include them
+    let (pending_rows, pending_total) = upload_repo::list_tasks_v4(
+        ctx.db.pool(),
+        Some(&cid),
+        Some("pending_active"),
+        None,
+        None,
+        None,
+        None,
+        None,
+        true,
+        100,
+        0,
+    )
+    .await
+    .unwrap();
+    assert_eq!(pending_total, 0);
+    assert!(pending_rows.is_empty());
+
+    let (all_rows, all_total) = upload_repo::list_tasks_v4(
+        ctx.db.pool(),
+        Some(&cid),
+        Some("all"),
+        None,
+        None,
+        None,
+        None,
+        None,
+        true,
+        100,
+        0,
+    )
+    .await
+    .unwrap();
+    assert_eq!(all_total, 1);
+    assert_eq!(all_rows[0].id, task.id);
+}

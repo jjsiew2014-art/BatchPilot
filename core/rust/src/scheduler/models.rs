@@ -161,6 +161,12 @@ pub struct ScheduledPublicationView {
     pub is_manually_modified: bool,
     pub conflict_count: i64,
     pub blocked_conflict_count: i64,
+    #[serde(default)]
+    pub linked_upload_task_id: Option<String>,
+    #[serde(default)]
+    pub linked_upload_stage: Option<String>,
+    #[serde(default)]
+    pub youtube_video_url: Option<String>,
     pub notes: String,
     pub created_at: String,
     pub updated_at: String,

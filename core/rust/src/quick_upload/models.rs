@@ -38,6 +38,8 @@ pub struct ChannelPlaylistRecord {
     pub title: String,
     pub visibility: String,
     pub source: String,
+    #[serde(default)]
+    pub sort_order: i64,
     pub last_synced_at: String,
     pub created_at: String,
     pub updated_at: String,
@@ -51,6 +53,8 @@ pub struct UpsertPlaylistEntry {
     pub visibility: String,
     #[serde(default = "default_studio_synced")]
     pub source: String,
+    #[serde(default)]
+    pub sort_order: Option<i64>,
 }
 
 #[derive(Debug, Clone, Deserialize)]
@@ -59,6 +63,8 @@ pub struct UpsertChannelPlaylistsInput {
     pub playlists: Vec<UpsertPlaylistEntry>,
     #[serde(default)]
     pub replace_synced: bool,
+    #[serde(default)]
+    pub prepend: bool,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, FromRow)]
@@ -235,6 +241,8 @@ pub struct QuickSubmitItemInput {
     pub tags: Option<Vec<String>>,
     pub playlist_name: Option<String>,
     #[serde(default)]
+    pub playlist_names: Option<Vec<String>>,
+    #[serde(default)]
     pub subtitle_enabled: bool,
     pub subtitle_path: Option<String>,
     #[serde(default)]
@@ -246,6 +254,8 @@ pub struct QuickSubmitItemInput {
     pub scheduled_local_datetime: Option<String>,
     #[serde(default)]
     pub set_as_premiere: bool,
+    #[serde(default = "default_altered_content")]
+    pub altered_content: String,
     #[serde(default)]
     pub is_simulated: bool,
     #[serde(default)]
@@ -321,4 +331,7 @@ fn default_desc_src() -> String {
 }
 fn default_private() -> String {
     "private".to_string()
+}
+fn default_altered_content() -> String {
+    "unset".to_string()
 }

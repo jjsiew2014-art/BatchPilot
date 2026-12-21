@@ -326,7 +326,7 @@ def test_packaging_privacy_audit_blocks_personal_data(tmp_path: Path) -> None:
     (dirty_dist / "jj@example.com" / "Default" / "Local State").write_text("{}", encoding="utf-8")
     (dirty_dist / "backups").mkdir(parents=True)
     (dirty_dist / "backups" / "backup.sqlite3").write_bytes(b"sqlite")
-    (dirty_dist / "yt_batch_studio.db").write_bytes(b"db")
+    (dirty_dist / "batchpilot.db").write_bytes(b"db")
     (dirty_dist / ".env").write_text("SECRET=1", encoding="utf-8")
     (dirty_dist / "desktop.log").write_text("log", encoding="utf-8")
 
@@ -337,12 +337,12 @@ def test_packaging_privacy_audit_blocks_personal_data(tmp_path: Path) -> None:
     assert "jj@example.com" in joined
     assert "Local State" in joined
     assert "backup.sqlite3" in joined
-    assert "yt_batch_studio.db" in joined
+    assert "batchpilot.db" in joined
     assert ".env" in joined
     assert "desktop.log" in joined
 
     spec_text = (repo_root / "packaging" / "windows" / "ytbs_desktop.spec").read_text(encoding="utf-8")
-    for forbidden in ("AppData", "yt_batch_studio.db", "profiles", "backups"):
+    for forbidden in ("AppData", "batchpilot.db", "profiles", "backups"):
         assert forbidden not in spec_text
 
     ps1_text = (repo_root / "packaging" / "windows" / "build_windows.ps1").read_text(encoding="utf-8")

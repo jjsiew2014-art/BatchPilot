@@ -4,7 +4,9 @@ from __future__ import annotations
 
 from dataclasses import dataclass, field
 from pathlib import Path
+import ctypes
 import re
+import sys
 from typing import Any
 
 from ytbs_workers.description.template_engine import (
@@ -15,8 +17,60 @@ from ytbs_workers.description.template_engine import (
 )
 
 
+MAX_YOUTUBE_TITLE_CHARS = 100
 MAX_YOUTUBE_TAGS_CHARS = 500
 SAFE_BATCH_SOFT_LIMIT = 10
+
+_LCMAP_SIMPLIFIED_CHINESE = 0x02000000
+_LCMAP_TRADITIONAL_CHINESE = 0x04000000
+_LC_MAP_FN = None
+
+
+def _get_win_lcmap_fn():
+    global _LC_MAP_FN
+    if _LC_MAP_FN is not None:
+        return _LC_MAP_FN
+    if sys.platform != "win32":
+        return None
+    try:
+        fn = ctypes.windll.kernel32.LCMapStringEx
+        fn.argtypes = [
+            ctypes.c_wchar_p,
+            ctypes.c_uint32,
+            ctypes.c_wchar_p,
+            ctypes.c_int,
+            ctypes.c_wchar_p,
+            ctypes.c_int,
+            ctypes.c_void_p,
+            ctypes.c_void_p,
+            ctypes.c_ssize_t,
+        ]
+        fn.restype = ctypes.c_int
+        _LC_MAP_FN = fn
+        return fn
+    except Exception:
+        return None
+
+
+def convert_chinese_script(text: str, target: str) -> str:
+    """Convert text between Simplified ('simplified') and Traditional ('traditional') Chinese."""
+    src = str(text or "")
+    if not src:
+        return src
+    if target not in ("simplified", "traditional"):
+        raise ValueError(f"Unsupported Chinese script target: {target}")
+    fn = _get_win_lcmap_fn()
+    if fn is None:
+        return src
+    flags = _LCMAP_TRADITIONAL_CHINESE if target == "traditional" else _LCMAP_SIMPLIFIED_CHINESE
+    needed = fn("zh-CN", flags, src, len(src), None, 0, None, None, 0)
+    if needed <= 0:
+        return src
+    buf = ctypes.create_unicode_buffer(needed)
+    written = fn("zh-CN", flags, src, len(src), buf, needed, None, None, 0)
+    if written <= 0:
+        return src
+    return buf[:written]
 
 
 @dataclass
@@ -29,6 +83,7 @@ class QuickBatchConfig:
     template_content: str = ""
     template_name: str = ""
     playlist_name: str = ""
+    playlist_names: list[str] = field(default_factory=list)
     audience: str = "not_made_for_kids"  # "not_made_for_kids" | "made_for_kids"
     tags: list[str] = field(default_factory=list)
     subtitle_enabled: bool = False
@@ -46,6 +101,7 @@ class QuickBatchConfig:
     window_end: str = "22:00"
     timezone: str = "UTC"
     set_as_premiere: bool = False
+    altered_content: str = "unset"  # "unset" | "no" | "yes"
     cooldown_min_sec: int = 5
     cooldown_max_sec: int = 10
 
@@ -186,6 +242,10 @@ def resolve_item_effective(
     title = str(item.get("title") or "").strip()
     if not title:
         errors.append("Video title cannot be empty.")
+    elif len(title) > MAX_YOUTUBE_TITLE_CHARS:
+        errors.append(
+            f"YouTube title exceeds {MAX_YOUTUBE_TITLE_CHARS}-character limit ({len(title)}/{MAX_YOUTUBE_TITLE_CHARS} chars)."
+        )
 
     # Thumbnail resolution (never silently pick when >1 ambiguous unless resolved)
     thumb_override = (item.get("thumbnail_override") or "").strip() or None

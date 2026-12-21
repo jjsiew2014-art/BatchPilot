@@ -34,7 +34,7 @@
 | 28 | No security challenge bypass is implemented | PASS | Zero stealth plugins, zero fingerprint spoofing, zero proxy rotation, zero CAPTCHA/2FA solvers; zero screenshots on Google login hosts |
 | 29 | Upload History works | PASS | `HistoryPage` with Channel/Stage/Visibility/Verification filters, YouTube ID/URL, Open URL, Logs, 5-Axis Evidence & Artifacts |
 | 30 | Automated tests pass | PASS | **60 / 60 automated tests passing** (29 Rust + 31 Python/Playwright Chromium/E2E/PySide6 UI) + 1 opt-in real YouTube smoke test skipped by default |
-| 31 | Windows and macOS builds remain supported | PASS | Cross-platform Rust Core, Playwright Chromium (`setup_dev.ps1`/`.sh`), `launch_yt_batch_studio.bat`/`.command` |
+| 31 | Windows and macOS builds remain supported | PASS | Cross-platform Rust Core, Playwright Chromium (`setup_dev.ps1`/`.sh`), `launch_BatchPilot.bat`/`.command` |
 | 32 | Documentation updated | PASS | Updated `README.md`, `ARCHITECTURE.md`, `DATABASE.md`, `IPC_PROTOCOL.md`, `DEVELOPMENT.md`, `CHANGELOG.md`, `docs/REAL_YOUTUBE_SMOKE_TEST.md`, `docs/PHASE4_REPORT.md` |
 
 ---

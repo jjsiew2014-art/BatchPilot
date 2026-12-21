@@ -12,6 +12,7 @@ from PySide6.QtWidgets import (
     QFileDialog,
     QFrame,
     QHBoxLayout,
+    QInputDialog,
     QLabel,
     QLineEdit,
     QListWidget,
@@ -28,7 +29,6 @@ from PySide6.QtWidgets import (
 
 from services.core_client import CoreClient
 from services.worker_manager import WorkerManager
-from ui.i18n import tr
 from ui.components.quick_upload_widgets import (
     FlowLayout,
     OverrideBadge,
@@ -36,10 +36,22 @@ from ui.components.quick_upload_widgets import (
     make_field_group,
     make_icon,
 )
+from ui.i18n import tr
 from ytbs_workers.description import (
     SUPPORTED_VARIABLES,
     TemplateContext,
     compute_clean_title,
+)
+
+_DEFAULT_NEW_TEMPLATE_BODY = (
+    "{{ title }}\n\n"
+    "{% if srt %}\n"
+    "{{ srt }}\n"
+    "{% endif %}\n\n"
+    "{% if channel_name %}\n"
+    "Subscribe to {{ channel_name }} for more music.\n"
+    "{% endif %}\n"
+    "#Music #MV"
 )
 
 
@@ -62,6 +74,11 @@ class TemplateManagerView(QWidget):
         self._channels: list[dict[str, Any]] = []
         self._channel_names: dict[str, str] = {}
         self._current_id: str | None = None
+        self._last_selected_id: str | None = None
+        self._in_new_mode: bool = False
+        self._loading_form: bool = False
+        self._saved_snapshot: dict[str, Any] = {}
+        self._loaded_version_number: int | None = None
 
         root = QVBoxLayout(self)
         root.setContentsMargins(16, 14, 16, 14)
@@ -95,14 +112,20 @@ class TemplateManagerView(QWidget):
         self._search_edit = QLineEdit()
         self._search_edit.setPlaceholderText("Filter templates...")
         self._search_edit.setClearButtonEnabled(True)
-        self._search_edit.textChanged.connect(self._apply_list_filter)
+        self._search_edit.textChanged.connect(self._on_filter_changed)
         ll.addWidget(self._search_edit)
+
+        self._scope_filter = QComboBox()
+        self._scope_filter.addItem("All Scopes", "__all__")
+        self._scope_filter.addItem("Global Only", "__global__")
+        self._scope_filter.currentIndexChanged.connect(self._on_filter_changed)
+        ll.addWidget(self._scope_filter)
 
         self._list = QListWidget()
         self._list.setObjectName("TemplateList")
         self._list.setWordWrap(True)
         self._list.setHorizontalScrollBarPolicy(Qt.ScrollBarPolicy.ScrollBarAlwaysOff)
-        self._list.currentRowChanged.connect(self._on_selected)
+        self._list.currentRowChanged.connect(self._on_list_row_changed)
         ll.addWidget(self._list, 1)
 
         ll.addWidget(make_divider())
@@ -154,11 +177,14 @@ class TemplateManagerView(QWidget):
         self._version_badge.setObjectName("ChipBadge")
         self._default_badge = OverrideBadge("Default", "custom")
         self._default_badge.setVisible(False)
+        self._dirty_badge = OverrideBadge("Unsaved", "warning")
+        self._dirty_badge.setVisible(False)
         self._status_badge = OverrideBadge("Valid Jinja2", "ready")
 
         ed_hdr.addWidget(self._editor_mode_lbl)
         ed_hdr.addWidget(self._version_badge, 0, Qt.AlignmentFlag.AlignVCenter)
         ed_hdr.addWidget(self._default_badge, 0, Qt.AlignmentFlag.AlignVCenter)
+        ed_hdr.addWidget(self._dirty_badge, 0, Qt.AlignmentFlag.AlignVCenter)
         ed_hdr.addStretch(1)
         ed_hdr.addWidget(self._status_badge, 0, Qt.AlignmentFlag.AlignVCenter)
         ml.addLayout(ed_hdr)
@@ -172,9 +198,12 @@ class TemplateManagerView(QWidget):
 
         self._name = QLineEdit()
         self._name.setPlaceholderText("e.g. Classic MV Bilingual Standard")
+        self._name.textChanged.connect(self._on_form_field_changed)
+
         self._category = QComboBox()
         self._category.setEditable(True)
         self._category.addItems(["Music", "Classic MV", "Lyrics", "Retro", "Podcast", "General"])
+        self._category.currentTextChanged.connect(self._on_form_field_changed)
 
         row1 = QHBoxLayout()
         row1.setSpacing(10)
@@ -184,8 +213,12 @@ class TemplateManagerView(QWidget):
 
         self._channel = QComboBox()
         self._channel.setMinimumWidth(0)
+        self._channel.addItem("Global (All Channels)", None)
+        self._channel.currentIndexChanged.connect(self._on_form_field_changed)
+
         self._desc = QLineEdit()
         self._desc.setPlaceholderText("Optional note describing when to use this template")
+        self._desc.textChanged.connect(self._on_form_field_changed)
 
         row2 = QHBoxLayout()
         row2.setSpacing(10)
@@ -194,9 +227,7 @@ class TemplateManagerView(QWidget):
         mgl.addLayout(row2)
 
         self._is_default = QCheckBox("Set as default template")
-        self._is_default.toggled.connect(
-            lambda checked: self._default_badge.setVisible(bool(checked))
-        )
+        self._is_default.toggled.connect(self._on_default_toggled)
         mgl.addWidget(self._is_default)
         ml.addWidget(meta_group)
 
@@ -245,28 +276,49 @@ class TemplateManagerView(QWidget):
         self._editor.setPlaceholderText(
             "Write your Jinja2 description template using {{ title }}, {{ clean_title }}, {{ srt }}, etc..."
         )
-        self._editor.textChanged.connect(self._live_validate_and_preview)
+        self._editor.textChanged.connect(self._on_editor_text_changed)
         ml.addWidget(self._editor, 1)
 
         mid_scroll.setWidget(mid_host)
         mid_outer.addWidget(mid_scroll, 1)
 
-        # Pinned footer validation + Primary Save CTA inside mid_card (always visible)
+        # Pinned footer validation + explicit mode-aware CTAs (always visible)
         mid_outer.addWidget(make_divider())
         footer_host = QWidget()
         footer = QHBoxLayout(footer_host)
         footer.setContentsMargins(16, 10, 16, 12)
-        footer.setSpacing(10)
+        footer.setSpacing(8)
         self._validation_label = QLabel("")
         self._validation_label.setWordWrap(True)
         self._validation_label.setStyleSheet("font-size: 11px; color: #38C998;")
         footer.addWidget(self._validation_label, 1)
 
-        save_btn = QPushButton("Validate && Save Template")
-        save_btn.setObjectName("PrimaryButton")
-        save_btn.setIcon(make_icon("save", "#FFFFFF", 14))
-        save_btn.clicked.connect(self._save_current)
-        footer.addWidget(save_btn, 0, Qt.AlignmentFlag.AlignVCenter)
+        self._cancel_new_btn = QPushButton("Cancel")
+        self._cancel_new_btn.setObjectName("GhostButton")
+        self._cancel_new_btn.clicked.connect(self._cancel_new_template)
+        self._cancel_new_btn.setVisible(False)
+        footer.addWidget(self._cancel_new_btn, 0, Qt.AlignmentFlag.AlignVCenter)
+
+        self._revert_btn = QPushButton("Revert")
+        self._revert_btn.setObjectName("GhostButton")
+        self._revert_btn.setToolTip("Discard unsaved edits and restore the last saved template.")
+        self._revert_btn.clicked.connect(self._revert_changes)
+        self._revert_btn.setEnabled(False)
+        footer.addWidget(self._revert_btn, 0, Qt.AlignmentFlag.AlignVCenter)
+
+        self._save_as_new_btn = QPushButton("Save as New…")
+        self._save_as_new_btn.setObjectName("SecondaryButton")
+        self._save_as_new_btn.setIcon(make_icon("copy", "#CBD5E1", 13))
+        self._save_as_new_btn.setToolTip("Create a brand-new template from the current editor without overwriting this one.")
+        self._save_as_new_btn.clicked.connect(self._save_as_new)
+        footer.addWidget(self._save_as_new_btn, 0, Qt.AlignmentFlag.AlignVCenter)
+
+        self._save_btn = QPushButton("Save Changes")
+        self._save_btn.setObjectName("PrimaryButton")
+        self._save_btn.setIcon(make_icon("save", "#FFFFFF", 14))
+        self._save_btn.clicked.connect(self._save_current)
+        footer.addWidget(self._save_btn, 0, Qt.AlignmentFlag.AlignVCenter)
+
         mid_outer.addWidget(footer_host)
         splitter.addWidget(mid_card)
 
@@ -340,24 +392,57 @@ class TemplateManagerView(QWidget):
         splitter.setSizes([275, 595, 360])
         root.addWidget(splitter, 1)
 
+        self._saved_snapshot = self._current_form_state()
+        self._update_action_buttons()
+
+    # ------------------------------------------------------------------
+    # Refresh & Data Loading
+    # ------------------------------------------------------------------
     def refresh(self) -> None:
         self._core.call_async("LIST_CHANNELS", {}, on_success=self._set_channels)
         self._core.call_async("LIST_DESCRIPTION_TEMPLATES", {}, on_success=self._set_templates)
 
+    def refresh_with_guard(self) -> None:
+        if not self._confirm_discard_if_dirty():
+            return
+        self.refresh()
+
     def _set_channels(self, res: dict[str, Any]) -> None:
         self._channels = list(res.get("channels") or [])
         self._channel_names = {str(ch["id"]): str(ch["name"]) for ch in self._channels}
+
         cur_data = self._channel.currentData()
-        self._channel.clear()
-        self._channel.addItem("Global (All Channels)", None)
-        for ch in self._channels:
-            self._channel.addItem(ch["name"], ch["id"])
-        if cur_data is not None:
-            idx = self._channel.findData(cur_data)
-            if idx >= 0:
-                self._channel.setCurrentIndex(idx)
+        cur_scope = self._scope_filter.currentData()
+
+        self._loading_form = True
+        try:
+            self._channel.blockSignals(True)
+            self._channel.clear()
+            self._channel.addItem(tr("Global (All Channels)"), None)
+            for ch in self._channels:
+                self._channel.addItem(ch["name"], ch["id"])
+            if cur_data is not None:
+                idx = self._channel.findData(cur_data)
+                if idx >= 0:
+                    self._channel.setCurrentIndex(idx)
+            self._channel.blockSignals(False)
+
+            self._scope_filter.blockSignals(True)
+            self._scope_filter.clear()
+            self._scope_filter.addItem(tr("All Scopes"), "__all__")
+            self._scope_filter.addItem(tr("Global Only"), "__global__")
+            for ch in self._channels:
+                self._scope_filter.addItem(ch["name"], str(ch["id"]))
+            if cur_scope is not None:
+                sidx = self._scope_filter.findData(cur_scope)
+                if sidx >= 0:
+                    self._scope_filter.setCurrentIndex(sidx)
+            self._scope_filter.blockSignals(False)
+        finally:
+            self._loading_form = False
+
         if self._templates:
-            self._apply_list_filter(preserve_selection=True)
+            self._apply_list_filter(preserve_selection=True, reload_editor=False)
 
     def _set_templates(self, res: dict[str, Any]) -> None:
         self._templates = list(res.get("templates") or [])
@@ -365,24 +450,117 @@ class TemplateManagerView(QWidget):
         self._lib_count_lbl.setText(str(count))
         if self._on_count_changed is not None:
             self._on_count_changed(count)
-        self._apply_list_filter(preserve_selection=True)
+        self._apply_list_filter(preserve_selection=True, reload_editor=not self._in_new_mode)
 
-    def _apply_list_filter(self, _text: str = "", *, preserve_selection: bool = False) -> None:
-        query = self._search_edit.text().strip().lower()
-        target_id = self._current_id if preserve_selection else None
-        if query:
-            self._filtered_templates = [
-                t
-                for t in self._templates
-                if query in str(t.get("name", "")).lower()
-                or query in str(t.get("category", "")).lower()
-            ]
+    # ------------------------------------------------------------------
+    # Form State & Dirty Tracking
+    # ------------------------------------------------------------------
+    def _current_form_state(self) -> dict[str, Any]:
+        return {
+            "name": self._name.text().strip(),
+            "category": self._category.currentText().strip() or "General",
+            "description": self._desc.text().strip(),
+            "content": self._editor.toPlainText(),
+            "is_default": bool(self._is_default.isChecked()),
+            "channel_id": self._channel.currentData(),
+        }
+
+    def _is_dirty(self) -> bool:
+        if not self._saved_snapshot:
+            return False
+        return self._current_form_state() != self._saved_snapshot
+
+    def _on_default_toggled(self, checked: bool) -> None:
+        self._default_badge.setVisible(bool(checked))
+        self._on_form_field_changed()
+
+    def _on_form_field_changed(self, *_args: Any) -> None:
+        if self._loading_form:
+            return
+        self._update_action_buttons()
+
+    def _on_editor_text_changed(self) -> None:
+        self._live_validate_and_preview()
+        if not self._loading_form:
+            self._loaded_version_number = None
+            self._update_action_buttons()
+
+    def _update_action_buttons(self) -> None:
+        dirty = self._is_dirty()
+        self._dirty_badge.setVisible(dirty)
+
+        if self._current_id is None:
+            # New Template mode
+            self._editor_mode_lbl.setText(tr("New Template"))
+            self._version_badge.setText(tr("Draft"))
+            self._cancel_new_btn.setVisible(True)
+            self._revert_btn.setVisible(False)
+            self._save_as_new_btn.setVisible(False)
+            self._save_btn.setText(tr("Create Template"))
+            self._save_btn.setEnabled(True)
+            self._dup_btn.setEnabled(False)
+            self._del_btn.setEnabled(False)
         else:
-            self._filtered_templates = list(self._templates)
+            # Edit Template mode
+            self._editor_mode_lbl.setText(tr("Edit Template"))
+            self._cancel_new_btn.setVisible(False)
+            self._revert_btn.setVisible(True)
+            self._revert_btn.setEnabled(dirty)
+            self._save_as_new_btn.setVisible(True)
+            self._save_btn.setText(tr("Save Changes"))
+            self._save_btn.setEnabled(dirty)
+            self._dup_btn.setEnabled(True)
+            self._del_btn.setEnabled(True)
+
+    def _confirm_discard_if_dirty(self) -> bool:
+        if not self._is_dirty():
+            return True
+        reply = QMessageBox.question(
+            self,
+            tr("Unsaved Changes"),
+            tr("You have unsaved changes in the template editor. Discard them and continue?"),
+            QMessageBox.StandardButton.Discard | QMessageBox.StandardButton.Cancel,
+            QMessageBox.StandardButton.Cancel,
+        )
+        return reply == QMessageBox.StandardButton.Discard
+
+    # ------------------------------------------------------------------
+    # Filtering & Selection
+    # ------------------------------------------------------------------
+    def _on_filter_changed(self, *_args: Any) -> None:
+        if self._loading_form:
+            return
+        self._apply_list_filter(preserve_selection=True, reload_editor=False)
+
+    def _apply_list_filter(
+        self,
+        *,
+        preserve_selection: bool = False,
+        reload_editor: bool = True,
+    ) -> None:
+        query = self._search_edit.text().strip().lower()
+        scope_val = self._scope_filter.currentData()
+        target_id = self._current_id if preserve_selection else None
+
+        filtered: list[dict[str, Any]] = []
+        for t in self._templates:
+            ch_id = t.get("channel_id")
+            if scope_val == "__global__" and ch_id is not None:
+                continue
+            if scope_val not in (None, "__all__", "__global__") and str(ch_id or "") != str(scope_val):
+                continue
+            if query:
+                if (
+                    query not in str(t.get("name", "")).lower()
+                    and query not in str(t.get("category", "")).lower()
+                ):
+                    continue
+            filtered.append(t)
+        self._filtered_templates = filtered
 
         self._list.blockSignals(True)
         self._list.clear()
-        selected_row = 0 if self._filtered_templates else -1
+        selected_row = -1
         for row_idx, t in enumerate(self._filtered_templates):
             tag = "  ★" if t.get("is_default") else ""
             ch_id = t.get("channel_id")
@@ -394,31 +572,73 @@ class TemplateManagerView(QWidget):
             self._list.addItem(item)
             if target_id and t.get("id") == target_id:
                 selected_row = row_idx
-        self._list.blockSignals(False)
+
+        if not self._in_new_mode and selected_row < 0 and self._filtered_templates and reload_editor:
+            selected_row = 0
 
         if selected_row >= 0:
             self._list.setCurrentRow(selected_row)
-            self._on_selected(selected_row)
+        else:
+            self._list.setCurrentRow(-1)
+            self._list.clearSelection()
+        self._list.blockSignals(False)
 
-    def _on_selected(self, row: int) -> None:
+        if not self._templates:
+            self._enter_new_blank_state()
+        elif reload_editor and selected_row >= 0:
+            self._load_template_into_editor(self._filtered_templates[selected_row])
+
+    def _on_list_row_changed(self, row: int) -> None:
         if not (0 <= row < len(self._filtered_templates)):
             return
-        t = self._filtered_templates[row]
-        self._current_id = t["id"]
-        self._editor_mode_lbl.setText("Edit Template")
-        self._version_badge.setText(f"v{t.get('current_version', 1)}")
-        is_def = bool(t.get("is_default", False))
-        self._default_badge.setVisible(is_def)
-        self._dup_btn.setEnabled(True)
-        self._del_btn.setEnabled(True)
+        chosen = self._filtered_templates[row]
+        if chosen.get("id") == self._current_id and not self._in_new_mode:
+            return
+        if not self._confirm_discard_if_dirty():
+            # Restore previous selection in QListWidget without triggering signal loop
+            self._list.blockSignals(True)
+            if self._in_new_mode or self._current_id is None:
+                self._list.setCurrentRow(-1)
+                self._list.clearSelection()
+            else:
+                prev_row = next(
+                    (i for i, t in enumerate(self._filtered_templates) if t.get("id") == self._current_id),
+                    -1,
+                )
+                self._list.setCurrentRow(prev_row)
+            self._list.blockSignals(False)
+            return
+        self._load_template_into_editor(chosen)
 
-        self._name.setText(t.get("name", ""))
-        self._category.setCurrentText(t.get("category", "General"))
-        self._desc.setText(t.get("description", ""))
-        self._is_default.setChecked(is_def)
-        idx = self._channel.findData(t.get("channel_id"))
-        self._channel.setCurrentIndex(idx if idx >= 0 else 0)
-        self._apply_raw_content(t.get("content", ""))
+    def _on_selected(self, row: int) -> None:
+        """Backwards-compatible alias for selecting a template row programmatically."""
+        if 0 <= row < len(self._filtered_templates):
+            self._load_template_into_editor(self._filtered_templates[row])
+
+    def _load_template_into_editor(self, t: dict[str, Any]) -> None:
+        self._in_new_mode = False
+        self._current_id = str(t["id"])
+        self._last_selected_id = self._current_id
+        self._loaded_version_number = None
+
+        self._loading_form = True
+        try:
+            self._version_badge.setText(f"v{t.get('current_version', 1)}")
+            is_def = bool(t.get("is_default", False))
+            self._default_badge.setVisible(is_def)
+
+            self._name.setText(t.get("name", ""))
+            self._category.setCurrentText(t.get("category", "General"))
+            self._desc.setText(t.get("description", ""))
+            self._is_default.setChecked(is_def)
+            idx = self._channel.findData(t.get("channel_id"))
+            self._channel.setCurrentIndex(idx if idx >= 0 else 0)
+            self._apply_raw_content(t.get("content", ""))
+        finally:
+            self._loading_form = False
+
+        self._saved_snapshot = self._current_form_state()
+        self._update_action_buttons()
         self._core.call_async(
             "LIST_TEMPLATE_VERSIONS",
             {"template_id": t["id"]},
@@ -426,7 +646,28 @@ class TemplateManagerView(QWidget):
         )
 
     def _on_version_clicked(self, item: QListWidgetItem) -> None:
-        self._editor.setPlainText(str(item.data(Qt.ItemDataRole.UserRole) or ""))
+        if self._loaded_version_number is None and not self._confirm_discard_if_dirty():
+            return
+        ver_data = item.data(Qt.ItemDataRole.UserRole)
+        if isinstance(ver_data, dict):
+            content = str(ver_data.get("content") or "")
+            ver_num = int(ver_data.get("version_number") or 1)
+        else:
+            content = str(ver_data or "")
+            ver_num = 1
+
+        self._loading_form = True
+        try:
+            self._editor.setPlainText(content)
+        finally:
+            self._loading_form = False
+        self._loaded_version_number = ver_num
+        self._live_validate_and_preview()
+        self._update_action_buttons()
+        self._validation_label.setStyleSheet("font-size: 11px; color: #F0AD55;")
+        self._validation_label.setText(
+            tr(f"Loaded v{ver_num} into editor — click 'Save Changes' to restore as a new version, or 'Revert' to cancel.")
+        )
 
     def _apply_raw_content(self, raw_content: str) -> None:
         self._editor.setPlainText(raw_content)
@@ -437,13 +678,19 @@ class TemplateManagerView(QWidget):
         self._versions_count_badge.setText(str(len(versions)))
         for v in versions:
             it = QListWidgetItem(f"v{v['version_number']} · {str(v['created_at'])[:19]}")
-            it.setData(Qt.ItemDataRole.UserRole, v.get("content", ""))
+            it.setData(
+                Qt.ItemDataRole.UserRole,
+                {"version_number": v.get("version_number", 1), "content": v.get("content", "")},
+            )
             self._versions_list.addItem(it)
 
     def _insert_variable(self, var_name: str) -> None:
         self._editor.insertPlainText(f"{{{{ {var_name} }}}}")
         self._editor.setFocus()
 
+    # ------------------------------------------------------------------
+    # Live Validation & Preview
+    # ------------------------------------------------------------------
     def _sample_context(self) -> TemplateContext:
         sample_p1 = "龙飘飘"
         sample_p2 = " - "
@@ -471,6 +718,14 @@ class TemplateManagerView(QWidget):
         src = self._editor.toPlainText()
         line_cnt = max(1, src.count("\n") + 1) if src else 1
         self._editor_stats_lbl.setText(tr(f"{len(src)} chars · {line_cnt} lines"))
+
+        if not src.strip():
+            self._status_badge.set_state("Empty", "warning")
+            self._validation_label.setStyleSheet("font-size: 11px; color: #F0AD55;")
+            self._validation_label.setText(tr("Template content cannot be empty."))
+            self._preview.clear()
+            self._preview_chars_lbl.setText(tr("0 / 5,000 chars"))
+            return
 
         ctx = self._sample_context()
         res = self._workers.inspect_template(src, ctx)
@@ -502,89 +757,301 @@ class TemplateManagerView(QWidget):
             self._validation_label.setStyleSheet("font-size: 11px; color: #F16D75;")
             self._validation_label.setText(str(exc))
 
-    def _new_blank(self) -> None:
+    # ------------------------------------------------------------------
+    # New / Save / Save as New / Overwrite / Revert / Duplicate / Delete
+    # ------------------------------------------------------------------
+    def _enter_new_blank_state(self) -> None:
+        self._in_new_mode = True
         self._current_id = None
+        self._loaded_version_number = None
+
+        self._list.blockSignals(True)
+        self._list.setCurrentRow(-1)
         self._list.clearSelection()
-        self._editor_mode_lbl.setText(tr("New Template"))
-        self._version_badge.setText(tr("Draft"))
-        self._default_badge.setVisible(False)
-        self._dup_btn.setEnabled(False)
-        self._del_btn.setEnabled(False)
-        self._name.clear()
-        self._desc.clear()
-        self._is_default.setChecked(False)
-        self._editor.setPlainText(
-            "{{ title }}\n\n{% if srt %}\n{{ srt }}\n{% endif %}\n\n{% if channel_name %}\nSubscribe to {{ channel_name }} for more music.\n{% endif %}\n#Music #MV"
-        )
-        self._versions_list.clear()
-        self._versions_count_badge.setText("0")
+        self._list.blockSignals(False)
+
+        self._loading_form = True
+        try:
+            self._default_badge.setVisible(False)
+            self._name.clear()
+            self._category.setCurrentText("General")
+            self._channel.setCurrentIndex(0)
+            self._desc.clear()
+            self._is_default.setChecked(False)
+            self._editor.setPlainText(_DEFAULT_NEW_TEMPLATE_BODY)
+            self._versions_list.clear()
+            self._versions_count_badge.setText("0")
+        finally:
+            self._loading_form = False
+
+        self._saved_snapshot = self._current_form_state()
+        self._update_action_buttons()
         self._name.setFocus()
+
+    def _new_blank(self) -> None:
+        if not self._confirm_discard_if_dirty():
+            return
+        self._enter_new_blank_state()
+
+    def _cancel_new_template(self) -> None:
+        if not self._confirm_discard_if_dirty():
+            return
+        self._in_new_mode = False
+        target = next(
+            (t for t in self._templates if str(t.get("id")) == str(self._last_selected_id or "")),
+            self._templates[0] if self._templates else None,
+        )
+        if target is not None:
+            self._current_id = str(target["id"])
+            self._apply_list_filter(preserve_selection=True, reload_editor=True)
+        else:
+            self._enter_new_blank_state()
+
+    def _revert_changes(self) -> None:
+        if not self._current_id:
+            return
+        existing = next(
+            (t for t in self._templates if str(t.get("id")) == str(self._current_id)),
+            None,
+        )
+        if existing is not None:
+            self._load_template_into_editor(existing)
+            self._notify("Reverted unsaved template changes.")
+
+    def _find_template_by_name(
+        self, name: str, *, exclude_id: str | None = None
+    ) -> dict[str, Any] | None:
+        target = name.strip().lower()
+        if not target:
+            return None
+        for t in self._templates:
+            if exclude_id and str(t.get("id")) == str(exclude_id):
+                continue
+            if str(t.get("name") or "").strip().lower() == target:
+                return t
+        return None
+
+    def _prompt_overwrite_existing(self, existing: dict[str, Any]) -> bool:
+        ex_name = str(existing.get("name") or "")
+        ex_ver = int(existing.get("current_version") or 1)
+        ch_id = existing.get("channel_id")
+        scope = self._channel_names.get(str(ch_id), "Channel") if ch_id else tr("Global")
+        box = QMessageBox(self)
+        box.setIcon(QMessageBox.Icon.Warning)
+        box.setWindowTitle(tr("Template Already Exists"))
+        box.setText(
+            tr(
+                f"A template named '{ex_name}' (v{ex_ver} · {scope}) already exists.\n\n"
+                "Do you want to overwrite it and record a new version?"
+            )
+        )
+        overwrite_btn = box.addButton(tr("Overwrite Existing"), QMessageBox.ButtonRole.AcceptRole)
+        box.addButton(QMessageBox.StandardButton.Cancel)
+        box.exec()
+        return box.clickedButton() is overwrite_btn
+
+    def _validate_before_save(self, name: str, src: str) -> bool:
+        if not name:
+            self._notify("Template name is required.", True)
+            self._name.setFocus()
+            return False
+        if not src.strip():
+            self._notify("Template content cannot be empty.", True)
+            self._editor.setFocus()
+            return False
+        check = self._workers.inspect_template(src)
+        if not check.is_valid:
+            self._notify(f"Fix template before saving: {check.syntax_error}", True)
+            return False
+        return True
+
+    def _build_payload(self, name: str) -> dict[str, Any]:
+        return {
+            "name": name,
+            "category": self._category.currentText().strip() or "General",
+            "description": self._desc.text().strip(),
+            "content": self._editor.toPlainText(),
+            "is_default": self._is_default.isChecked(),
+            "channel_id": self._channel.currentData(),
+        }
 
     def _save_current(self) -> None:
         name = self._name.text().strip()
         src = self._editor.toPlainText()
-        check = self._workers.inspect_template(src)
-        if not name:
-            self._notify("Template name is required.", True)
+        if not self._validate_before_save(name, src):
             return
-        if not check.is_valid:
-            self._notify(f"Fix template before saving: {check.syntax_error}", True)
-            return
-        payload: dict[str, Any] = {
-            "name": name,
-            "category": self._category.currentText().strip() or "General",
-            "description": self._desc.text().strip(),
-            "content": src,
-            "is_default": self._is_default.isChecked(),
-            "channel_id": self._channel.currentData(),
-        }
+        payload = self._build_payload(name)
+
         if self._current_id:
+            if not self._is_dirty():
+                self._notify("No unsaved changes to save.")
+                return
+            collision = self._find_template_by_name(name, exclude_id=self._current_id)
+            if collision is not None:
+                QMessageBox.warning(
+                    self,
+                    tr("Template Already Exists"),
+                    tr(
+                        f"Another template named '{collision['name']}' already exists.\n"
+                        "Please choose a different name, or select that template directly to overwrite it."
+                    ),
+                )
+                self._name.setFocus()
+                return
             payload["id"] = self._current_id
             self._core.call_async(
                 "UPDATE_DESCRIPTION_TEMPLATE",
                 payload,
-                on_success=lambda _r: (self._notify("Template saved (new version recorded)."), self.refresh()),
+                on_success=self._on_updated_template,
                 on_error=lambda err: self._notify(f"Save template failed: {err}", True),
             )
-        else:
+            return
+
+        # New Template mode: check for name collision and offer explicit Overwrite
+        existing = self._find_template_by_name(name)
+        if existing is not None:
+            if not self._prompt_overwrite_existing(existing):
+                self._name.setFocus()
+                return
+            payload["id"] = str(existing["id"])
+            self._current_id = str(existing["id"])
+            self._in_new_mode = False
             self._core.call_async(
-                "CREATE_DESCRIPTION_TEMPLATE",
+                "UPDATE_DESCRIPTION_TEMPLATE",
                 payload,
-                on_success=self._on_created_template,
-                on_error=lambda err: self._notify(f"Create template failed: {err}", True),
+                on_success=lambda r: self._on_updated_template(
+                    r, message="Existing template overwritten (new version recorded)."
+                ),
+                on_error=lambda err: self._notify(f"Overwrite template failed: {err}", True),
             )
+            return
+
+        self._core.call_async(
+            "CREATE_DESCRIPTION_TEMPLATE",
+            payload,
+            on_success=self._on_created_template,
+            on_error=lambda err: self._notify(f"Create template failed: {err}", True),
+        )
+
+    def _save_as_new(self) -> None:
+        src = self._editor.toPlainText()
+        if not src.strip():
+            self._notify("Template content cannot be empty.", True)
+            self._editor.setFocus()
+            return
+        check = self._workers.inspect_template(src)
+        if not check.is_valid:
+            self._notify(f"Fix template before saving: {check.syntax_error}", True)
+            return
+
+        cur_name = self._name.text().strip()
+        orig_name = str(self._saved_snapshot.get("name") or "").strip()
+        suggested = cur_name if (cur_name and cur_name.lower() != orig_name.lower()) else f"{cur_name or 'Template'} (Copy)"
+
+        new_name, ok = QInputDialog.getText(
+            self,
+            tr("Save as New Template"),
+            tr("New template name:"),
+            text=suggested,
+        )
+        if not ok:
+            return
+        new_name = new_name.strip()
+        if not new_name:
+            self._notify("Template name is required.", True)
+            return
+
+        payload = self._build_payload(new_name)
+        existing = self._find_template_by_name(new_name)
+        if existing is not None:
+            if not self._prompt_overwrite_existing(existing):
+                return
+            payload["id"] = str(existing["id"])
+            self._current_id = str(existing["id"])
+            self._in_new_mode = False
+            self._core.call_async(
+                "UPDATE_DESCRIPTION_TEMPLATE",
+                payload,
+                on_success=lambda r: self._on_updated_template(
+                    r, message="Existing template overwritten (new version recorded)."
+                ),
+                on_error=lambda err: self._notify(f"Overwrite template failed: {err}", True),
+            )
+            return
+
+        self._core.call_async(
+            "CREATE_DESCRIPTION_TEMPLATE",
+            payload,
+            on_success=self._on_created_template,
+            on_error=lambda err: self._notify(f"Create template failed: {err}", True),
+        )
 
     def _on_created_template(self, res: dict[str, Any]) -> None:
         created = res.get("template") or res
         if isinstance(created, dict) and created.get("id"):
             self._current_id = str(created["id"])
+            self._last_selected_id = self._current_id
+        self._in_new_mode = False
+        self._saved_snapshot = self._current_form_state()
+        self._update_action_buttons()
         self._notify("Template created.")
+        self.refresh()
+
+    def _on_updated_template(
+        self,
+        res: dict[str, Any],
+        *,
+        message: str = "Template saved (new version recorded).",
+    ) -> None:
+        updated = res.get("template") or res
+        if isinstance(updated, dict) and updated.get("id"):
+            self._current_id = str(updated["id"])
+            self._last_selected_id = self._current_id
+        self._in_new_mode = False
+        self._loaded_version_number = None
+        self._saved_snapshot = self._current_form_state()
+        self._update_action_buttons()
+        self._notify(message)
         self.refresh()
 
     def _duplicate_current(self) -> None:
         if not self._current_id:
             self._notify("Select a template to duplicate.", True)
             return
+        if not self._confirm_discard_if_dirty():
+            return
         self._core.call_async(
             "DUPLICATE_DESCRIPTION_TEMPLATE",
             {"id": self._current_id},
-            on_success=lambda _r: (self._notify("Template duplicated."), self.refresh()),
+            on_success=self._on_duplicated_template,
             on_error=lambda err: self._notify(f"Duplicate failed: {err}", True),
         )
+
+    def _on_duplicated_template(self, res: dict[str, Any]) -> None:
+        dup = res.get("template") or res
+        if isinstance(dup, dict) and dup.get("id"):
+            self._current_id = str(dup["id"])
+            self._last_selected_id = self._current_id
+        self._in_new_mode = False
+        self._notify("Template duplicated.")
+        self.refresh()
 
     def _delete_current(self) -> None:
         if not self._current_id:
             return
         reply = QMessageBox.question(
             self,
-            "Delete Template",
-            f"Delete template '{self._name.text()}'?",
+            tr("Delete Template"),
+            tr(f"Delete template '{self._name.text()}'?"),
             QMessageBox.StandardButton.Yes | QMessageBox.StandardButton.No,
         )
         if reply != QMessageBox.StandardButton.Yes:
             return
         del_id = self._current_id
         self._current_id = None
+        if self._last_selected_id == del_id:
+            self._last_selected_id = None
+        self._in_new_mode = False
         self._core.call_async(
             "DELETE_DESCRIPTION_TEMPLATE",
             {"id": del_id},

@@ -12,7 +12,9 @@ for _p in (_WORKERS_SRC, _DESKTOP_DIR):
     if _p.is_dir() and str(_p) not in sys.path:
         sys.path.insert(0, str(_p))
 
-from app import run  # noqa: E402
+from app import run, run_startup_smoke  # noqa: E402
 
 if __name__ == "__main__":
+    if len(sys.argv) == 3 and sys.argv[1] == "--startup-smoke-test":
+        sys.exit(run_startup_smoke(Path(sys.argv[2])))
     sys.exit(run())

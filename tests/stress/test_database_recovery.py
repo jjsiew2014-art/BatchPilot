@@ -109,7 +109,7 @@ def test_backup_creation_and_restore_to_isolated_temp_location(tmp_path: Path) -
 
         restored_dir = tmp_path / "restored_appdata"
         (restored_dir / "database").mkdir(parents=True, exist_ok=True)
-        restored_db_path = restored_dir / "database" / "yt_batch_studio.db"
+        restored_db_path = restored_dir / "database" / "batchpilot.db"
 
         res = core.call(
             "RESTORE_BACKUP_TO_TEMP",
@@ -141,7 +141,7 @@ def test_v8_phase4_to_v10_phase5_non_destructive_upgrade_and_corruption_guard(tm
     """Migrate a genuine Phase 1-4 (schema v8) DB to v10 preserving every row & creating pre-migration backup."""
     legacy_dir = tmp_path / "legacy_v8_appdata"
     (legacy_dir / "database").mkdir(parents=True, exist_ok=True)
-    db_file = legacy_dir / "database" / "yt_batch_studio.db"
+    db_file = legacy_dir / "database" / "batchpilot.db"
 
     now = datetime.now(timezone.utc).isoformat()
     v1_to_v8 = [
@@ -216,3 +216,83 @@ def test_v8_phase4_to_v10_phase5_non_destructive_upgrade_and_corruption_guard(tm
         assert not target_bad.exists()
     finally:
         core.stop()
+
+
+def test_legacy_database_migrates_to_batchpilot_db_preserving_records_and_settings(tmp_path: Path) -> None:
+    """Upgrading from pre-v1.0.5 legacy DB preserves WAL records & settings even when stale batchpilot.db has auto-saved settings."""
+    # Seed a legacy DB file with channel, imported video, and settings
+    legacy_dir = tmp_path / "upgrade_appdata"
+    src_core = CoreClient(data_dir=legacy_dir)
+    src_core.start()
+    try:
+        ch1 = src_core.call("CREATE_CHANNEL", {"name": "Preserved Channel"})
+        src_core.call("SET_SETTING", {"key": "ui.language", "value": "zh_CN"})
+        vp = tmp_path / "legacy_wal.mp4"
+        vp.write_bytes(b"LEGACY_VIDEO_PAYLOAD")
+        src_core.call("IMPORT_VIDEOS", {"file_paths": [str(vp)], "auto_match_captions": False})
+    finally:
+        src_core.stop()
+
+    db_dir = legacy_dir / "database"
+    new_db = db_dir / "batchpilot.db"
+    legacy_db = db_dir / ("yt_" + "batch_" + "studio.db")
+    new_db.rename(legacy_db)
+    for suf in ("-wal", "-shm"):
+        p = db_dir / f"batchpilot.db{suf}"
+        if p.exists():
+            p.rename(db_dir / f"{legacy_db.name}{suf}")
+
+    # Write an uncheckpointed transaction directly into the legacy DB's WAL journal (must be captured by VACUUM INTO!)
+    wal_conn = sqlite3.connect(str(legacy_db))
+    wal_conn.execute("PRAGMA journal_mode=WAL;")
+    wal_conn.execute(
+        "INSERT INTO channels (id, name, url, is_enabled, notes, created_at, updated_at) "
+        "VALUES ('ch-wal-only', 'WAL Channel', 'https://youtube.com/@wal', 1, 'wal-note', '2026-12-14T00:00:00Z', '2026-12-14T00:00:00Z')"
+    )
+    wal_conn.commit()
+    wal_conn.close()
+
+    # Simulate user having already launched an unpatched v1.0.5 once:
+    # batchpilot.db exists with 0 domain records AND 1 auto-saved setting row (`quick_upload.last_folder_dir`)
+    stale_conn = sqlite3.connect(str(new_db))
+    stale_conn.execute("CREATE TABLE IF NOT EXISTS channels (id TEXT PRIMARY KEY)")
+    stale_conn.execute("CREATE TABLE IF NOT EXISTS settings (key TEXT PRIMARY KEY, value_json TEXT, updated_at TEXT)")
+    stale_conn.execute(
+        "INSERT INTO settings (key, value_json, updated_at) VALUES ('quick_upload.last_folder_dir', '\"D:/Videos\"', '2026-12-15T00:00:00Z')"
+    )
+    stale_conn.commit()
+    stale_conn.close()
+
+    # Booting patched v1.0.5 must recover ALL legacy records + uncheckpointed WAL + settings into batchpilot.db
+    upgraded = CoreClient(data_dir=legacy_dir)
+    upgraded.start()
+    try:
+        channels = upgraded.call("LIST_CHANNELS", {})["channels"]
+        names = {c["name"] for c in channels}
+        assert names == {"Preserved Channel", "WAL Channel"}
+
+        videos = upgraded.call("LIST_VIDEOS", {})["videos"]
+        assert len(videos) == 1
+        assert videos[0]["filename"] == "legacy_wal.mp4"
+
+        settings_res = upgraded.call("GET_SETTINGS", {})
+        assert settings_res["settings"]["ui.language"] == "zh_CN"
+        assert settings_res["settings"]["core.legacy_db_migrated"] is True
+        assert new_db.is_file()
+        # Original legacy DB remains untouched on disk for rollback safety
+        assert legacy_db.is_file()
+        assert list((legacy_dir / "backups").glob("batchpilot_pre_legacy_migration_*.db"))
+
+        # Delete all channels, then restart -> idempotency marker prevents re-importing legacy DB!
+        for ch in channels:
+            upgraded.call("DELETE_CHANNEL", {"id": ch["id"]})
+    finally:
+        upgraded.stop()
+
+    restarted = CoreClient(data_dir=legacy_dir)
+    restarted.start()
+    try:
+        assert restarted.call("LIST_CHANNELS", {})["channels"] == []
+    finally:
+        restarted.stop()
+

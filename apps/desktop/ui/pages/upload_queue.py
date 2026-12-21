@@ -174,7 +174,7 @@ class UploadQueuePage(QWidget):
         title_row.addStretch(1)
 
         sub = QLabel(
-            "YouTube Studio Playwright upload engine, scheduler handoff, verification, and safe recovery"
+            "Pending and active uploads waiting to run or needing attention · Completed uploads move to Upload History"
         )
         sub.setObjectName("PageSubtitle")
         title_box.addLayout(title_row)
@@ -245,20 +245,18 @@ class UploadQueuePage(QWidget):
 
         self._state_filter = QComboBox()
         for label, val in [
-            ("All Stages", "all"),
-            ("Queued", "queued"),
-            ("Preparing", "preparing"),
-            ("Uploading", "uploading"),
-            ("Processing", "processing"),
+            ("Pending & Active", "pending_active"),
+            ("Queued Only", "queued"),
+            ("Uploading / Active", "active"),
             ("Awaiting Confirmation", "awaiting_confirmation"),
-            ("Verifying", "verifying"),
-            ("Completed", "completed"),
             ("Requires Attention", "requires_attention"),
             ("Failed", "failed"),
+            ("Completed (History)", "completed"),
             ("Cancelled", "cancelled"),
+            ("All Stages", "all"),
         ]:
             self._state_filter.addItem(label, val)
-        self._state_filter.setMinimumWidth(160)
+        self._state_filter.setMinimumWidth(175)
         self._state_filter.currentIndexChanged.connect(lambda _i: self.refresh())
 
         self._clear_filters_btn = QPushButton("Clear")
@@ -266,16 +264,16 @@ class UploadQueuePage(QWidget):
         self._clear_filters_btn.setVisible(False)
         self._clear_filters_btn.clicked.connect(self._reset_filters)
 
+        self._sum_queued_badge = OverrideBadge("0 Queued", "inherited")
         self._sum_active_badge = OverrideBadge("0 Active", "inherited")
-        self._sum_completed_badge = OverrideBadge("0 Completed", "inherited")
         self._sum_attention_badge = OverrideBadge("0 Attention", "inherited")
 
         f_lay.addWidget(self._search_edit, 2)
         f_lay.addWidget(self._state_filter)
         f_lay.addWidget(self._clear_filters_btn)
         f_lay.addStretch(1)
+        f_lay.addWidget(self._sum_queued_badge)
         f_lay.addWidget(self._sum_active_badge)
-        f_lay.addWidget(self._sum_completed_badge)
         f_lay.addWidget(self._sum_attention_badge)
         root.addWidget(filter_bar)
 
@@ -642,25 +640,25 @@ class UploadQueuePage(QWidget):
         target_id = str(cur["id"]) if cur else self._selected_task_id
 
         query = self._search_edit.text().strip().lower()
-        stage_val = self._state_filter.currentData() or "all"
-        self._clear_filters_btn.setVisible(bool(query) or stage_val != "all")
+        stage_val = self._state_filter.currentData() or "pending_active"
+        self._clear_filters_btn.setVisible(bool(query) or stage_val != "pending_active")
 
         total = len(self._tasks)
         self._count_badge.setText(tr(f"{total} {'task' if total == 1 else 'tasks'}"))
 
-        active_stages = {"preparing", "browser_starting", "authenticating", "uploading", "processing", "details_saving", "visibility_configuring", "verifying"}
+        active_stages = {"preparing", "browser_starting", "authenticating", "uploading", "processing", "details_saving", "thumbnail_saving", "visibility_configuring", "verifying"}
+        queued_cnt = 0
         active_cnt = 0
-        comp_cnt = 0
         attn_cnt = 0
         filtered: list[dict[str, Any]] = []
 
         for t in self._tasks:
             st = str(t.get("upload_stage") or t.get("state") or "queued")
-            if st in active_stages:
+            if st == "queued":
+                queued_cnt += 1
+            elif st in active_stages:
                 active_cnt += 1
-            elif st == "completed":
-                comp_cnt += 1
-            elif st in ("failed", "requires_attention"):
+            elif st in ("failed", "requires_attention", "awaiting_confirmation"):
                 attn_cnt += 1
 
             if query:
@@ -669,11 +667,11 @@ class UploadQueuePage(QWidget):
                     continue
             filtered.append(t)
 
+        self._sum_queued_badge.set_state(
+            f"{queued_cnt} Queued", "ready" if queued_cnt else "inherited"
+        )
         self._sum_active_badge.set_state(
             f"{active_cnt} Active", "custom" if active_cnt else "inherited"
-        )
-        self._sum_completed_badge.set_state(
-            f"{comp_cnt} Completed", "ready" if comp_cnt else "inherited"
         )
         self._sum_attention_badge.set_state(
             f"{attn_cnt} Attention", "error" if attn_cnt else "inherited"

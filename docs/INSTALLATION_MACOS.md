@@ -53,7 +53,7 @@ Applies hardened runtime with [entitlements.plist](../packaging/macos/entitlemen
 ## 4. User Data Locations & Privacy Permissions
 
 - **Application Data Directory:** `~/Library/Application Support/YTBatchStudio/`
-  - `database/yt_batch_studio.db` (SQLite 3 database)
+  - `database/batchpilot.db` (SQLite 3 database)
   - `backups/` (automated pre-migration & manual `VACUUM INTO` backups)
   - `profiles/` (isolated per-channel Chromium profiles, POSIX `0o700`)
   - `reports/` (CSV, JSON, HTML reports)

@@ -9,7 +9,9 @@ from PyInstaller.utils.hooks import collect_data_files, collect_submodules
 REPO_ROOT = os.path.abspath(os.path.join(SPECPATH, "..", ".."))
 DESKTOP_DIR = os.path.join(REPO_ROOT, "apps", "desktop")
 WORKERS_SRC = os.path.join(REPO_ROOT, "workers", "python", "src")
-VENV_SITE = os.path.join(REPO_ROOT, ".venv", "Lib", "site-packages")
+# Do not inject a different interpreter's site-packages into Analysis. Qt hooks
+# run in isolated subprocesses; mixing their global DLLs with venv .pyd files
+# can bundle two copies of QtMultimedia and break QVideoWidget construction.
 CORE_BIN = os.path.join(REPO_ROOT, "core", "rust", "target", "release", "ytbs-core.exe")
 
 if not os.path.isfile(CORE_BIN):
@@ -61,7 +63,7 @@ binaries = [
 
 a = Analysis(
     [os.path.join(DESKTOP_DIR, "main.py")],
-    pathex=[DESKTOP_DIR, WORKERS_SRC, VENV_SITE],
+    pathex=[DESKTOP_DIR, WORKERS_SRC],
     binaries=binaries,
     datas=datas,
     hiddenimports=hiddenimports,

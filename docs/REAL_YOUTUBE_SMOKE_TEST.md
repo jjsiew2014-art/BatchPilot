@@ -5,7 +5,7 @@ Normal automated CI tests (`scripts/run_tests.ps1` and `scripts/run_tests.sh`) *
 When you are ready to run a controlled live smoke test against **your own explicitly authorized test YouTube channel**:
 
 ## 1. Prerequisites
-1. Launch **YT Batch Studio** (`launch_yt_batch_studio.bat` on Windows or `launch_yt_batch_studio.command` on macOS).
+1. Launch **BatchPilot** (`launch_BatchPilot.bat` on Windows or `launch_BatchPilot.command` on macOS).
 2. Create or select your **Test Channel** in the **Channels** page.
 3. Click **Open Browser (Login)** on that channel.
 4. Sign in manually to Google and YouTube Studio in the visible Chromium window, completing any 2FA or security verification manually. Close the browser once YouTube Studio shows the intended channel.

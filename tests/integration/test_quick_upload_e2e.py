@@ -291,6 +291,8 @@ def test_b_quick_upload_ui_config_playlists_audience_tags_srt_and_screenshots(
         assert quick.current_config().audience == "not_made_for_kids"
 
         # Verify Approved Description option removed and remaining 3 options laid out equally on a single row (None -> Template -> TXT)
+        quick.open_batch_setting("description")
+        qtbot.wait(20)
         assert not hasattr(quick, "desc_mode_approved")
         assert quick.desc_mode_none.y() == quick.desc_mode_template.y() == quick.desc_mode_txt.y()
         assert quick.desc_mode_none.x() < quick.desc_mode_template.x() < quick.desc_mode_txt.x()
@@ -344,7 +346,9 @@ def test_b_quick_upload_ui_config_playlists_audience_tags_srt_and_screenshots(
                 timeout=25000,
             )
 
-        # 4. Tags visible by default + 500-char validation + cooldown moved to Section 08 Advanced Settings
+        # 4. Tags tile opens inline drawer + 500-char validation + cooldown moved to Step 2 Schedule
+        quick.open_batch_setting("tags")
+        qtbot.wait(20)
         assert not hasattr(quick, "advanced_body")
         assert not hasattr(quick, "end_screens_notice")
         assert not hasattr(quick, "cards_notice")
@@ -371,19 +375,13 @@ def test_b_quick_upload_ui_config_playlists_audience_tags_srt_and_screenshots(
         assert quick.start_batch_btn.isEnabled() is True
 
         # Enable Schedule for Screenshot 2
+        quick.set_step(1)
         quick.vis_schedule.setChecked(True)
         tomorrow = QDate.currentDate().addDays(1)
         quick.sched_start_date.setDate(tomorrow)
         quick.sched_end_date.setDate(tomorrow.addDays(2))
         quick.sched_max_per_day.setValue(4)
-        qtbot.wait(40)
-        quick._left_scroll.verticalScrollBar().setValue(
-            quick._left_scroll.verticalScrollBar().maximum()
-        )
-        quick._right_scroll.verticalScrollBar().setValue(
-            quick._right_scroll.verticalScrollBar().maximum()
-        )
-        qtbot.wait(80)
+        qtbot.wait(60)
         win.grab().save(str(SCREENSHOT_DIR / "quick_upload_advanced_and_schedule.png"))
 
         # 5. Verify Send to Upload Queue button queues tasks into Upload Queue without launching Playwright
@@ -892,7 +890,9 @@ def test_g_quick_upload_cooldown_and_soft_limit_guardrails(qtbot, tmp_path: Path
     core, _events, workers, win = _boot_styled_stack(data_dir, qtbot)
     try:
         ch = _seed_channel(core, data_dir)
+        win.switch_page("quick_upload")
         quick = win.pages["quick_upload"]
+        quick.show()
         quick._studio_url_override = "http://127.0.0.1:1"
         quick.refresh()
         quick.scan_folder(str(media_dir), stability_ms=10)
@@ -983,7 +983,9 @@ def test_h_quick_upload_fixes_verification(qtbot, tmp_path: Path, monkeypatch) -
     core, _events, workers, win = _boot_styled_stack(data_dir, qtbot)
     try:
         ch = _seed_channel(core, data_dir)
+        win.switch_page("quick_upload")
         quick = win.pages["quick_upload"]
+        quick.show()
         quick._studio_url_override = "http://127.0.0.1:1"
         quick.refresh()
         quick.scan_folder(str(media_dir), stability_ms=10)
@@ -1224,9 +1226,11 @@ def test_i_playlist_persistence_across_restart_and_video_elements_ui_defaults(
         quick1 = win1.pages["quick_upload"]
         quick1.refresh()
 
-        # Verify Section 06 card title & 5s-10s cooldown defaults
+        # Verify Batch Settings tiles & 5s-10s cooldown defaults
         label_texts = [lbl.text() for lbl in quick1.findChildren(QLabel)]
-        assert "Video Elements" in label_texts
+        assert "Batch Settings" in label_texts
+        assert "Tags" in label_texts
+        assert "Subtitles" in label_texts
         assert "Tags, SRT Subtitles && Video Elements" not in label_texts
         assert quick1.cooldown_min_spin.value() == 5
         assert quick1.cooldown_max_spin.value() == 10
@@ -1773,6 +1777,7 @@ def test_l_queue_scroll_preserved_and_schedule_date_step_buttons(qtbot, tmp_path
         assert vbar.value() == target_scroll
 
         # Schedule QDateEdit controls must expose visible, working Up/Down date adjustment buttons
+        quick.set_step(1)
         quick.vis_schedule.setChecked(True)
         qtbot.wait(40)
 
@@ -2000,6 +2005,7 @@ def test_o_quick_upload_local_timezone_default_persistence_and_mismatch_warning(
         assert quick.current_config().timezone == sys_tz
         assert "(UTC" in quick.sched_timezone_combo.itemText(1)
 
+        quick.set_step(1)
         quick.vis_schedule.setChecked(True)
         quick.sched_first_time.setTime(QTime(10, 0))
         qtbot.wait(20)
@@ -2031,5 +2037,186 @@ def test_o_quick_upload_local_timezone_default_persistence_and_mismatch_warning(
         workers.shutdown()
         win.close()
         core.stop()
+
+
+def test_p_youtube_title_100_char_limit_and_upload_freeze_state(
+    qtbot, tmp_path: Path, monkeypatch
+) -> None:
+    """Test P: Enforce 100-char YouTube title limit and freeze Quick Upload UI during batch upload."""
+    import asyncio
+    from PySide6.QtTest import QTest
+    from ui.dialogs import BatchRenameDialog
+    from ui.pages.quick_upload_helpers import MAX_YOUTUBE_TITLE_CHARS, validate_quick_batch
+    from ytbs_workers.youtube_studio.services.upload_service import StudioUploadOutcome, YouTubeStudioUploadService
+
+    data_dir = tmp_path / "appdata_p"
+    media_dir = tmp_path / "folder_p"
+    media_dir.mkdir(parents=True)
+    long_stem = "A" * 105
+    (media_dir / f"{long_stem}.mp4").write_bytes(b"VID_LONG")
+    (media_dir / "Short_Song.mp4").write_bytes(b"VID_SHORT")
+
+    core, _events, workers, win = _boot_styled_stack(data_dir, qtbot)
+    try:
+        ch = _seed_channel(core, data_dir)
+        win.switch_page("quick_upload")
+        quick = win.pages["quick_upload"]
+        quick.show()
+        quick._studio_url_override = "http://127.0.0.1:1"
+        quick.refresh()
+        quick.scan_folder(str(media_dir), stability_ms=10)
+
+        # 1. Scanned 105-char title is flagged INVALID & blocks upload
+        assert MAX_YOUTUBE_TITLE_CHARS == 100
+        res_by_name = {Path(r["video_path"]).name: r for r in quick._resolved_items}
+        long_res = res_by_name[f"{long_stem}.mp4"]
+        assert long_res["computed_status"] == "INVALID"
+        assert any("100" in err for err in long_res["errors"])
+        ok, blocking, _ = validate_quick_batch(quick._resolved_items, quick.current_config(), ch, None)
+        assert ok is False
+        assert any("100" in b for b in blocking)
+
+        # Deselect long item; focus Short_Song and verify Inspector enforces 100-char cap
+        for idx, it in enumerate(quick._items):
+            if it["filename"] == f"{long_stem}.mp4":
+                it["selected"] = False
+            else:
+                it["selected"] = True
+                short_row = idx
+        quick._recompute_and_refresh_tables()
+        quick.preview_table.selectRow(short_row)
+        qtbot.wait(20)
+
+        assert quick.insp_title_edit.maxLength() == 100
+        quick.insp_title_edit.clear()
+        quick.insp_title_edit.setFocus()
+        QTest.keyClicks(quick.insp_title_edit, "X" * 108)
+        assert len(quick.insp_title_edit.text()) == 100
+        assert "100 / 100" in quick._insp_title_counter_label.text()
+
+        # BatchRenameDialog blocks applying a rename that exceeds 100 chars
+        dlg = BatchRenameDialog(quick._items, parent=quick)
+        dlg.prefix_01_edit.setText("P" * 20)
+        qtbot.wait(10)
+        assert dlg.apply_btn.isEnabled() is False
+        assert "100" in dlg._error_lbl.text()
+        dlg.close()
+
+        # 2. Freeze Quick Upload UI during batch upload, keeping only bottom progress + Stop Upload operable
+        quick.vis_private.setChecked(True)
+        quick.cooldown_min_spin.setValue(0)
+        quick.cooldown_max_spin.setValue(0)
+
+        # Pre-check unfrozen state
+        assert quick._splitter.isEnabled() is True
+        assert quick._drafts_combo.isEnabled() is True
+        assert quick.save_draft_btn.isEnabled() is True
+        assert quick.stop_batch_btn.isEnabled() is False
+
+        started_ev = []
+
+        async def _slow_task(self, task_id: str, *, cancel_event=None, **_kwargs):
+            started_ev.append(task_id)
+            while cancel_event is not None and not cancel_event.is_set():
+                await asyncio.sleep(0.05)
+            return StudioUploadOutcome(
+                task_id=task_id,
+                session_id="sess_freeze",
+                final_stage="cancelled",
+                summary="Cancelled by user",
+                error_code="USER_CANCELLED",
+                error_message="Cancelled by user",
+            )
+
+        monkeypatch.setattr(YouTubeStudioUploadService, "execute_task", _slow_task)
+        quick.start_batch_btn.click()
+        qtbot.waitUntil(lambda: len(started_ev) == 1 and quick.stop_batch_btn.isEnabled(), timeout=5000)
+
+        # Frozen state assertions during active upload
+        assert quick._splitter.isEnabled() is False
+        assert quick._drafts_combo.isEnabled() is False
+        assert quick.load_draft_btn.isEnabled() is False
+        assert quick.delete_draft_btn.isEnabled() is False
+        assert quick.save_draft_btn.isEnabled() is False
+        assert quick.send_to_queue_btn.isEnabled() is False
+        assert quick.start_batch_btn.isEnabled() is False
+        assert quick.bottom_progress_container.isVisible() is True
+        assert quick.bottom_progress_container.isEnabled() is True
+        assert quick.bottom_progress_bar.isEnabled() is True
+        assert quick.stop_batch_btn.isVisible() is True
+        assert quick.stop_batch_btn.isEnabled() is True
+
+        # Click Stop Upload -> batch stops and UI unfreezes
+        quick.stop_batch_btn.click()
+        qtbot.waitUntil(lambda: quick._active_batch_run_id is None, timeout=5000)
+        assert quick._splitter.isEnabled() is True
+        assert quick._drafts_combo.isEnabled() is True
+        assert quick.save_draft_btn.isEnabled() is True
+        assert quick.stop_batch_btn.isEnabled() is False
+    finally:
+        _shutdown_stack(win, workers, core)
+
+
+def test_q_quick_upload_chinese_script_conversion_and_restore(qtbot, tmp_path: Path) -> None:
+    """Test Q: 08 Advanced Settings Simplified/Traditional Chinese conversion + one-click restore."""
+    data_dir = tmp_path / "appdata_q"
+    media_dir = tmp_path / "folder_q"
+    media_dir.mkdir(parents=True)
+    (media_dir / "01_经典专辑.mp4").write_bytes(b"VID_Q1")
+    (media_dir / "01_经典专辑.txt").write_text("这是简体中文歌词与制作说明。", encoding="utf-8")
+    (media_dir / "02_異國風情.mp4").write_bytes(b"VID_Q2")
+    (media_dir / "02_異國風情.txt").write_text("這是繁體中文歌詞與發行說明。", encoding="utf-8")
+
+    core, _events, workers, win = _boot_styled_stack(data_dir, qtbot)
+    try:
+        _seed_channel(core, data_dir)
+        win.switch_page("quick_upload")
+        quick = win.pages["quick_upload"]
+        quick.show()
+        quick.refresh()
+        quick.scan_folder(str(media_dir), stability_ms=10)
+        quick.desc_mode_txt.setChecked(True)
+        qtbot.wait(20)
+
+        assert quick.zh_to_trad_btn.isEnabled() is True
+        assert quick.zh_to_simp_btn.isEnabled() is True
+        assert quick.zh_restore_btn.isEnabled() is False
+        assert quick._zh_conv_status_chip.text() == "Original"
+
+        # Convert all Video Titles and Descriptions to Traditional Chinese
+        quick.zh_to_trad_btn.click()
+        qtbot.wait(20)
+        assert quick.zh_restore_btn.isEnabled() is True
+        assert quick._zh_conv_status_chip.text() == "Traditional"
+        assert quick._resolved_items[0]["title"] == "01_經典專輯"
+        assert quick._resolved_items[0]["description"] == "這是簡體中文歌詞與制作說明。"
+        assert quick.insp_title_edit.text() == "01_經典專輯"
+        assert quick.insp_desc_edit.toPlainText() == "這是簡體中文歌詞與制作說明。"
+
+        # Convert back to Simplified Chinese
+        quick.zh_to_simp_btn.click()
+        qtbot.wait(20)
+        assert quick.zh_restore_btn.isEnabled() is True
+        assert quick._zh_conv_status_chip.text() == "Simplified"
+        assert quick._resolved_items[0]["title"] == "01_经典专辑"
+        assert quick._resolved_items[0]["description"] == "这是简体中文歌词与制作说明。"
+        assert quick._resolved_items[1]["title"] == "02_异国风情"
+        assert quick._resolved_items[1]["description"] == "这是繁体中文歌词与发行说明。"
+
+        # One-click Restore Original brings back mixed original scripts and clears overrides
+        quick.zh_restore_btn.click()
+        qtbot.wait(20)
+        assert quick.zh_restore_btn.isEnabled() is False
+        assert quick._zh_conv_status_chip.text() == "Original"
+        assert quick._resolved_items[0]["title"] == "01_经典专辑"
+        assert quick._resolved_items[0]["description"] == "这是简体中文歌词与制作说明。"
+        assert quick._resolved_items[1]["title"] == "02_異國風情"
+        assert quick._resolved_items[1]["description"] == "這是繁體中文歌詞與發行說明。"
+        assert quick._items[0].get("description_override") is None
+        assert quick._items[1].get("description_override") is None
+    finally:
+        _shutdown_stack(win, workers, core)
+
+
 
 

@@ -37,7 +37,7 @@ async fn main() -> anyhow::Result<()> {
     tracing::info!(
         root = %paths.root_dir.display(),
         db = %paths.database_file.display(),
-        "Starting YT Batch Studio Rust Core Engine"
+        "Starting BatchPilot Rust Core Engine"
     );
 
     let db = Database::connect_and_migrate(&paths).await?;
@@ -48,5 +48,7 @@ async fn main() -> anyhow::Result<()> {
     let _scheduler_handle =
         ytbs_core::scheduler::local_service::spawn_background_scheduler(ctx.clone(), 15);
 
-    run_stdio_server(ctx).await
+    let res = run_stdio_server(ctx.clone()).await;
+    ctx.db.checkpoint_and_close().await;
+    res
 }

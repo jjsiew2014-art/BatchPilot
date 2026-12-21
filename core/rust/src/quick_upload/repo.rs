@@ -84,11 +84,27 @@ pub async fn list_channel_playlists(
     channel_id: &str,
 ) -> Result<Vec<ChannelPlaylistRecord>, sqlx::Error> {
     sqlx::query_as::<_, ChannelPlaylistRecord>(
-        "SELECT * FROM channel_playlists WHERE channel_id = ? ORDER BY title ASC",
+        "SELECT * FROM channel_playlists WHERE channel_id = ? ORDER BY sort_order ASC, created_at DESC, title ASC",
     )
     .bind(channel_id)
     .fetch_all(pool)
     .await
+}
+
+pub async fn shift_channel_playlist_sort_orders(
+    pool: &SqlitePool,
+    channel_id: &str,
+    delta: i64,
+) -> Result<(), sqlx::Error> {
+    if delta <= 0 {
+        return Ok(());
+    }
+    sqlx::query("UPDATE channel_playlists SET sort_order = sort_order + ? WHERE channel_id = ?")
+        .bind(delta)
+        .bind(channel_id)
+        .execute(pool)
+        .await?;
+    Ok(())
 }
 
 pub async fn upsert_channel_playlist(
@@ -97,12 +113,13 @@ pub async fn upsert_channel_playlist(
 ) -> Result<(), sqlx::Error> {
     sqlx::query(
         "INSERT INTO channel_playlists (
-            id, channel_id, youtube_playlist_id, title, visibility, source, last_synced_at, created_at, updated_at
-        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)
+            id, channel_id, youtube_playlist_id, title, visibility, source, sort_order, last_synced_at, created_at, updated_at
+        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
         ON CONFLICT(channel_id, title) DO UPDATE SET
             youtube_playlist_id = COALESCE(excluded.youtube_playlist_id, channel_playlists.youtube_playlist_id),
             visibility = excluded.visibility,
             source = excluded.source,
+            sort_order = excluded.sort_order,
             last_synced_at = excluded.last_synced_at,
             updated_at = excluded.updated_at",
     )
@@ -112,6 +129,7 @@ pub async fn upsert_channel_playlist(
     .bind(&rec.title)
     .bind(&rec.visibility)
     .bind(&rec.source)
+    .bind(rec.sort_order)
     .bind(&rec.last_synced_at)
     .bind(&rec.created_at)
     .bind(&rec.updated_at)

@@ -33,13 +33,198 @@ class VideoDetailsPage(BaseStudioPage):
         loc = await self.find("description_input", stage="verifying", timeout_ms=3000)
         return await _read_editable(loc)
 
+    async def _ensure_show_more_expanded(self) -> None:
+        """Expand the Details 'Show more' collapsible section if it is not already open."""
+        try:
+            tags_probe = self.page.locator(
+                "[data-testid='video-tags-input'], ytcp-form-input-container#tags-container, "
+                "#language-input, ytcp-altered-content-select"
+            ).first
+            if await tags_probe.count() > 0 and await tags_probe.is_visible():
+                return
+        except Exception:
+            pass
+        try:
+            show_more = await self.find("show_more_button", stage="details_saving", timeout_ms=2500)
+            await self.safe_click(show_more, timeout_ms=5000)
+            await self.page.wait_for_timeout(150)
+        except Exception:
+            pass
+
     async def set_audience(self, audience_setting: str) -> None:
-        if audience_setting == "made_for_kids":
-            loc = await self.find("audience_made_for_kids", stage="details_saving", timeout_ms=4000)
-            await self.safe_click(loc, timeout_ms=6000)
-        elif audience_setting == "not_made_for_kids":
-            loc = await self.find("audience_not_made_for_kids", stage="details_saving", timeout_ms=4000)
-            await self.safe_click(loc, timeout_ms=6000)
+        key = (
+            "audience_made_for_kids"
+            if audience_setting == "made_for_kids"
+            else ("audience_not_made_for_kids" if audience_setting == "not_made_for_kids" else "")
+        )
+        if not key:
+            return
+
+        # If channel defaults already match target audience and radio is collapsed or already checked, skip safely
+        try:
+            already_ok = await self.page.evaluate(
+                """(want) => {
+                    const targetSel = want === "made_for_kids"
+                        ? "[data-testid='audience-made-for-kids'], [name='VIDEO_MADE_FOR_KIDS_MFK']"
+                        : "[data-testid='audience-not-made-for-kids'], [name='VIDEO_MADE_FOR_KIDS_NOT_MFK']";
+                    const rb = document.querySelector(targetSel);
+                    if (rb && (rb.checked === true || rb.getAttribute("aria-checked") === "true" || rb.hasAttribute("checked"))) {
+                        return true;
+                    }
+                    const audRoot = document.querySelector("ytcp-video-metadata-audience, #audience");
+                    if (audRoot) {
+                        const txt = (audRoot.innerText || "").toLowerCase();
+                        if (want === "not_made_for_kids" && (
+                            txt.includes("this video is set to not 'made for kids'") ||
+                            txt.includes("set to not 'made for kids'") ||
+                            txt.includes("此视频未面向儿童")
+                        )) {
+                            return !rb || (rb.getBoundingClientRect().width === 0);
+                        }
+                        if (want === "made_for_kids" && (
+                            txt.includes("this video is set to 'made for kids'") ||
+                            txt.includes("此视频面向儿童")
+                        ) && !txt.includes("not 'made for kids'")) {
+                            return !rb || (rb.getBoundingClientRect().width === 0);
+                        }
+                    }
+                    return false;
+                }""",
+                audience_setting,
+            )
+            if already_ok:
+                return
+        except Exception:
+            pass
+
+        loc = await self.find(key, stage="details_saving", timeout_ms=4000)
+        await self.safe_click(loc, timeout_ms=6000)
+        try:
+            tag = await loc.evaluate("el => el.tagName.toLowerCase()")
+            if "radio-button" in tag and ((await loc.get_attribute("aria-checked")) or "").lower() != "true":
+                inner = loc.locator("#radioContainer, #offRadio").first
+                if await inner.count() > 0:
+                    await self.safe_click(inner, timeout_ms=4000)
+        except Exception:
+            pass
+
+    async def set_altered_content(self, altered_content: str) -> str:
+        """Optionally select YouTube Studio's Altered Content ('yes' | 'no' | 'unset') disclosure."""
+        val = (altered_content or "unset").strip().lower()
+        if val not in ("yes", "no"):
+            return "unset"
+        key = "altered_content_yes" if val == "yes" else "altered_content_no"
+        await self._ensure_show_more_expanded()
+        try:
+            loc = await self.find(key, stage="details_saving", timeout_ms=2500)
+        except Exception:
+            logger.info("Altered Content selector not visible in current YouTube Studio Details view; skipping.")
+            return "not_present"
+        try:
+            await loc.scroll_into_view_if_needed()
+        except Exception:
+            pass
+        await self.safe_click(loc, timeout_ms=5000)
+        return val
+
+    async def set_video_language(self, language_code_or_name: str) -> bool:
+        """Set Video Language under Details -> Show more so Subtitles -> Add is unlocked."""
+        raw = (language_code_or_name or "").strip().lower()
+        lang_aliases: dict[str, list[str]] = {
+            "": ["English", "英语", "英文", "英語"],
+            "en": ["English", "英语", "英文", "英語"],
+            "zh": ["Chinese (Simplified)", "Chinese", "中文（简体）", "中文 (简体)", "简体中文", "中文"],
+            "zh-cn": ["Chinese (Simplified)", "Chinese", "中文（简体）", "中文 (简体)", "简体中文", "中文"],
+            "zh-tw": ["Chinese (Traditional)", "Chinese", "中文（繁體）", "中文 (繁體)", "繁体中文", "中文"],
+            "ms": ["Malay", "马来语", "馬來語", "Bahasa Melayu"],
+            "es": ["Spanish", "西班牙语", "西班牙語"],
+            "ja": ["Japanese", "日语", "日語"],
+            "ko": ["Korean", "韩语", "韓語"],
+            "fr": ["French", "法语", "法語"],
+            "de": ["German", "德语", "德語"],
+            "id": ["Indonesian", "印尼语", "印尼語"],
+            "th": ["Thai", "泰语", "泰語"],
+            "vi": ["Vietnamese", "越南语", "越南語"],
+        }
+        candidates = lang_aliases.get(raw) or [language_code_or_name.strip(), "English"]
+        await self._ensure_show_more_expanded()
+        try:
+            trg = await self.find("video_language_dropdown", stage="details_saving", timeout_ms=3000)
+        except Exception:
+            return False
+
+        try:
+            await trg.scroll_into_view_if_needed()
+        except Exception:
+            pass
+
+        try:
+            tag = await trg.evaluate("el => el.tagName.toLowerCase()")
+            if tag == "select":
+                for cand in ([raw] if raw else []) + candidates:
+                    if not cand:
+                        continue
+                    try:
+                        await trg.select_option(value=cand)
+                        return True
+                    except Exception:
+                        try:
+                            await trg.select_option(label=cand)
+                            return True
+                        except Exception:
+                            continue
+                return False
+
+            cur_txt = ((await trg.inner_text()) or "").strip().lower()
+            if any(c.lower() in cur_txt for c in candidates):
+                return True
+
+            await self.safe_click(trg, timeout_ms=4000)
+            await self.page.wait_for_timeout(200)
+            picked = await self.page.evaluate(
+                """(cands) => {
+                    document.querySelectorAll('[data-ytbs-vlang-pick]').forEach(el => el.removeAttribute('data-ytbs-vlang-pick'));
+                    const lowCands = (cands || []).map(c => String(c || '').trim().toLowerCase()).filter(Boolean);
+                    const opts = document.querySelectorAll(
+                        "tp-yt-paper-dialog tp-yt-paper-item, tp-yt-iron-dropdown tp-yt-paper-item, " +
+                        "ytcp-text-menu tp-yt-paper-item, [role='listbox'] [role='option'], [role='menu'] [role='menuitem']"
+                    );
+                    const visibleOpts = [];
+                    for (const el of opts) {
+                        const r = el.getBoundingClientRect();
+                        const cs = window.getComputedStyle(el);
+                        if (r.width === 0 || r.height === 0 || cs.display === 'none' || cs.visibility === 'hidden') continue;
+                        const txt = (el.innerText || el.textContent || '').trim();
+                        if (!txt) continue;
+                        visibleOpts.push({ el, low: txt.toLowerCase() });
+                    }
+                    for (const cand of lowCands) {
+                        const exact = visibleOpts.find(o => o.low === cand);
+                        if (exact) { exact.el.setAttribute('data-ytbs-vlang-pick', '1'); return true; }
+                    }
+                    for (const cand of lowCands) {
+                        const partial = visibleOpts.find(o => o.low.includes(cand));
+                        if (partial) { partial.el.setAttribute('data-ytbs-vlang-pick', '1'); return true; }
+                    }
+                    return false;
+                }""",
+                candidates,
+            )
+            if picked:
+                opt_loc = self.page.locator("[data-ytbs-vlang-pick='1']").first
+                await opt_loc.scroll_into_view_if_needed()
+                await self.safe_click(opt_loc, timeout_ms=4000)
+                await self.page.wait_for_timeout(180)
+                try:
+                    await self.page.evaluate(
+                        "() => document.querySelectorAll('[data-ytbs-vlang-pick]').forEach(el => el.removeAttribute('data-ytbs-vlang-pick'))"
+                    )
+                except Exception:
+                    pass
+                return True
+        except Exception:
+            pass
+        return False
 
     async def set_tags(self, tags: list[str]) -> None:
         cleaned = [str(t).strip() for t in tags if str(t).strip()]
@@ -51,8 +236,7 @@ class VideoDetailsPage(BaseStudioPage):
         try:
             loc = await self.find("tags_input", stage="details_saving", timeout_ms=1000)
         except Exception:
-            show_more = await self.find("show_more_button", stage="details_saving", timeout_ms=4000)
-            await self.safe_click(show_more, timeout_ms=6000)
+            await self._ensure_show_more_expanded()
             loc = await self.find("tags_input", stage="details_saving", timeout_ms=4000)
 
         try:
@@ -429,137 +613,200 @@ class VideoDetailsPage(BaseStudioPage):
                 return True
         return False
 
-    async def set_playlist(self, playlist_name: str, *, playlist_id: str | None = None) -> None:
-        clean_name = (playlist_name or "").strip()
-        if not clean_name:
+    async def _reset_playlist_dialog_search_and_scroll(self, dialog: Any) -> None:
+        """Clear any prior search text and scroll the open playlist dialog back to top before picking the next playlist."""
+        search_inp = dialog.locator(
+            "input#search-input, #search-input input, #search-container input, input[type='text'], input[placeholder*='Search' i]"
+        ).first
+        try:
+            if await search_inp.count() > 0 and await search_inp.is_visible():
+                cur_val = str(await search_inp.input_value()).strip()
+                if cur_val:
+                    await search_inp.click(timeout=2000)
+                    await search_inp.press("Control+a")
+                    await search_inp.press("Backspace")
+                    await self.page.keyboard.press("Enter")
+                    await self.page.wait_for_timeout(400)
+                    await self._wait_for_playlist_dialog_loaded(dialog, timeout_ms=4000)
+        except Exception:
+            pass
+        try:
+            await dialog.evaluate(
+                """(dlg) => {
+                    const root = dlg.closest ? (dlg.closest("ytcp-playlist-dialog") || dlg) : dlg;
+                    const scrollers = root.querySelectorAll("tp-yt-iron-list, #playlists-list, .playlists-list, .dialog-content, #dialog-content");
+                    for (const sc of scrollers) {
+                        sc.scrollTop = 0;
+                        sc.dispatchEvent(new Event("scroll"));
+                    }
+                }"""
+            )
+            await self.page.wait_for_timeout(180)
+        except Exception:
+            pass
+
+    async def _create_missing_playlist_in_open_dialog(
+        self,
+        dialog: Any,
+        clean_name: str,
+        *,
+        playlist_id: str | None = None,
+    ) -> None:
+        """Create a missing playlist directly inside YouTube Studio's open upload playlist dialog and check it."""
+        new_btn = await self.find(
+            "playlist_dialog_new_button", stage="details_saving", timeout_ms=3500
+        )
+        await new_btn.click(timeout=5000)
+        await self.page.wait_for_timeout(300)
+
+        # Handle YouTube Studio's 2-step 'New playlist' popup menu (New playlist vs New podcast)
+        try:
+            creation_dlg = self.page.locator("ytcp-playlist-creation-dialog").first
+            if await creation_dlg.count() == 0 or not await creation_dlg.is_visible():
+                menu_opt = self.page.locator(
+                    "tp-yt-paper-item[test-id='new-playlist'], "
+                    "ytcp-text-menu tp-yt-paper-item:has-text('New playlist'), "
+                    "ytcp-text-menu [role='menuitem']:has-text('New playlist'), "
+                    "tp-yt-paper-listbox [role='menuitem']:has-text('New playlist'), "
+                    "tp-yt-paper-listbox tp-yt-paper-item:has-text('New playlist'), "
+                    "tp-yt-paper-item:has-text('New playlist'), "
+                    "[role='menuitem']:has-text('New playlist'), "
+                    "tp-yt-paper-item:has-text('新建播放列表'), "
+                    "[role='menuitem']:has-text('新建播放列表'), "
+                    "tp-yt-paper-item:has-text('新增播放清單'), "
+                    "[role='menuitem']:has-text('新增播放清單')"
+                ).first
+                if await menu_opt.count() > 0 and await menu_opt.is_visible():
+                    await menu_opt.click(timeout=4000)
+        except Exception:
+            pass
+
+        title_loc = await self.find(
+            "studio_playlist_title_input", stage="details_saving", timeout_ms=5000
+        )
+        target_tb = await _resolve_editable_target(title_loc)
+        tb_tag = await target_tb.evaluate("el => el.tagName.toLowerCase()")
+        if tb_tag in ("input", "textarea"):
+            await target_tb.fill(clean_name)
+        else:
+            await target_tb.click(timeout=4000)
+            await self.page.keyboard.insert_text(clean_name)
+            if (await target_tb.inner_text()).strip() != clean_name:
+                await _fill_editable(target_tb, clean_name)
+        try:
+            await self.page.keyboard.type(" ")
+            await self.page.keyboard.press("Backspace")
+        except Exception:
+            pass
+
+        confirm_btn = await self.find(
+            "studio_playlist_create_confirm", stage="details_saving", timeout_ms=5000
+        )
+        for _ in range(15):
+            try:
+                dis = await confirm_btn.evaluate(
+                    """(el) => {
+                        const host = el.closest("ytcp-button") || el;
+                        const inner = host.querySelector("button") || el;
+                        return (
+                            host.disabled === true ||
+                            host.hasAttribute("disabled") ||
+                            host.getAttribute("aria-disabled") === "true" ||
+                            inner.disabled === true ||
+                            inner.hasAttribute("disabled") ||
+                            inner.getAttribute("aria-disabled") === "true"
+                        );
+                    }"""
+                )
+                if not dis:
+                    break
+            except Exception:
+                break
+            await self.page.wait_for_timeout(200)
+        await confirm_btn.click(timeout=6000)
+        try:
+            cdlg = self.page.locator("ytcp-playlist-creation-dialog").first
+            if await cdlg.count() > 0:
+                await cdlg.wait_for(state="hidden", timeout=6000)
+        except Exception:
+            pass
+        await self.page.wait_for_timeout(400)
+        await self._check_playlist_in_dialog(
+            dialog, clean_name, playlist_id=playlist_id
+        )
+
+    async def set_playlists(self, playlists: list[tuple[str, str | None]]) -> None:
+        """Select one or more playlists inside a single YouTube Studio playlist dialog session."""
+        items: list[tuple[str, str | None]] = []
+        seen: set[str] = set()
+        for raw_name, raw_id in playlists:
+            clean_name = (raw_name or "").strip()
+            if not clean_name:
+                continue
+            key = clean_name.lower()
+            if key in seen:
+                continue
+            seen.add(key)
+            clean_id = (raw_id or "").strip() or None
+            items.append((clean_name, clean_id))
+
+        if not items:
             return
 
         # 1. Mock Studio or flat input fast path
         try:
             flat_loc = self.page.locator("[data-testid='video-playlist-input'], input[aria-label='Playlist']").first
             if await flat_loc.count() > 0 and await flat_loc.is_visible():
-                await _fill_editable(flat_loc, clean_name)
+                await _fill_editable(flat_loc, ", ".join(name for name, _ in items))
                 return
         except Exception:
             pass
 
-        # 2. Real YouTube Studio dropdown + ytcp-playlist-dialog path
+        # 2. Real YouTube Studio dropdown + single ytcp-playlist-dialog session
+        current_target = items[0][0]
         try:
             trigger = await self.find("playlist_dropdown_trigger", stage="details_saving", timeout_ms=4000)
             await self.safe_click(trigger, timeout_ms=6000)
 
             dialog = await self.find("playlist_dialog", stage="details_saving", timeout_ms=5000)
-            matched = await self._find_and_select_playlist_in_open_dialog(
-                dialog, clean_name, playlist_id=playlist_id
-            )
 
-            # Retry once by closing and reopening the playlist dialog before ever creating a new playlist
-            # (eliminates transient YouTube Studio first-open load races & avoids accidental duplicate playlists).
-            if not matched:
-                try:
-                    await dialog.evaluate(
-                        """(dlg) => {
-                            const host = dlg.closest ? (dlg.closest("ytcp-playlist-dialog") || dlg) : dlg;
-                            if (typeof host.close === "function") host.close();
-                            if (typeof dlg.close === "function") dlg.close();
-                            host.querySelectorAll("tp-yt-paper-dialog").forEach(d => {
-                                if (typeof d.close === "function") d.close();
-                            });
-                        }"""
-                    )
-                    await self.page.wait_for_timeout(450)
-                except Exception:
-                    pass
-                trigger = await self.find("playlist_dropdown_trigger", stage="details_saving", timeout_ms=4000)
-                await self.safe_click(trigger, timeout_ms=6000)
-                dialog = await self.find("playlist_dialog", stage="details_saving", timeout_ms=5000)
+            for idx, (clean_name, playlist_id) in enumerate(items):
+                current_target = clean_name
+                if idx > 0:
+                    await self._reset_playlist_dialog_search_and_scroll(dialog)
+
                 matched = await self._find_and_select_playlist_in_open_dialog(
                     dialog, clean_name, playlist_id=playlist_id
                 )
 
-            if not matched:
-                # Create the missing playlist directly inside YouTube Studio's upload playlist dialog
-                new_btn = await self.find(
-                    "playlist_dialog_new_button", stage="details_saving", timeout_ms=3500
-                )
-                await new_btn.click(timeout=5000)
-                await self.page.wait_for_timeout(300)
-
-                # Handle YouTube Studio's 2-step 'New playlist' popup menu (New playlist vs New podcast)
-                try:
-                    creation_dlg = self.page.locator("ytcp-playlist-creation-dialog").first
-                    if await creation_dlg.count() == 0 or not await creation_dlg.is_visible():
-                        menu_opt = self.page.locator(
-                            "tp-yt-paper-item[test-id='new-playlist'], "
-                            "ytcp-text-menu tp-yt-paper-item:has-text('New playlist'), "
-                            "ytcp-text-menu [role='menuitem']:has-text('New playlist'), "
-                            "tp-yt-paper-listbox [role='menuitem']:has-text('New playlist'), "
-                            "tp-yt-paper-listbox tp-yt-paper-item:has-text('New playlist'), "
-                            "tp-yt-paper-item:has-text('New playlist'), "
-                            "[role='menuitem']:has-text('New playlist'), "
-                            "tp-yt-paper-item:has-text('新建播放列表'), "
-                            "[role='menuitem']:has-text('新建播放列表'), "
-                            "tp-yt-paper-item:has-text('新增播放清單'), "
-                            "[role='menuitem']:has-text('新增播放清單')"
-                        ).first
-                        if await menu_opt.count() > 0 and await menu_opt.is_visible():
-                            await menu_opt.click(timeout=4000)
-                except Exception:
-                    pass
-
-                title_loc = await self.find(
-                    "studio_playlist_title_input", stage="details_saving", timeout_ms=5000
-                )
-                target_tb = await _resolve_editable_target(title_loc)
-                tb_tag = await target_tb.evaluate("el => el.tagName.toLowerCase()")
-                if tb_tag in ("input", "textarea"):
-                    await target_tb.fill(clean_name)
-                else:
-                    await target_tb.click(timeout=4000)
-                    await self.page.keyboard.insert_text(clean_name)
-                    if (await target_tb.inner_text()).strip() != clean_name:
-                        await _fill_editable(target_tb, clean_name)
-                try:
-                    await self.page.keyboard.type(" ")
-                    await self.page.keyboard.press("Backspace")
-                except Exception:
-                    pass
-
-                confirm_btn = await self.find(
-                    "studio_playlist_create_confirm", stage="details_saving", timeout_ms=5000
-                )
-                for _ in range(15):
+                # Retry once by closing and reopening the dialog on first item before creating
+                # (eliminates transient YouTube Studio first-open load races & avoids accidental duplicate playlists).
+                if not matched and idx == 0:
                     try:
-                        dis = await confirm_btn.evaluate(
-                            """(el) => {
-                                const host = el.closest("ytcp-button") || el;
-                                const inner = host.querySelector("button") || el;
-                                return (
-                                    host.disabled === true ||
-                                    host.hasAttribute("disabled") ||
-                                    host.getAttribute("aria-disabled") === "true" ||
-                                    inner.disabled === true ||
-                                    inner.hasAttribute("disabled") ||
-                                    inner.getAttribute("aria-disabled") === "true"
-                                );
+                        await dialog.evaluate(
+                            """(dlg) => {
+                                const host = dlg.closest ? (dlg.closest("ytcp-playlist-dialog") || dlg) : dlg;
+                                if (typeof host.close === "function") host.close();
+                                if (typeof dlg.close === "function") dlg.close();
+                                host.querySelectorAll("tp-yt-paper-dialog").forEach(d => {
+                                    if (typeof d.close === "function") d.close();
+                                });
                             }"""
                         )
-                        if not dis:
-                            break
+                        await self.page.wait_for_timeout(450)
                     except Exception:
-                        break
-                    await self.page.wait_for_timeout(200)
-                await confirm_btn.click(timeout=6000)
-                try:
-                    cdlg = self.page.locator("ytcp-playlist-creation-dialog").first
-                    if await cdlg.count() > 0:
-                        await cdlg.wait_for(state="hidden", timeout=6000)
-                except Exception:
-                    pass
-                await self.page.wait_for_timeout(400)
-                await self._check_playlist_in_dialog(
-                    dialog, clean_name, playlist_id=playlist_id
-                )
+                        pass
+                    trigger = await self.find("playlist_dropdown_trigger", stage="details_saving", timeout_ms=4000)
+                    await self.safe_click(trigger, timeout_ms=6000)
+                    dialog = await self.find("playlist_dialog", stage="details_saving", timeout_ms=5000)
+                    matched = await self._find_and_select_playlist_in_open_dialog(
+                        dialog, clean_name, playlist_id=playlist_id
+                    )
+
+                if not matched:
+                    await self._create_missing_playlist_in_open_dialog(
+                        dialog, clean_name, playlist_id=playlist_id
+                    )
 
             done_btn = await self.find(
                 "playlist_dialog_done_button", stage="details_saving", timeout_ms=3500
@@ -587,13 +834,150 @@ class VideoDetailsPage(BaseStudioPage):
         except Exception as exc:
             raise BrowserError(
                 "PLAYLIST_SELECTION_FAILED",
-                f"Failed selecting/creating playlist '{clean_name}' in YouTube Studio: {exc}",
+                f"Failed selecting/creating playlist '{current_target}' in YouTube Studio: {exc}",
                 channel_id=self.channel_id,
             ) from exc
+
+    async def set_playlist(self, playlist_name: str, *, playlist_id: str | None = None) -> None:
+        clean_name = (playlist_name or "").strip()
+        if not clean_name:
+            return
+        await self.set_playlists([(clean_name, playlist_id)])
 
     async def click_next(self) -> None:
         btn = await self.find("next_step_button", stage="details_saving", timeout_ms=4000)
         await self.safe_click(btn, timeout_ms=6000)
+
+
+class MonetizationPage(BaseStudioPage):
+    """Handles YouTube Partner Program (YPP) Monetization step during upload."""
+
+    async def handle_monetization(self) -> str:
+        await self.assert_safe_page()
+        try:
+            nxt = await self.find("next_step_button", stage="details_saving", timeout_ms=2500)
+            if not await self.is_locator_disabled(nxt):
+                return "default_kept"
+        except Exception:
+            pass
+
+        try:
+            trg = await self.find("monetization_dropdown", stage="details_saving", timeout_ms=3500)
+            await self.safe_click(trg, timeout_ms=5000)
+            await self.page.wait_for_timeout(200)
+
+            on_picked = await self.page.evaluate(
+                """() => {
+                    const isVis = (el) => {
+                        if (!el) return false;
+                        const r = el.getBoundingClientRect();
+                        if (r.width === 0 || r.height === 0) return false;
+                        const cs = window.getComputedStyle(el);
+                        return cs.display !== "none" && cs.visibility !== "hidden" && cs.opacity !== "0";
+                    };
+                    const labels = new Set(["on", "开启", "開啟", "启用", "啟用"]);
+                    const items = document.querySelectorAll(
+                        "tp-yt-paper-dialog tp-yt-paper-radio-button, tp-yt-paper-dialog tp-yt-paper-item, " +
+                        "ytcp-video-monetization-edit-dialog tp-yt-paper-radio-button, [role='radio'], [role='option']"
+                    );
+                    for (const it of items) {
+                        if (!isVis(it)) continue;
+                        const t = (it.innerText || it.textContent || "").trim().toLowerCase();
+                        const val = (it.getAttribute("name") || it.getAttribute("value") || "").trim().toLowerCase();
+                        if (labels.has(t) || val === "on" || val === "monetize_on") {
+                            it.click();
+                            return true;
+                        }
+                    }
+                    return false;
+                }"""
+            )
+            if on_picked:
+                await self.page.wait_for_timeout(150)
+                try:
+                    done_btn = self.page.locator(
+                        "ytcp-video-monetization-edit-dialog #save-button button, "
+                        "ytcp-video-monetization-edit-dialog button:has-text('Done'), "
+                        "tp-yt-paper-dialog button:has-text('Done'), "
+                        "tp-yt-paper-dialog button:has-text('完成')"
+                    ).first
+                    if await done_btn.count() > 0 and await done_btn.is_visible():
+                        await self.safe_click(done_btn, timeout_ms=4000)
+                        await self.page.wait_for_timeout(200)
+                except Exception:
+                    pass
+        except Exception as exc:
+            raise BrowserError(
+                "MONETIZATION_REQUIRES_ATTENTION",
+                f"Unable to configure Monetization step automatically: {exc}",
+                channel_id=self.channel_id,
+            ) from exc
+
+        try:
+            nxt = await self.find("next_step_button", stage="details_saving", timeout_ms=3000)
+            if not await self.is_locator_disabled(nxt):
+                return "enabled"
+        except Exception:
+            pass
+
+        raise BrowserError(
+            "MONETIZATION_REQUIRES_ATTENTION",
+            "YouTube Studio Monetization step requires manual input before continuing.",
+            channel_id=self.channel_id,
+        )
+
+
+class AdSuitabilityPage(BaseStudioPage):
+    """Handles YouTube Partner Program (YPP) Ad Suitability self-certification step."""
+
+    async def handle_ad_suitability(self) -> str:
+        await self.assert_safe_page()
+        try:
+            nxt = await self.find("next_step_button", stage="details_saving", timeout_ms=2500)
+            if not await self.is_locator_disabled(nxt):
+                return "already_rated"
+        except Exception:
+            pass
+
+        try:
+            cb = await self.find(
+                "ad_suitability_none_checkbox", stage="details_saving", timeout_ms=4000
+            )
+            try:
+                await cb.scroll_into_view_if_needed()
+            except Exception:
+                pass
+            inner_cb = cb.locator("#checkbox, [role='checkbox'], input[type='checkbox']").first
+            if await inner_cb.count() > 0 and await inner_cb.is_visible():
+                await self.safe_click(inner_cb, timeout_ms=5000)
+            else:
+                await self.safe_click(cb, timeout_ms=5000)
+            await self.page.wait_for_timeout(200)
+
+            sub_btn = await self.find(
+                "ad_suitability_submit_button", stage="details_saving", timeout_ms=4000
+            )
+            await self.safe_click(sub_btn, timeout_ms=6000)
+
+            for _ in range(16):
+                await self.page.wait_for_timeout(400)
+                nxt = await self.find("next_step_button", stage="details_saving", timeout_ms=2500)
+                if not await self.is_locator_disabled(nxt):
+                    return "submitted_none_of_above"
+        except BrowserError:
+            raise
+        except Exception as exc:
+            raise BrowserError(
+                "AD_SUITABILITY_REQUIRES_ATTENTION",
+                f"Unable to submit Ad Suitability self-certification automatically: {exc}",
+                channel_id=self.channel_id,
+            ) from exc
+
+        raise BrowserError(
+            "AD_SUITABILITY_REQUIRES_ATTENTION",
+            "YouTube Studio Ad Suitability Next button stayed disabled after submitting rating.",
+            channel_id=self.channel_id,
+        )
 
 
 class VideoElementsPage(BaseStudioPage):
@@ -602,43 +986,127 @@ class VideoElementsPage(BaseStudioPage):
         await self.assert_safe_page()
         resolved = str(Path(srt_path).resolve())
 
+        # 1. Mock Studio fast path (explicit [data-testid='subtitle-file-input'] or [data-testid='add-subtitles-button'])
+        is_mock_flow = False
         try:
-            add_btn = await self.find("add_subtitles_button", stage="details_saving", timeout_ms=1500)
-            await add_btn.click()
+            mock_inp = self.page.locator("[data-testid='subtitle-file-input']").first
+            mock_btn = self.page.locator("[data-testid='add-subtitles-button']").first
+            if await mock_inp.count() > 0 or await mock_btn.count() > 0:
+                is_mock_flow = True
+        except Exception:
+            is_mock_flow = False
+
+        if is_mock_flow:
+            try:
+                add_btn = await self.find("add_subtitles_button", stage="details_saving", timeout_ms=1500)
+                await self.safe_click(add_btn, timeout_ms=4000)
+            except Exception:
+                pass
+            file_input = await self.find(
+                "subtitle_file_input",
+                stage="details_saving",
+                timeout_ms=4000,
+                must_be_visible=False,
+            )
+            await file_input.set_input_files(resolved)
+            clean_lang = (language or "").strip()
+            if clean_lang:
+                try:
+                    lang_loc = await self.find(
+                        "subtitle_language_select", stage="details_saving", timeout_ms=2000
+                    )
+                    tag = await lang_loc.evaluate("el => el.tagName.toLowerCase()")
+                    if tag == "select":
+                        try:
+                            await lang_loc.select_option(value=clean_lang)
+                        except Exception:
+                            await lang_loc.select_option(label=clean_lang)
+                    else:
+                        await _fill_editable(lang_loc, clean_lang)
+                except Exception:
+                    pass
+            try:
+                done_btn = await self.find("subtitle_done_button", stage="details_saving", timeout_ms=2000)
+                await self.safe_click(done_btn, timeout_ms=4000)
+            except Exception:
+                pass
+            try:
+                indicator = await self.find(
+                    "subtitle_saved_indicator",
+                    stage="details_saving",
+                    timeout_ms=4000,
+                    must_be_visible=True,
+                )
+                saved_attr = (await indicator.get_attribute("data-subtitle-saved")) or ""
+                return saved_attr.lower() == "true" or await indicator.is_visible()
+            except Exception:
+                return False
+
+        # 2. Real YouTube Studio flow (strictly scoped Subtitles row -> Upload file -> With timing -> Continue -> Done)
+        try:
+            add_btn = await self.find("add_subtitles_button", stage="details_saving", timeout_ms=3500)
+        except Exception:
+            logger.warning("Could not locate Subtitles Add button in Video Elements; skipping SRT upload.")
+            return False
+
+        if await self.is_locator_disabled(add_btn):
+            logger.warning(
+                "Subtitles Add button is disabled in YouTube Studio (video language may be required before adding subtitles); skipping SRT upload."
+            )
+            return False
+
+        await self.safe_click(add_btn, timeout_ms=5000)
+        await self.page.wait_for_timeout(300)
+
+        try:
+            upload_card = await self.find("subtitle_upload_file_card", stage="details_saving", timeout_ms=4500)
+            await self.safe_click(upload_card, timeout_ms=5000)
+            await self.page.wait_for_timeout(200)
         except Exception:
             pass
 
-        file_input = await self.find(
-            "subtitle_file_input",
-            stage="details_saving",
-            timeout_ms=4000,
-            must_be_visible=False,
-        )
-        await file_input.set_input_files(resolved)
-
-        clean_lang = (language or "").strip()
-        if clean_lang:
-            try:
-                lang_loc = await self.find(
-                    "subtitle_language_select", stage="details_saving", timeout_ms=2000
-                )
-                tag = await lang_loc.evaluate("el => el.tagName.toLowerCase()")
-                if tag == "select":
-                    try:
-                        await lang_loc.select_option(value=clean_lang)
-                    except Exception:
-                        try:
-                            await lang_loc.select_option(label=clean_lang)
-                        except Exception:
-                            pass
-                else:
-                    await _fill_editable(lang_loc, clean_lang)
-            except Exception:
-                pass
-
         try:
-            done_btn = await self.find("subtitle_done_button", stage="details_saving", timeout_ms=2000)
-            await done_btn.click()
+            with_timing = await self.find("subtitle_with_timing_radio", stage="details_saving", timeout_ms=2000)
+            await self.safe_click(with_timing, timeout_ms=4000)
+            await self.page.wait_for_timeout(150)
+        except Exception:
+            pass
+
+        file_injected = False
+        try:
+            cont_btn = await self.find("subtitle_continue_button", stage="details_saving", timeout_ms=2500)
+            if hasattr(self.page, "expect_file_chooser"):
+                try:
+                    async with self.page.expect_file_chooser(timeout=4000) as fc_info:
+                        await self.safe_click(cont_btn, timeout_ms=5000)
+                    fc = await fc_info.value
+                    await fc.set_files(resolved)
+                    file_injected = True
+                except Exception:
+                    file_injected = False
+            else:
+                await self.safe_click(cont_btn, timeout_ms=5000)
+        except Exception:
+            pass
+
+        if not file_injected:
+            try:
+                file_input = await self.find(
+                    "subtitle_file_input",
+                    stage="details_saving",
+                    timeout_ms=4000,
+                    must_be_visible=False,
+                )
+                await file_input.set_input_files(resolved)
+                file_injected = True
+            except Exception:
+                return False
+
+        await self.page.wait_for_timeout(450)
+        try:
+            done_btn = await self.find("subtitle_done_button", stage="details_saving", timeout_ms=5000)
+            await self.safe_click(done_btn, timeout_ms=6000)
+            await self.page.wait_for_timeout(300)
         except Exception:
             pass
 
@@ -652,7 +1120,7 @@ class VideoElementsPage(BaseStudioPage):
             saved_attr = (await indicator.get_attribute("data-subtitle-saved")) or ""
             return saved_attr.lower() == "true" or await indicator.is_visible()
         except Exception:
-            return False
+            return file_injected
 
     async def click_next(self) -> None:
         btn = await self.find("next_step_button", stage="details_saving", timeout_ms=4000)
@@ -1234,7 +1702,7 @@ class VisibilityPage(BaseStudioPage):
             hint = await self.page.evaluate(
                 """() => {
                     const roots = document.querySelectorAll(
-                        "#timezone-select-button, ytcp-timezone-picker, #schedule-type, #second-container"
+                        "[data-testid='schedule-timezone-button'], #timezone-select-button, ytcp-timezone-picker, #schedule-type, #second-container"
                     );
                     for (const root of roots) {
                         const r = root.getBoundingClientRect();
@@ -1246,7 +1714,7 @@ class VisibilityPage(BaseStudioPage):
                         const txt = (root.innerText || root.textContent || "").trim();
                         for (const line of txt.split(/\\r?\\n/)) {
                             const s = line.trim();
-                            if (/^(?:gmt|utc)\\s*[+-]\\d{1,2}(?::\\d{2})?/i.test(s) || /^[A-Za-z]+\\/[A-Za-z_]+/.test(s)) {
+                            if (/(?:gmt|utc)\\s*[+-]\\d{1,2}(?::\\d{2})?/i.test(s) || /[A-Za-z]+\\/[A-Za-z_]+/.test(s)) {
                                 return s;
                             }
                         }
@@ -1257,6 +1725,97 @@ class VisibilityPage(BaseStudioPage):
             return str(hint or "").strip()
         except Exception:
             return ""
+
+    async def ensure_schedule_timezone(
+        self,
+        target_tz: str,
+        expected_offset_min: int | None,
+    ) -> tuple[bool, str, str | None]:
+        """Verify Studio's displayed Schedule timezone offset matches target offset; attempt correction if mismatched."""
+        hint = await self.read_schedule_timezone_hint()
+        if expected_offset_min is None or not hint:
+            return (False, hint, None)
+
+        obs_off = _parse_timezone_offset_minutes(hint)
+        if obs_off is None or obs_off == expected_offset_min:
+            return (False, hint, None)
+
+        sign = "+" if expected_offset_min >= 0 else "-"
+        abs_m = abs(expected_offset_min)
+        hh, mm = divmod(abs_m, 60)
+        offset_tokens = [
+            f"gmt{sign}{hh:02d}:{mm:02d}",
+            f"utc{sign}{hh:02d}:{mm:02d}",
+            f"gmt{sign}{hh}:{mm:02d}",
+            f"utc{sign}{hh}:{mm:02d}",
+        ]
+        if mm == 0:
+            offset_tokens.extend([f"gmt{sign}{hh}", f"utc{sign}{hh}"])
+        city_token = (
+            target_tz.split("/")[-1].replace("_", " ").strip().lower()
+            if "/" in (target_tz or "")
+            else ""
+        )
+
+        corrected = False
+        try:
+            tz_btn = await self.find("schedule_timezone_button", stage="visibility_configuring", timeout_ms=2500)
+            await self.safe_click(tz_btn, timeout_ms=4000)
+            await self.page.wait_for_timeout(200)
+            picked = await self.page.evaluate(
+                """([cityTok, tzFull, offTokens]) => {
+                    document.querySelectorAll('[data-ytbs-tz-pick]').forEach(el => el.removeAttribute('data-ytbs-tz-pick'));
+                    const opts = document.querySelectorAll(
+                        "tp-yt-paper-dialog tp-yt-paper-item, tp-yt-iron-dropdown tp-yt-paper-item, " +
+                        "ytcp-text-menu tp-yt-paper-item, [role='listbox'] [role='option'], [role='menu'] [role='menuitem']"
+                    );
+                    const vis = [];
+                    for (const el of opts) {
+                        const r = el.getBoundingClientRect();
+                        const cs = window.getComputedStyle(el);
+                        if (r.width === 0 || r.height === 0 || cs.display === 'none' || cs.visibility === 'hidden') continue;
+                        const txt = (el.innerText || el.textContent || '').trim();
+                        if (txt) vis.push({ el, low: txt.toLowerCase() });
+                    }
+                    const searchTerms = [cityTok, (tzFull || '').toLowerCase(), ...(offTokens || [])].filter(Boolean);
+                    for (const term of searchTerms) {
+                        const hit = vis.find(o => o.low.includes(term));
+                        if (hit) {
+                            hit.el.setAttribute('data-ytbs-tz-pick', '1');
+                            return true;
+                        }
+                    }
+                    return false;
+                }""",
+                [city_token, (target_tz or "").strip(), offset_tokens],
+            )
+            if picked:
+                opt_loc = self.page.locator("[data-ytbs-tz-pick='1']").first
+                await opt_loc.scroll_into_view_if_needed()
+                await self.safe_click(opt_loc, timeout_ms=4000)
+                await self.page.wait_for_timeout(200)
+                new_hint = await self.read_schedule_timezone_hint()
+                if new_hint:
+                    hint = new_hint
+                new_off = _parse_timezone_offset_minutes(hint)
+                corrected = new_off == expected_offset_min
+            try:
+                await self.page.evaluate(
+                    "() => document.querySelectorAll('[data-ytbs-tz-pick]').forEach(el => el.removeAttribute('data-ytbs-tz-pick'))"
+                )
+            except Exception:
+                pass
+        except Exception:
+            pass
+
+        obs_final = _parse_timezone_offset_minutes(hint)
+        if obs_final is not None and obs_final != expected_offset_min:
+            warn = (
+                f"YouTube Studio Schedule timezone displayed '{hint}' (offset {obs_final:+d} min) "
+                f"which differs from task target offset {expected_offset_min:+d} min ({target_tz})."
+            )
+            return (corrected, hint, warn)
+        return (corrected, hint, None)
 
     async def click_done_or_publish(self, expected_visibility: str | None = None) -> bool:
         uploads_dlg = self.page.locator("ytcp-uploads-dialog").first
@@ -1742,22 +2301,34 @@ class VisibilityPage(BaseStudioPage):
         return True
 
     async def advance_to_visibility_step(self) -> None:
-        """Advance an open upload/draft dialog directly to the Visibility step."""
+        """Advance an open upload/draft dialog directly to the Visibility step (supports 4, 5, and 6 step wizards)."""
         try:
-            vis_step = self.page.locator("#step-badge-3, [test-id='REVIEW']").first
+            vis_step = self.page.locator(
+                "[test-id='REVIEW'], ytcp-stepper-badge:has-text('Visibility'), "
+                "ytcp-stepper-badge:has-text('可见性'), ytcp-stepper-badge:has-text('公開範圍'), "
+                "ytcp-stepper-badge:has-text('瀏覽權限')"
+            ).first
             if await vis_step.count() > 0 and await vis_step.is_visible():
                 await self.safe_click(vis_step, timeout_ms=4000)
                 await self.page.wait_for_timeout(300)
-                return
+                if await self.read_active_wizard_step() == "visibility":
+                    return
         except Exception:
             pass
-        for _ in range(3):
+        for _ in range(7):
             try:
+                if await self.read_active_wizard_step() == "visibility":
+                    return
                 vis_rb = self.page.locator(
                     "[data-testid='visibility-private'], tp-yt-paper-radio-button[name='PRIVATE'], #schedule-radio-button, #second-container-expand-button"
                 ).first
                 if await vis_rb.count() > 0 and await vis_rb.is_visible():
                     return
+                step_now = await self.read_active_wizard_step()
+                if step_now == "monetization":
+                    await MonetizationPage(self.page, self.channel_id).handle_monetization()
+                elif step_now == "ad_suitability":
+                    await AdSuitabilityPage(self.page, self.channel_id).handle_ad_suitability()
                 nxt = await self.find("next_step_button", stage="visibility_configuring", timeout_ms=2500)
                 await self.safe_click(nxt, timeout_ms=5000)
                 await self.page.wait_for_timeout(300)
@@ -1873,10 +2444,10 @@ class ContentPage(BaseStudioPage):
                                 const vEl = row.querySelector(".tablecell-visibility, #privacy-select-button, ytcp-video-row .label-span");
                                 const vRaw = (vEl ? vEl.innerText : "").trim().toLowerCase();
                                 if (vRaw.includes("draft") || vRaw.includes("草稿")) vis = "draft";
-                                else if (vRaw.includes("scheduled") || vRaw.includes("premiere") || vRaw.includes("已设时间") || vRaw.includes("定时") || vRaw.includes("已安排")) vis = "scheduled";
-                                else if (vRaw.includes("unlisted") || vRaw.includes("不公开")) vis = "unlisted";
+                                else if (vRaw.includes("scheduled") || vRaw.includes("premiere") || vRaw.includes("已设时间") || vRaw.includes("定时") || vRaw.includes("已安排") || vRaw.includes("已排程") || vRaw.includes("排程")) vis = "scheduled";
+                                else if (vRaw.includes("unlisted") || vRaw.includes("不公开") || vRaw.includes("不公開")) vis = "unlisted";
                                 else if (vRaw.includes("private") || vRaw.includes("私享") || vRaw.includes("私人")) vis = "private";
-                                else if (vRaw.includes("public") || vRaw.includes("公开")) vis = "public";
+                                else if (vRaw.includes("public") || vRaw.includes("公开") || vRaw.includes("公開")) vis = "public";
                             }
 
                             let sched = (row.getAttribute("data-video-schedule") || "").trim();
@@ -1929,6 +2500,19 @@ class ContentPage(BaseStudioPage):
         except Exception:
             pass
         return items
+
+
+def _parse_timezone_offset_minutes(hint: str) -> int | None:
+    """Parse 'GMT+08:00', 'UTC-5', 'GMT+8' from a Studio timezone hint into offset minutes."""
+    m = re.search(r"(?:gmt|utc)\s*([+-])\s*(\d{1,2})(?::?(\d{2}))?", str(hint or ""), re.IGNORECASE)
+    if not m:
+        return None
+    sign = 1 if m.group(1) == "+" else -1
+    hh = int(m.group(2))
+    mm = int(m.group(3) or "0")
+    if hh > 14 or mm > 59:
+        return None
+    return sign * (hh * 60 + mm)
 
 
 def _extract_first_nonempty_line(text: str) -> str:

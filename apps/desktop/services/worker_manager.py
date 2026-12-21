@@ -878,13 +878,18 @@ class WorkerManager:
                 )
                 try:
                     svc = PlaylistStudioService()
-                    return await svc.refresh_playlists(
-                        self._core,
-                        bm,
-                        channel,
-                        studio_url=studio_url,
-                        headless=headless,
+                    return await asyncio.wait_for(
+                        svc.refresh_playlists(
+                            self._core,
+                            bm,
+                            channel,
+                            studio_url=studio_url,
+                            headless=headless,
+                        ),
+                        timeout=120.0,
                     )
+                except asyncio.TimeoutError as exc:
+                    raise TimeoutError("Timed out syncing playlists from YouTube Studio (120s).") from exc
                 finally:
                     await bm.close_all()
 
@@ -915,15 +920,20 @@ class WorkerManager:
                 )
                 try:
                     svc = PlaylistStudioService()
-                    return await svc.create_playlist(
-                        self._core,
-                        bm,
-                        channel,
-                        title=title,
-                        visibility=visibility,
-                        studio_url=studio_url,
-                        headless=headless,
+                    return await asyncio.wait_for(
+                        svc.create_playlist(
+                            self._core,
+                            bm,
+                            channel,
+                            title=title,
+                            visibility=visibility,
+                            studio_url=studio_url,
+                            headless=headless,
+                        ),
+                        timeout=90.0,
                     )
+                except asyncio.TimeoutError as exc:
+                    raise TimeoutError("Timed out creating playlist in YouTube Studio (90s).") from exc
                 finally:
                     await bm.close_all()
 

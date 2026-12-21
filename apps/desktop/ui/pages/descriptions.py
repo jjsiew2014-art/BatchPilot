@@ -69,7 +69,7 @@ class DescriptionsPage(QWidget):
         refresh_btn = QPushButton("Refresh")
         refresh_btn.setObjectName("SecondaryButton")
         refresh_btn.setIcon(make_icon("refresh", "#CBD5E1", 14))
-        new_btn = QPushButton("+ New Template")
+        new_btn = QPushButton("New Template")
         new_btn.setObjectName("PrimaryButton")
         new_btn.setIcon(make_icon("plus", "#FFFFFF", 14))
 
@@ -89,7 +89,7 @@ class DescriptionsPage(QWidget):
         )
         import_btn.clicked.connect(self.template_manager_view._import_json)
         export_btn.clicked.connect(self.template_manager_view._export_json)
-        refresh_btn.clicked.connect(self.refresh)
+        refresh_btn.clicked.connect(self.template_manager_view.refresh_with_guard)
         new_btn.clicked.connect(self.template_manager_view._new_blank)
         root.addWidget(self.template_manager_view, 1)
 

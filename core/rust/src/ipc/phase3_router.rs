@@ -92,6 +92,15 @@ pub async fn dispatch_phase3(
             let view = service::transition_publication_status(ctx, &id, "cancelled", None).await?;
             serde_json::to_value(view).unwrap()
         }
+        "MARK_PUBLICATION_COMPLETED" => {
+            let id = required_str(&payload, "id")?;
+            let note = payload
+                .get("note")
+                .and_then(|v| v.as_str())
+                .map(ToString::to_string);
+            let view = service::mark_publication_completed(ctx, &id, note).await?;
+            serde_json::to_value(view).unwrap()
+        }
         "BULK_RESCHEDULE_PUBLICATIONS" => {
             let ids: Vec<String> = parse_payload(payload.get("publication_ids").cloned().unwrap_or(json!([])))?;
             let shift_minutes = payload

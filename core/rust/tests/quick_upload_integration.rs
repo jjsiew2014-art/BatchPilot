@@ -342,24 +342,64 @@ async fn quick_upload_templates_playlists_drafts_and_idempotent_submission() {
     .unwrap();
     assert_eq!(updated_tt.name, "Relaxing Pack v2");
 
-    // Channel Playlists Upsert
+    // Channel Playlists Upsert: verify exact Studio sort_order preservation & prepend behavior
     let pls = qservice::upsert_channel_playlists(
         &ctx,
         UpsertChannelPlaylistsInput {
             channel_id: ch.id.clone(),
-            playlists: vec![UpsertPlaylistEntry {
-                youtube_playlist_id: Some("PL_001".to_string()),
-                title: "Deep Focus".to_string(),
-                visibility: "public".to_string(),
-                source: "studio_synced".to_string(),
-            }],
+            playlists: vec![
+                UpsertPlaylistEntry {
+                    youtube_playlist_id: Some("PL_002".to_string()),
+                    title: "Zebra Beats".to_string(),
+                    visibility: "public".to_string(),
+                    source: "studio_synced".to_string(),
+                    sort_order: Some(0),
+                },
+                UpsertPlaylistEntry {
+                    youtube_playlist_id: Some("PL_001".to_string()),
+                    title: "Deep Focus".to_string(),
+                    visibility: "public".to_string(),
+                    source: "studio_synced".to_string(),
+                    sort_order: Some(1),
+                },
+            ],
             replace_synced: true,
+            prepend: false,
         },
     )
     .await
     .unwrap();
-    assert_eq!(pls.len(), 1);
-    assert_eq!(pls[0].title, "Deep Focus");
+    assert_eq!(pls.len(), 2);
+    assert_eq!(pls[0].title, "Zebra Beats");
+    assert_eq!(pls[0].sort_order, 0);
+    assert_eq!(pls[1].title, "Deep Focus");
+    assert_eq!(pls[1].sort_order, 1);
+
+    // Prepending a newly created playlist places it at sort_order=0 without scrambling existing items
+    let pls_after_prepend = qservice::upsert_channel_playlists(
+        &ctx,
+        UpsertChannelPlaylistsInput {
+            channel_id: ch.id.clone(),
+            playlists: vec![UpsertPlaylistEntry {
+                youtube_playlist_id: Some("PL_003".to_string()),
+                title: "Midnight Piano".to_string(),
+                visibility: "unlisted".to_string(),
+                source: "studio_created".to_string(),
+                sort_order: None,
+            }],
+            replace_synced: false,
+            prepend: true,
+        },
+    )
+    .await
+    .unwrap();
+    assert_eq!(pls_after_prepend.len(), 3);
+    assert_eq!(pls_after_prepend[0].title, "Midnight Piano");
+    assert_eq!(pls_after_prepend[0].sort_order, 0);
+    assert_eq!(pls_after_prepend[1].title, "Zebra Beats");
+    assert_eq!(pls_after_prepend[1].sort_order, 1);
+    assert_eq!(pls_after_prepend[2].title, "Deep Focus");
+    assert_eq!(pls_after_prepend[2].sort_order, 2);
 
     // Draft Save / Get / List
     let draft = qservice::save_draft(
@@ -404,6 +444,11 @@ async fn quick_upload_templates_playlists_drafts_and_idempotent_submission() {
             audience_setting: Some("not_made_for_kids".to_string()),
             tags: Some(vec!["ambient".to_string(), "focus".to_string()]),
             playlist_name: Some("Deep Focus".to_string()),
+            playlist_names: Some(vec![
+                "Deep Focus".to_string(),
+                "Relaxing Piano, Vol. 1".to_string(),
+                "deep focus".to_string(),
+            ]),
             subtitle_enabled: true,
             subtitle_path: Some(srt.to_string_lossy().to_string()),
             subtitle_language: "en".to_string(),
@@ -412,6 +457,7 @@ async fn quick_upload_templates_playlists_drafts_and_idempotent_submission() {
             scheduled_timezone: Some("UTC".to_string()),
             scheduled_local_datetime: Some("2028-02-01T10:00".to_string()),
             set_as_premiere: true,
+            altered_content: "no".to_string(),
             is_simulated: false,
             allow_reupload: false,
         }],
@@ -423,11 +469,16 @@ async fn quick_upload_templates_playlists_drafts_and_idempotent_submission() {
     let tasks1 = res1["tasks"].as_array().unwrap();
     assert_eq!(tasks1.len(), 1);
     assert_eq!(tasks1[0]["subtitle_enabled"], true);
+    assert_eq!(tasks1[0]["altered_content"], "no");
     assert_eq!(tasks1[0]["subtitle_language"], "en");
     assert_eq!(tasks1[0]["set_as_premiere"], true);
     assert_eq!(tasks1[0]["quick_batch_id"], "batch-idemp-001");
     assert_eq!(tasks1[0]["audience_setting"], "not_made_for_kids");
     assert_eq!(tasks1[0]["playlist_name"], "Deep Focus");
+    assert_eq!(
+        tasks1[0]["playlist_names_json"],
+        r#"["Deep Focus","Relaxing Piano, Vol. 1"]"#
+    );
     assert!(tasks1[0]["scheduled_publication_id"].as_str().is_some());
     assert!(tasks1[0]["description_version_id"].as_str().is_some());
 
@@ -461,6 +512,7 @@ async fn quick_upload_templates_playlists_drafts_and_idempotent_submission() {
             audience_setting: Some("not_made_for_kids".to_string()),
             tags: None,
             playlist_name: None,
+            playlist_names: None,
             subtitle_enabled: false,
             subtitle_path: None,
             subtitle_language: "en".to_string(),
@@ -469,6 +521,7 @@ async fn quick_upload_templates_playlists_drafts_and_idempotent_submission() {
             scheduled_timezone: None,
             scheduled_local_datetime: None,
             set_as_premiere: true,
+            altered_content: "unset".to_string(),
             is_simulated: false,
             allow_reupload: false,
         }],
@@ -628,6 +681,7 @@ async fn channel_scoped_duplicate_detection_and_recovery_semantics() {
                 audience_setting: Some("not_made_for_kids".to_string()),
                 tags: None,
                 playlist_name: None,
+            playlist_names: None,
                 subtitle_enabled: false,
                 subtitle_path: None,
                 subtitle_language: String::new(),
@@ -636,6 +690,7 @@ async fn channel_scoped_duplicate_detection_and_recovery_semantics() {
                 scheduled_timezone: Some("UTC".to_string()),
                 scheduled_local_datetime: None,
                 set_as_premiere: false,
+                altered_content: "unset".to_string(),
                 is_simulated: false,
                 allow_reupload: false,
             }],
@@ -755,6 +810,7 @@ async fn channel_scoped_duplicate_detection_and_recovery_semantics() {
                 audience_setting: Some("not_made_for_kids".to_string()),
                 tags: None,
                 playlist_name: None,
+            playlist_names: None,
                 subtitle_enabled: false,
                 subtitle_path: None,
                 subtitle_language: String::new(),
@@ -763,6 +819,7 @@ async fn channel_scoped_duplicate_detection_and_recovery_semantics() {
                 scheduled_timezone: Some("UTC".to_string()),
                 scheduled_local_datetime: None,
                 set_as_premiere: false,
+                altered_content: "unset".to_string(),
                 is_simulated: false,
                 allow_reupload: false,
             }],

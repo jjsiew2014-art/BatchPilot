@@ -18,13 +18,13 @@ SELECT
     t.recovery_status, t.next_retry_at, t.last_recovery_decision,
     t.title, t.description, t.visibility,
     t.scheduled_publish_utc, t.scheduled_timezone, t.audience_setting,
-    t.tags_json, t.playlist_name, t.confirmation_mode,
+    t.tags_json, t.playlist_name, t.playlist_names_json, t.confirmation_mode,
     t.is_simulated, t.allow_reupload, t.progress_percent, t.progress_indeterminate,
     t.youtube_video_id, t.youtube_video_url,
     t.retry_count, t.max_retries, t.lock_owner, t.locked_at,
     t.scheduled_at, t.started_at, t.completed_at, t.verified_at,
     t.last_session_id, t.error_code, t.error_message,
-    t.subtitle_file_path, t.subtitle_language, t.subtitle_enabled, t.subtitle_verified, t.set_as_premiere, t.quick_batch_id,
+    t.subtitle_file_path, t.subtitle_language, t.subtitle_enabled, t.subtitle_verified, t.set_as_premiere, t.altered_content, t.quick_batch_id,
     t.created_at, t.updated_at
 FROM upload_tasks t
 INNER JOIN videos v ON v.id = t.video_id
@@ -99,8 +99,19 @@ pub async fn list_tasks_v4(
     if channel_id.map(|s| !s.is_empty() && s != "all").unwrap_or(false) {
         where_clause.push_str(" AND t.channel_id = ?");
     }
-    if stage.map(|s| !s.is_empty() && s != "all").unwrap_or(false) {
-        where_clause.push_str(" AND t.upload_stage = ?");
+    match stage.filter(|s| !s.is_empty() && *s != "all") {
+        Some("pending_active") => {
+            where_clause.push_str(" AND t.upload_stage NOT IN ('completed', 'cancelled')");
+        }
+        Some("active") => {
+            where_clause.push_str(
+                " AND t.upload_stage IN ('preparing','browser_starting','authenticating','uploading','processing','details_saving','thumbnail_saving','visibility_configuring','verifying')",
+            );
+        }
+        Some(_) => {
+            where_clause.push_str(" AND t.upload_stage = ?");
+        }
+        None => {}
     }
     if visibility.map(|s| !s.is_empty() && s != "all").unwrap_or(false) {
         where_clause.push_str(" AND t.visibility = ?");
@@ -135,7 +146,9 @@ pub async fn list_tasks_v4(
         cq = cq.bind(c);
         dq = dq.bind(c);
     }
-    if let Some(s) = stage.filter(|s| !s.is_empty() && *s != "all") {
+    if let Some(s) =
+        stage.filter(|s| !s.is_empty() && *s != "all" && *s != "pending_active" && *s != "active")
+    {
         cq = cq.bind(s);
         dq = dq.bind(s);
     }

@@ -44,7 +44,7 @@ Output artifacts are placed under `dist\windows\`:
 ## 3. Data Locations & Upgrades
 
 - **User Data Root (preserved across upgrades & default uninstall):** `%LOCALAPPDATA%\YTBatchStudio\`
-  - SQLite database: `%LOCALAPPDATA%\YTBatchStudio\database\yt_batch_studio.db`
+  - SQLite database: `%LOCALAPPDATA%\YTBatchStudio\database\batchpilot.db`
   - Pre-migration & manual backups: `%LOCALAPPDATA%\YTBatchStudio\backups\`
   - Isolated per-channel browser profiles: `%LOCALAPPDATA%\YTBatchStudio\profiles\`
   - Exported CSV/JSON/HTML reports: `%LOCALAPPDATA%\YTBatchStudio\reports\`

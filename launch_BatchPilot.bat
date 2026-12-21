@@ -3,7 +3,7 @@ setlocal
 cd /d "%~dp0"
 
 if not exist ".venv\Scripts\python.exe" (
-    echo [YT Batch Studio] Python virtual environment not found.
+    echo [BatchPilot] Python virtual environment not found.
     echo Running first-time setup...
     powershell -NoProfile -ExecutionPolicy Bypass -File "%~dp0scripts\setup_dev.ps1"
     if errorlevel 1 (
@@ -15,12 +15,12 @@ if not exist ".venv\Scripts\python.exe" (
 )
 
 if not exist "core\rust\target\debug\ytbs-core.exe" if not exist "core\rust\target\release\ytbs-core.exe" (
-    echo [YT Batch Studio] Rust Core binary not found. Building...
+    echo [BatchPilot] Rust Core binary not found. Building...
     powershell -NoProfile -ExecutionPolicy Bypass -File "%~dp0scripts\run_desktop.ps1" %*
     set "EXIT_CODE=%ERRORLEVEL%"
     if not "%EXIT_CODE%"=="0" (
         echo.
-        echo [ERROR] YT Batch Studio exited with code %EXIT_CODE%.
+        echo [ERROR] BatchPilot exited with code %EXIT_CODE%.
         pause
     )
     exit /b %EXIT_CODE%
@@ -30,7 +30,7 @@ if not exist "core\rust\target\debug\ytbs-core.exe" if not exist "core\rust\targ
 set "EXIT_CODE=%ERRORLEVEL%"
 if not "%EXIT_CODE%"=="0" (
     echo.
-    echo [ERROR] YT Batch Studio exited with code %EXIT_CODE%.
+    echo [ERROR] BatchPilot exited with code %EXIT_CODE%.
     pause
 )
 exit /b %EXIT_CODE%

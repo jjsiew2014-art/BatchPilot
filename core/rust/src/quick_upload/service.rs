@@ -146,18 +146,33 @@ pub async fn upsert_channel_playlists(
         })?;
     let now = Utc::now().to_rfc3339();
 
+    let valid_entries: Vec<_> = input
+        .playlists
+        .into_iter()
+        .filter(|e| !e.title.trim().is_empty())
+        .collect();
+
     if input.replace_synced {
-        sqlx::query("DELETE FROM channel_playlists WHERE channel_id = ? AND source = 'studio_synced'")
+        sqlx::query("DELETE FROM channel_playlists WHERE channel_id = ?")
             .bind(&input.channel_id)
             .execute(ctx.db.pool())
             .await?;
+    } else if input.prepend && !valid_entries.is_empty() {
+        repo::shift_channel_playlist_sort_orders(
+            ctx.db.pool(),
+            &input.channel_id,
+            valid_entries.len() as i64,
+        )
+        .await?;
     }
 
-    for entry in input.playlists {
+    for (idx, entry) in valid_entries.into_iter().enumerate() {
         let title = entry.title.trim().to_string();
-        if title.is_empty() {
-            continue;
-        }
+        let sort_order = if input.replace_synced || input.prepend {
+            idx as i64
+        } else {
+            entry.sort_order.unwrap_or(idx as i64)
+        };
         let rec = ChannelPlaylistRecord {
             id: Uuid::new_v4().to_string(),
             channel_id: input.channel_id.clone(),
@@ -169,6 +184,7 @@ pub async fn upsert_channel_playlists(
             } else {
                 "studio_synced".to_string()
             },
+            sort_order,
             last_synced_at: now.clone(),
             created_at: now.clone(),
             updated_at: now.clone(),
@@ -599,11 +615,13 @@ pub async fn submit_quick_upload_batch(
                 audience_setting: item.audience_setting.clone(),
                 tags: item.tags.clone(),
                 playlist_name: item.playlist_name.clone(),
+                playlist_names: item.playlist_names.clone(),
                 confirmation_mode: Some("automated_after_explicit_opt_in".to_string()),
                 subtitle_file_path: item.subtitle_path.clone(),
                 subtitle_language: Some(item.subtitle_language.clone()),
                 subtitle_enabled: item.subtitle_enabled,
                 set_as_premiere: item.visibility == "scheduled" && item.set_as_premiere,
+                altered_content: item.altered_content.clone(),
                 quick_batch_id: Some(input.quick_batch_id.trim().to_string()),
                 is_simulated: item.is_simulated,
                 allow_reupload: item.allow_reupload,

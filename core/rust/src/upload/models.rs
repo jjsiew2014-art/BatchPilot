@@ -150,6 +150,8 @@ pub struct UploadTaskV4View {
     pub audience_setting: String,
     pub tags_json: String,
     pub playlist_name: String,
+    #[serde(default)]
+    pub playlist_names_json: String,
     pub confirmation_mode: String,
     pub is_simulated: bool,
     pub allow_reupload: bool,
@@ -173,6 +175,8 @@ pub struct UploadTaskV4View {
     pub subtitle_enabled: bool,
     pub subtitle_verified: bool,
     pub set_as_premiere: bool,
+    #[serde(default = "default_altered_content")]
+    pub altered_content: String,
     pub quick_batch_id: Option<String>,
     pub created_at: String,
     pub updated_at: String,
@@ -193,6 +197,8 @@ pub struct CreateUploadTaskV4Input {
     pub audience_setting: Option<String>,
     pub tags: Option<Vec<String>>,
     pub playlist_name: Option<String>,
+    #[serde(default)]
+    pub playlist_names: Option<Vec<String>>,
     pub confirmation_mode: Option<String>,
     #[serde(default)]
     pub subtitle_file_path: Option<String>,
@@ -202,6 +208,8 @@ pub struct CreateUploadTaskV4Input {
     pub subtitle_enabled: bool,
     #[serde(default)]
     pub set_as_premiere: bool,
+    #[serde(default = "default_altered_content")]
+    pub altered_content: String,
     #[serde(default)]
     pub quick_batch_id: Option<String>,
     #[serde(default)]
@@ -402,4 +410,7 @@ fn default_one() -> i64 {
 }
 fn default_three() -> i64 {
     3
+}
+fn default_altered_content() -> String {
+    "unset".to_string()
 }

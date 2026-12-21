@@ -5,7 +5,7 @@
 ## 1. Engine, Migrations & Safety Backups
 
 - **Engine:** SQLite 3 managed exclusively by Rust Core via `sqlx` (`core/rust/src/database/mod.rs`).
-- **Database Path:** `<AppData>/database/yt_batch_studio.db`
+- **Database Path:** `<AppData>/database/batchpilot.db`
 - **Pragmas:** `PRAGMA foreign_keys = ON`, `PRAGMA journal_mode = WAL`, `PRAGMA synchronous = NORMAL`, `busy_timeout = 5000ms`.
 - **Identifiers & Timestamps:** UUID v4 strings (`TEXT PRIMARY KEY`) and UTC RFC 3339 / ISO-8601 strings (`TEXT`).
 - **Incremental Additive Migrations (50 tables total across `001`–`012`):**

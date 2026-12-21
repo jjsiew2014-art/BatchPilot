@@ -1,5 +1,31 @@
 # Changelog
 
+## [1.1.0] — Build 110 (Batch Upload Redesign, State-Driven Studio Wizard, Tutorial, Theme Fixes & Packaging Fix)
+
+### Added
+- **Batch Upload Redesign (formerly Quick Upload) (`apps/desktop/ui/pages/quick_upload.py`, `quick_upload_views/`):**
+  - Rebuilt the workflow into three YouTube Studio-aligned steps: **1 Prepare**, **2 Visibility**, and **3 Publish**.
+  - **Prepare:** Side-by-side Video Source & Channel cards, Media Queue with List/Grid views, search/filter/sort, dedicated Size and Duration columns, 6-tile Batch Settings accordion (Description, Playlist, Tags, Audience, Subtitles, More Settings including Inter-Video Cooldown & Altered Content AI disclosure), redesigned Batch Rename dialog, and Video Inspector with embedded manual-play video preview.
+  - **Visibility:** Segmented **Private / Unlisted / Public / Schedule** controls; instant upload checklist for immediate modes, consolidated Schedule Timing options (including timezone & auto-fit date), read-only Monthly Calendar preview, and Schedule Preview table.
+  - **Publish:** 70/30 Studio Bento 2×2 layout featuring **Batch Upload Progress** (118px radial donut, elapsed timer, gradient progress bar, 5-column KPI strip), **Current Upload**, 7-column **Upload Queue** (rounded thumbnails, pill progress bars, status badges, independent Pause/Resume/Stop Upload buttons, clickable blue YouTube URLs opening in the system default browser + right-click Copy/Open menu), **Live Activity** timeline with `View All →`, and harmonized bottom Upload Summary bar.
+- **7-Step Spotlight Tutorial (`tutorial_overlay.py`, `tutorial_steps.py`):** First-run guided tour with window-resize-safe spotlight positioning, concise copy, SQLite completion persistence, and replay via the top-right **Tutorial** button.
+- **Altered Content (AI Disclosure) Setting (migration `018_upload_task_altered_content.sql`, Rust Core, Desktop UI, Playwright worker):** Optional `Leave Unset` / `No` / `Yes` setting persisted per batch, draft, and channel, and applied during YouTube Studio's Details step when available.
+- **Packaged Startup Smoke Test (`packaging/windows/build_windows.ps1`):** Added `[3.6/5]` frozen EXE startup verification (`--startup-smoke-test`) ensuring UI, Rust Core IPC, and native `QtMultimedia` preview backend initialize cleanly before generating the installer.
+
+### Changed
+- **State-Driven YouTube Studio Upload Wizard (`video_details_page.py`, `upload_service.py`, `selectors.py`):** Replaced fixed-step wizard clicking with state-driven progression that reads the active YouTube Studio step after each transition to support 4-, 5-, and 6-step dialogs (including optional Monetization / Ad Suitability screens).
+- **Global Version Alignment (`shared/version.json`, `Cargo.toml`, `Cargo.lock`, `pyproject.toml`, `packaging/`, UI labels):** Bumped app version to `1.1.0` (Build `110`, `db_migration_version: 18`).
+- **README & Release Notes:** Rewrote `README.md` in plain user-friendly language and added bilingual `release/RELEASE_NOTES_v1.1.0.md`.
+
+### Fixed
+- **Windows EXE Startup Crash (`QVideoWidget returned NULL without setting an exception`) (`video_preview_player.py`, `ytbs_desktop.spec`, `build_windows.ps1`):**
+  - Deferred `QVideoWidget` / `QMediaPlayer` / `QAudioOutput` creation to `_ensure_backend()` with safe fallback to external player when native multimedia initialization fails.
+  - Removed foreign `.venv\Lib\site-packages` injection from `ytbs_desktop.spec` `pathex` and enforced building strictly with the project `.venv` interpreter so PyInstaller no longer mixes global and venv `Qt6Multimedia.dll` copies.
+  - Replaced `Compress-Archive` with Python `zipfile` in `build_windows.ps1` to avoid Windows file-lock races immediately after smoke testing.
+- **Theme Switching Lag & Light Mode Consistency (`theme_manager.py`, `theme.qss`, `sidebar.py`):** Eliminated lag when toggling Light/Dark/System themes, fixed leftover dark elements/low-contrast buttons/black icons in Light mode (including Publishing Calendar & Batch Upload), and fixed initial sidebar styling on startup.
+- **Empty-State Media Icon Alignment (`quick_upload_widgets.py`):** Fixed `EmptyStateWidget` horizontal centering so the circular media icon aligns with its title and description in Media Queue and Video Inspector.
+- **Live Activity Timeline Crash (`quick_upload_widgets.py`):** Fixed `ActivityTimelineWidget.clear_events()` deleting `_empty_lbl` instead of skipping it (`is not self._empty_lbl`), and removed unsupported `font-variant-numeric` CSS property warnings.
+
 ## [1.0.2] — Build 102 (Schedule Sync, Post-Schedule "Got it" Modal, Direct Publish Calendar Tracking & Taskbar Icon Fixes)
 
 ### Fixed
@@ -14,7 +40,7 @@
 - **Windows 64-bit Taskbar Icon Display (`app_icon.py`, `app.py`, `main_window.py`):**
   - Declared explicit 64-bit `ctypes.wintypes` (`HWND`, `HANDLE`, `WPARAM`, `LPARAM`) signatures for `LoadImageW`, `SendMessageW`, and `SetClassLongPtrW`, bound both `WM_SETICON` and `GCLP_HICON`/`GCLP_HICONSM` class icons, added `QIcon.availableSizes()` PNG fallback, and registered `.ico` in Windows `AppUserModelId`.
 - **Batch Launcher Path Resolution (`apps/desktop/main.py`):**
-  - Added `workers/python/src` directly to `sys.path` on source launches so `launch_yt_batch_studio.bat` works reliably even if the workspace directory is moved or renamed.
+  - Added `workers/python/src` directly to `sys.path` on source launches so `launch_BatchPilot.bat` works reliably even if the workspace directory is moved or renamed.
 
 ## [1.0.1] — Build 101 (Quick Upload Scan Optimization & Publishing Calendar Fixes)
 

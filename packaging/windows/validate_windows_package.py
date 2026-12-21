@@ -1,7 +1,7 @@
 """Automated validation of the packaged Windows release & installer (Milestone 12).
 
 Tests:
-1. Fresh silent install of YTBatchStudio-1.0.4-win64-setup-UNSIGNED.exe
+1. Fresh silent install of YTBatchStudio-1.1.0-win64-setup-UNSIGNED.exe
 2. Installed Rust Core binary (`bin/ytbs-core.exe`) startup, IPC, channel persistence & DB integrity
 3. Packaged frozen desktop (`YTBatchStudio.exe`) headless startup smoke launch without import/crash errors
 4. In-place upgrade preserving existing SQLite user data
@@ -35,7 +35,7 @@ from services import CoreClient  # noqa: E402
 
 def main() -> int:
     dist_dir = REPO_ROOT / "dist" / "windows"
-    setup_exe = dist_dir / "YTBatchStudio-1.0.4-win64-setup-UNSIGNED.exe"
+    setup_exe = dist_dir / "YTBatchStudio-1.1.0-win64-setup-UNSIGNED.exe"
     if not setup_exe.is_file():
         raise FileNotFoundError(f"Packaged setup executable not found: {setup_exe}")
 
@@ -70,7 +70,7 @@ def main() -> int:
         assert core_exe.is_file(), f"Missing {core_exe}"
         assert uninstall_exe.is_file(), f"Missing {uninstall_exe}"
         manifest = json.loads(manifest_path.read_text(encoding="utf-8"))
-        assert manifest["version"] == "1.0.4"
+        assert manifest["version"] == "1.1.0"
         assert manifest["upgraded"] is False
         steps["fresh_silent_install"] = "PASS"
 
@@ -84,7 +84,7 @@ def main() -> int:
         try:
             assert core.call("PING", {})["pong"] is True
             info = core.call("GET_SYSTEM_INFO", {})
-            assert info["app_version"] == "1.0.4"
+            assert info["app_version"] == "1.1.0"
             assert info["db_migration_version"] >= 14
             ch = core.call("CREATE_CHANNEL", {"name": "Packaged Smoke Channel"})
             assert core.call("CHECK_DATABASE_INTEGRITY", {})["integrity_ok"] is True
@@ -92,35 +92,29 @@ def main() -> int:
             core.stop()
         steps["installed_core_ipc_and_db"] = "PASS"
 
-        # 3. Packaged frozen YTBatchStudio.exe headless smoke launch
+        # 3. Require a completed UI build and a native multimedia probe, not just
+        # a live process (PyInstaller's traceback dialog also keeps it alive).
         env = os.environ.copy()
-        env["QT_QPA_PLATFORM"] = "offscreen"
         env["YTBS_DATA_DIR"] = str(data_dir)
         env.pop("YTBS_CORE_BIN", None)
-        gui_proc = subprocess.Popen(
-            [str(app_exe)],
+        smoke_result = tmp_root / "startup_smoke.json"
+        gui_result = subprocess.run(
+            [str(app_exe), "--startup-smoke-test", str(smoke_result)],
             cwd=str(install_dir),
             env=env,
-            stdout=subprocess.PIPE,
-            stderr=subprocess.PIPE,
+            capture_output=True,
+            timeout=60,
+            check=False,
         )
-        time.sleep(3.5)
-        exit_code = gui_proc.poll()
-        if exit_code is not None:
-            out, err = gui_proc.communicate(timeout=5)
-            raise AssertionError(
-                f"Packaged YTBatchStudio.exe exited prematurely ({exit_code}). "
-                f"stdout={out.decode('utf-8', 'ignore')} stderr={err.decode('utf-8', 'ignore')}"
-            )
-        gui_proc.terminate()
-        try:
-            gui_proc.wait(timeout=5)
-        except subprocess.TimeoutExpired:
-            gui_proc.kill()
-            gui_proc.wait(timeout=5)
-        # Ensure log file was written by frozen desktop app
+        assert gui_result.returncode == 0, f"Frozen startup failed: {gui_result.stderr!r}"
+        assert smoke_result.is_file(), "Frozen app never completed UI initialization"
+        smoke = json.loads(smoke_result.read_text(encoding="utf-8"))
+        assert smoke["status"] == "PASS", smoke
+        assert smoke["preview_count"] > 0 and smoke["preview_backends_available"], smoke
+        assert smoke["core_connected"], smoke
         assert (data_dir / "logs" / "desktop.log").is_file()
         steps["frozen_desktop_exe_startup"] = "PASS"
+        steps["native_video_preview_initialization"] = "PASS"
 
         # 4. In-place upgrade preserving user DB
         res_upgrade = subprocess.run(
@@ -160,7 +154,7 @@ def main() -> int:
 
         assert not app_exe.exists(), "YTBatchStudio.exe must be removed on uninstall"
         assert not core_exe.exists(), "ytbs-core.exe must be removed on uninstall"
-        assert (data_dir / "database" / "yt_batch_studio.db").is_file(), (
+        assert (data_dir / "database" / "batchpilot.db").is_file(), (
             "User database must be preserved when uninstalling without --purge-data"
         )
         steps["clean_silent_uninstall"] = "PASS"

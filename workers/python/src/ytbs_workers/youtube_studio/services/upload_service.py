@@ -23,8 +23,10 @@ from ytbs_workers.browser import (
 
 from ..components import ThumbnailUploaderComponent, UploadProgressComponent
 from ..pages import (
+    AdSuitabilityPage,
     ChecksPage,
     ContentPage,
+    MonetizationPage,
     StudioHomePage,
     UploadPage,
     VideoDetailsPage,
@@ -394,46 +396,60 @@ class YouTubeStudioUploadService:
                 if isinstance(tags, list) and tags:
                     _check_cancel()
                     await details.set_tags([str(t) for t in tags])
-                if task.get("playlist_name"):
+                target_playlists: list[str] = []
+                try:
+                    raw_pls = json.loads(str(task.get("playlist_names_json") or "[]"))
+                    if isinstance(raw_pls, list):
+                        for p in raw_pls:
+                            s = str(p or "").strip()
+                            if s and s.lower() not in {x.lower() for x in target_playlists}:
+                                target_playlists.append(s)
+                except Exception:
+                    target_playlists = []
+                if not target_playlists and task.get("playlist_name"):
+                    s = str(task["playlist_name"]).strip()
+                    if s:
+                        target_playlists.append(s)
+
+                if target_playlists:
                     _check_cancel()
-                    pl_name = str(task["playlist_name"]).strip()
-                    pl_id: str | None = None
+                    pl_id_by_title: dict[str, str] = {}
                     try:
                         ctx_pls = (
                             self._core.call("GET_CHANNEL_QUICK_CONTEXT", {"channel_id": channel_id}) or {}
                         ).get("playlists") or []
-                        matched_pl = next(
-                            (
-                                p
-                                for p in ctx_pls
-                                if str(p.get("title") or "").strip().lower() == pl_name.lower()
-                            ),
-                            None,
-                        )
-                        if matched_pl and matched_pl.get("youtube_playlist_id"):
-                            pl_id = str(matched_pl["youtube_playlist_id"]).strip()
+                        for p in ctx_pls:
+                            t_low = str(p.get("title") or "").strip().lower()
+                            pid = str(p.get("youtube_playlist_id") or "").strip()
+                            if t_low and pid and t_low not in pl_id_by_title:
+                                pl_id_by_title[t_low] = pid
                     except Exception:
-                        pl_id = None
-                    await details.set_playlist(pl_name, playlist_id=pl_id)
-                    if pl_name:
-                        try:
-                            self._core.call(
-                                "UPSERT_CHANNEL_PLAYLISTS",
-                                {
-                                    "channel_id": channel_id,
-                                    "playlists": [
-                                        {
-                                            "youtube_playlist_id": pl_id,
-                                            "title": pl_name,
-                                            "visibility": "public",
-                                            "source": "studio_created",
-                                        }
-                                    ],
-                                    "replace_synced": False,
-                                },
-                            )
-                        except Exception:
-                            pass
+                        pl_id_by_title = {}
+
+                    resolved_pairs = [
+                        (name, pl_id_by_title.get(name.lower()))
+                        for name in target_playlists
+                    ]
+                    await details.set_playlists(resolved_pairs)
+                    try:
+                        self._core.call(
+                            "UPSERT_CHANNEL_PLAYLISTS",
+                            {
+                                "channel_id": channel_id,
+                                "playlists": [
+                                    {
+                                        "youtube_playlist_id": pid,
+                                        "title": name,
+                                        "visibility": "public",
+                                        "source": "studio_created",
+                                    }
+                                    for name, pid in resolved_pairs
+                                ],
+                                "replace_synced": False,
+                            },
+                        )
+                    except Exception:
+                        pass
 
                 _check_cancel()
                 read_back_title = await details.read_title()
@@ -443,17 +459,29 @@ class YouTubeStudioUploadService:
                     and (not expected_desc.strip() or expected_desc.strip() in read_back_desc)
                 )
 
-                # 7. Upload Custom Thumbnail if configured (auto-skip cleanly for YouTube Shorts)
+                # 6b. Altered Content disclosure & Video Language (required by real Studio before adding SRT subtitles)
+                altered_content_setting = str(task.get("altered_content") or "unset").strip().lower()
+                altered_content_outcome = "unset"
+                if altered_content_setting in ("yes", "no"):
+                    _check_cancel()
+                    altered_content_outcome = await details.set_altered_content(altered_content_setting)
+
+                subtitle_enabled = bool(task.get("subtitle_enabled"))
+                subtitle_path_raw = str(task.get("subtitle_file_path") or "").strip()
+                subtitle_lang = str(task.get("subtitle_language") or "").strip()
+                video_language_set = False
+                if subtitle_enabled and subtitle_path_raw:
+                    _check_cancel()
+                    video_language_set = await details.set_video_language(subtitle_lang or "en")
+
+                # 7. Upload Custom Thumbnail if configured (check actual Shorts control availability first)
                 thumb_uploaded = False
                 if thumb_path_raw:
                     _check_cancel()
                     thumb_comp = ThumbnailUploaderComponent(page, channel_id)
-                    is_short_upload = bool(known_video_url and "/shorts/" in known_video_url.lower())
-                    if not is_short_upload:
-                        is_short_upload = await thumb_comp.is_shorts_thumbnail_disabled()
-                    if is_short_upload:
+                    if await thumb_comp.is_shorts_thumbnail_disabled():
                         logger.info(
-                            "YouTube Short detected for task %s — skipping custom thumbnail upload.",
+                            "YouTube Short thumbnail upload disabled for task %s — skipping custom thumbnail upload.",
                             task_id,
                         )
                         thumb_required = False
@@ -483,18 +511,39 @@ class YouTubeStudioUploadService:
                                 channel_id=channel_id,
                             )
 
-                # 8. Navigate Details -> Video Elements -> Checks -> Visibility
+                # 8. State-driven wizard progression: Details -> (Monetization / Ad Suitability) -> Video Elements -> Checks -> Visibility
                 _check_cancel()
+                details_errs = await details.read_details_validation_errors()
+                if details_errs:
+                    try:
+                        nxt_probe = await details.find("next_step_button", stage="details_saving", timeout_ms=1500)
+                        if await details.is_locator_disabled(nxt_probe):
+                            raise BrowserError(
+                                "STUDIO_FORM_VALIDATION_ERROR",
+                                "YouTube Studio Details validation error: " + "; ".join(details_errs),
+                                channel_id=channel_id,
+                            )
+                    except BrowserError:
+                        raise
+                    except Exception:
+                        pass
+
                 await details.click_next()
+                await page.wait_for_timeout(200)
+
                 elements_page = VideoElementsPage(page, channel_id)
+                checks_page = ChecksPage(page, channel_id)
+                monetization_page = MonetizationPage(page, channel_id)
+                ad_suitability_page = AdSuitabilityPage(page, channel_id)
+
                 subtitle_verified = False
-                subtitle_enabled = bool(task.get("subtitle_enabled"))
-                subtitle_path_raw = str(task.get("subtitle_file_path") or "").strip()
-                subtitle_lang = str(task.get("subtitle_language") or "").strip()
+                subtitle_attempted = False
                 subtitle_note: str | None = None
+                monetization_outcome: str | None = None
+                ad_suitability_outcome: str | None = None
+                checks_summary: str | None = None
 
                 if subtitle_enabled and subtitle_path_raw:
-                    _check_cancel()
                     sub_val = validate_subtitle_file(subtitle_path_raw)
                     if not sub_val.is_valid:
                         raise BrowserError(
@@ -502,26 +551,72 @@ class YouTubeStudioUploadService:
                             sub_val.error_message or f"Invalid subtitle file: {subtitle_path_raw}",
                             channel_id=channel_id,
                         )
-                    if on_stage is not None:
-                        on_stage(
-                            "thumbnail_saving" if thumb_path_raw else "details_saving",
-                            f"Uploading SRT subtitles '{Path(subtitle_path_raw).name}'",
-                            None,
-                        )
-                    subtitle_verified = await elements_page.upload_subtitle(
-                        subtitle_path_raw, subtitle_lang
-                    )
-                    if not subtitle_verified:
-                        subtitle_note = (
-                            "SRT subtitle upload did not produce DOM confirmation in YouTube Studio."
-                        )
 
-                _check_cancel()
-                await elements_page.click_next()
-                checks = ChecksPage(page, channel_id)
-                _ = await checks.read_checks_summary()
-                _check_cancel()
-                await checks.click_next()
+                for _wizard_iter in range(8):
+                    _check_cancel()
+                    step_now = await details.read_active_wizard_step()
+                    if step_now == "visibility":
+                        break
+                    if step_now == "details":
+                        post_errs = await details.read_details_validation_errors()
+                        if post_errs:
+                            raise BrowserError(
+                                "STUDIO_FORM_VALIDATION_ERROR",
+                                "YouTube Studio Details validation error: " + "; ".join(post_errs),
+                                channel_id=channel_id,
+                            )
+                        await details.click_next()
+                        await page.wait_for_timeout(200)
+                        continue
+                    if step_now == "monetization":
+                        monetization_outcome = await monetization_page.handle_monetization()
+                        await details.click_next()
+                        await page.wait_for_timeout(200)
+                        continue
+                    if step_now == "ad_suitability":
+                        ad_suitability_outcome = await ad_suitability_page.handle_ad_suitability()
+                        await details.click_next()
+                        await page.wait_for_timeout(200)
+                        continue
+                    if step_now == "video_elements":
+                        if subtitle_enabled and subtitle_path_raw and not subtitle_attempted:
+                            subtitle_attempted = True
+                            if on_stage is not None:
+                                on_stage(
+                                    "thumbnail_saving" if thumb_path_raw else "details_saving",
+                                    f"Uploading SRT subtitles '{Path(subtitle_path_raw).name}'",
+                                    None,
+                                )
+                            subtitle_verified = await elements_page.upload_subtitle(
+                                subtitle_path_raw, subtitle_lang
+                            )
+                            if not subtitle_verified:
+                                subtitle_note = (
+                                    "SRT subtitle upload did not produce DOM confirmation in YouTube Studio."
+                                )
+                        await elements_page.click_next()
+                        await page.wait_for_timeout(200)
+                        continue
+                    if step_now == "checks":
+                        checks_summary = await checks_page.read_checks_summary()
+                        await checks_page.click_next()
+                        await page.wait_for_timeout(200)
+                        continue
+                    # Unknown step fallback: stop if Visibility/done is visible, else click Next if enabled
+                    vis_probe = page.locator(
+                        "[data-testid='visibility-private'], [name='PRIVATE'], #schedule-radio-button, #done-button"
+                    ).first
+                    try:
+                        if await vis_probe.count() > 0 and await vis_probe.is_visible():
+                            break
+                        nxt_unk = await details.find("next_step_button", stage="visibility_configuring", timeout_ms=1500)
+                        if await details.is_locator_disabled(nxt_unk):
+                            break
+                        await details.safe_click(nxt_unk, timeout_ms=5000)
+                        await page.wait_for_timeout(200)
+                        continue
+                    except Exception:
+                        break
 
                 # 9. Configure Visibility & Publishing Schedule
                 _check_cancel()
@@ -650,8 +745,25 @@ class YouTubeStudioUploadService:
                             )
 
                 await _apply_visibility_and_schedule()
+                studio_tz_corrected = False
+                studio_tz_warning: str | None = None
                 if visibility == "scheduled":
-                    studio_tz_hint = await vis_page.read_schedule_timezone_hint()
+                    tz_target_off: int | None = None
+                    try:
+                        ref_dt = datetime.fromisoformat(
+                            str(task.get("scheduled_publish_utc") or "").replace("Z", "+00:00")
+                        )
+                        if effective_tz == "__offset__":
+                            tz_target_off = fallback_offset_min
+                        else:
+                            off_td = ref_dt.astimezone(ZoneInfo(effective_tz)).utcoffset()
+                            if off_td is not None:
+                                tz_target_off = int(round(off_td.total_seconds() / 60))
+                    except Exception:
+                        tz_target_off = fallback_offset_min
+                    studio_tz_corrected, studio_tz_hint, studio_tz_warning = (
+                        await vis_page.ensure_schedule_timezone(effective_tz, tz_target_off)
+                    )
                 _check_cancel()
 
                 # 10. Honor Confirmation Mode (`manual_confirmation` vs `automated_after_explicit_opt_in`)
@@ -755,10 +867,17 @@ class YouTubeStudioUploadService:
 
                 if subtitle_note:
                     ver.limitations.append(subtitle_note)
+                if studio_tz_warning:
+                    ver.limitations.append(studio_tz_warning)
                 ver.details["subtitle_enabled"] = subtitle_enabled
                 ver.details["subtitle_verified"] = subtitle_verified
                 ver.details["subtitle_language"] = subtitle_lang
                 ver.details["subtitle_file_path"] = subtitle_path_raw if subtitle_enabled else ""
+                ver.details["video_language_set"] = video_language_set
+                ver.details["altered_content"] = altered_content_outcome
+                ver.details["monetization_step"] = monetization_outcome
+                ver.details["ad_suitability_step"] = ad_suitability_outcome
+                ver.details["checks_summary"] = checks_summary
                 if visibility == "scheduled":
                     ver.details["schedule_timezone_audit"] = {
                         "task_scheduled_publish_utc": task.get("scheduled_publish_utc"),
@@ -769,6 +888,7 @@ class YouTubeStudioUploadService:
                         "studio_entered_date": sched_date_local,
                         "studio_entered_time": sched_time_local,
                         "studio_observed_timezone": studio_tz_hint or None,
+                        "studio_timezone_corrected": studio_tz_corrected,
                     }
 
                 rec_res = self._core.call(
@@ -872,6 +992,67 @@ class YouTubeStudioUploadService:
                 summary=exc.message,
                 error_code=exc.code,
                 error_message=exc.message,
+            )
+        except BrowserError as exc:
+            if cancel_event is not None and cancel_event.is_set():
+                _stage(
+                    "cancelled",
+                    "Upload cancelled safely by user",
+                    err_code="USER_CANCELLED",
+                    err_msg="Cancelled by user",
+                )
+                return StudioUploadOutcome(
+                    task_id=task_id,
+                    session_id=session_id,
+                    final_stage="cancelled",
+                    youtube_video_id=known_video_id,
+                    youtube_video_url=known_video_url,
+                    summary="Upload task cancelled safely.",
+                    error_code="USER_CANCELLED",
+                    error_message="Cancelled by user",
+                )
+            if exc.code.endswith("_REQUIRES_ATTENTION"):
+                close_after = not self._config.keep_browser_open_on_attention
+                await self._save_diagnostic(task_id, session_id, channel_id, page, "requires_attention", str(exc))
+                _stage(
+                    "requires_attention",
+                    str(exc),
+                    err_code=exc.code,
+                    err_msg=str(exc),
+                    vid=known_video_id,
+                    vurl=known_video_url,
+                    event_name="UPLOAD_REQUIRES_ATTENTION",
+                )
+                return StudioUploadOutcome(
+                    task_id=task_id,
+                    session_id=session_id,
+                    final_stage="requires_attention",
+                    youtube_video_id=known_video_id,
+                    youtube_video_url=known_video_url,
+                    summary=str(exc),
+                    error_code=exc.code,
+                    error_message=str(exc),
+                )
+            await self._save_diagnostic(task_id, session_id, channel_id, page, "failed", str(exc))
+            err_msg = redact_sensitive_text(str(exc))
+            _stage(
+                "failed",
+                f"Upload failed: {err_msg}",
+                err_code=exc.code,
+                err_msg=err_msg,
+                vid=known_video_id,
+                vurl=known_video_url,
+                event_name="UPLOAD_FAILED",
+            )
+            return StudioUploadOutcome(
+                task_id=task_id,
+                session_id=session_id,
+                final_stage="failed",
+                youtube_video_id=known_video_id,
+                youtube_video_url=known_video_url,
+                summary=f"Upload failed: {err_msg}",
+                error_code=exc.code,
+                error_message=err_msg,
             )
         except Exception as exc:
             if cancel_event is not None and cancel_event.is_set():

@@ -1,4 +1,4 @@
-"""Self-contained Windows GUI & CLI Installer / Upgrader / Uninstaller for BatchPilot v1.0.4."""
+"""Self-contained Windows GUI & CLI Installer / Upgrader / Uninstaller for BatchPilot v1.1.0."""
 
 from __future__ import annotations
 
@@ -16,8 +16,8 @@ from datetime import datetime, timezone
 from pathlib import Path
 
 APP_NAME = "BatchPilot"
-APP_VERSION = "1.0.4"
-BUILD_NUMBER = 104
+APP_VERSION = "1.1.0"
+BUILD_NUMBER = 106
 PAYLOAD_ZIP_NAME = "YTBatchStudio_payload.zip"
 ICON_FILENAME = "batchpilot_icon.ico"
 
@@ -106,15 +106,19 @@ def _create_shortcut(lnk: Path, target_exe: Path) -> None:
 
 
 def _stop_running_app_in_dir(install_dir: Path) -> None:
-    """Stop any running YTBatchStudio.exe / ytbs-core.exe inside `install_dir` before overwriting."""
+    """Stop any running YTBatchStudio.exe / ytbs-core.exe inside `install_dir` or legacy install dir."""
+    local_app_data = os.environ.get("LOCALAPPDATA") or str(Path.home() / "AppData" / "Local")
+    legacy_dir = (Path(local_app_data) / "Programs" / "YTBatchStudio").resolve()
     ps = (
-        "$dir = $env:YTBS_INSTALL_DIR.ToLower(); "
+        "$d1 = $env:YTBS_INSTALL_DIR.ToLower(); "
+        "$d2 = $env:YTBS_LEGACY_INSTALL_DIR.ToLower(); "
         "Get-CimInstance Win32_Process -Filter \"Name='YTBatchStudio.exe' OR Name='ytbs-core.exe'\" "
-        "| Where-Object { $_.ExecutablePath -and $_.ExecutablePath.ToLower().StartsWith($dir) } "
+        "| Where-Object { $_.ExecutablePath -and ($_.ExecutablePath.ToLower().StartsWith($d1) -or $_.ExecutablePath.ToLower().StartsWith($d2)) } "
         "| ForEach-Object { Stop-Process -Id $_.ProcessId -Force -ErrorAction SilentlyContinue }"
     )
     env = os.environ.copy()
     env["YTBS_INSTALL_DIR"] = str(install_dir.resolve())
+    env["YTBS_LEGACY_INSTALL_DIR"] = str(legacy_dir)
     try:
         subprocess.run(
             ["powershell", "-NoProfile", "-NonInteractive", "-Command", ps],

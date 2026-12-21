@@ -47,7 +47,7 @@ impl AppPaths {
         };
 
         let database_dir = root_dir.join("database");
-        let database_file = database_dir.join("yt_batch_studio.db");
+        let database_file = database_dir.join("batchpilot.db");
         let profiles_dir = root_dir.join("profiles");
         let logs_dir = root_dir.join("logs");
         let cache_dir = root_dir.join("cache");

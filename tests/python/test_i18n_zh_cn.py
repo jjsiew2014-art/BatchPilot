@@ -177,40 +177,11 @@ def test_i18n_live_widget_roundtrip_en_zh_en(qtbot) -> None:
         apply_language("en", app)
 
 
-def test_video_library_caption_badges_cyan_none_and_matched_srt(qtbot, tmp_path) -> None:
-    """Video Library shows cyan 'None' when uncaptioned and cyan 'Matched SRT found' when sibling .srt exists."""
-    from pathlib import Path
-    from ui.components.status_badge import badge_colors_for_status
-    from ui.pages.video_library import _has_sibling_srt
-
-    _, _, fg_none = badge_colors_for_status("none")
-    _, _, fg_srt = badge_colors_for_status("matched_srt_found")
-    assert fg_none == fg_srt and fg_none in ("#22D3EE", "#0E7490")
-
-    v_no_cap = Path(tmp_path) / "Solo_Clip.mp4"
-    v_no_cap.write_bytes(b"MP4")
-    assert _has_sibling_srt(str(v_no_cap)) is False
-
-    v_with_srt = Path(tmp_path) / "Concert_Live.mp4"
-    v_with_srt.write_bytes(b"MP4")
-    (Path(tmp_path) / "Concert_Live.en.srt").write_text(
-        "1\n00:00:00,000 --> 00:00:02,000\nHello\n", encoding="utf-8"
-    )
-    assert _has_sibling_srt(str(v_with_srt)) is True
-
-    apply_language("zh_CN")
-    try:
-        assert tr("None") == "无"
-        assert tr("Matched SRT found") == "已匹配 SRT 字幕"
-    finally:
-        apply_language("en")
-
-
 def test_video_preview_player_responsive_aspect_and_no_side_bars(qtbot, tmp_path) -> None:
-    """_VideoPreviewPlayer scales viewport inside QScrollArea+QSplitter without clipping or distortion."""
+    """VideoPreviewPlayer scales viewport inside QScrollArea+QSplitter without clipping or distortion."""
     from PySide6.QtCore import Qt
     from PySide6.QtWidgets import QFrame, QScrollArea, QSplitter
-    from ui.pages.video_library import _VideoPreviewPlayer
+    from ui.components.video_preview_player import VideoPreviewPlayer
 
     splitter = QSplitter(Qt.Orientation.Horizontal)
     qtbot.addWidget(splitter)
@@ -223,7 +194,7 @@ def test_video_preview_player_responsive_aspect_and_no_side_bars(qtbot, tmp_path
     host = QWidget()
     lay = QVBoxLayout(host)
     lay.setContentsMargins(14, 12, 14, 12)
-    player = _VideoPreviewPlayer()
+    player = VideoPreviewPlayer()
     lay.addWidget(player)
     lay.addStretch(1)
     scroll.setWidget(host)

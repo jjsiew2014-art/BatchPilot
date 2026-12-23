@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import os
 import sys
 
 from PySide6.QtWidgets import QMainWindow
@@ -30,7 +31,7 @@ def test_app_icon_assets_and_taskbar_binding(qtbot) -> None:
     win.show()
     apply_windows_taskbar_icon(win)
 
-    if sys.platform.startswith("win"):
+    if sys.platform.startswith("win") and os.environ.get("QT_QPA_PLATFORM", "").strip().lower() != "offscreen":
         import ctypes
         from ctypes import wintypes
 

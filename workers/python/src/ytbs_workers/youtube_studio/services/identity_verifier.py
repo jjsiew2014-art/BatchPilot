@@ -14,6 +14,10 @@ from ytbs_workers.browser import (
 )
 
 from ..pages import StudioHomePage
+from ..pages.studio_home_page import (
+    build_public_channel_about_url,
+    merge_channel_metadata,
+)
 
 
 class ChannelIdentityResult(BaseModel):
@@ -22,6 +26,11 @@ class ChannelIdentityResult(BaseModel):
     observed_channel_id: str | None = None
     observed_channel_name: str | None = None
     observed_channel_handle: str | None = None
+    observed_avatar_url: str | None = None
+    observed_subscriber_count: int | None = None
+    observed_video_count: int | None = None
+    observed_total_views: int | None = None
+    observed_channel_description: str | None = None
     message: str
 
 
@@ -193,11 +202,36 @@ class ChannelIdentityVerifier:
         obs_id = (info.get("channel_id") or "").strip() or None
         obs_name = (info.get("channel_name") or "").strip() or None
         obs_handle = (info.get("channel_handle") or "").strip() or None
+        meta: dict[str, Any] = {}
+        try:
+            meta = await home.read_observable_channel_metadata()
+        except Exception:
+            meta = {}
+        if any(
+            meta.get(k) is None
+            for k in ("subscriber_count", "video_count", "total_views", "avatar_url", "channel_description")
+        ):
+            about_url = build_public_channel_about_url(
+                channel_id=obs_id or resolved_expected_id,
+                channel_handle=obs_handle or expected_youtube_handle,
+                channel_url=channel_url,
+            )
+            if about_url:
+                try:
+                    about_meta = await home.read_public_channel_about_metadata(about_url)
+                    meta = merge_channel_metadata(meta, about_meta)
+                except Exception:
+                    pass
         return ChannelIdentityResult(
             verified=True,
             auth_status=BrowserAuthStatus.AUTHENTICATED,
             observed_channel_id=obs_id,
             observed_channel_name=obs_name,
             observed_channel_handle=obs_handle,
+            observed_avatar_url=meta.get("avatar_url"),
+            observed_subscriber_count=meta.get("subscriber_count"),
+            observed_video_count=meta.get("video_count"),
+            observed_total_views=meta.get("total_views"),
+            observed_channel_description=meta.get("channel_description"),
             message=f"Verified YouTube Studio channel: {obs_name or obs_id}",
         )

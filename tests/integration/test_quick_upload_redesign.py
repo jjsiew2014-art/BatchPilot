@@ -225,12 +225,12 @@ def test_redesign_3_step_flow_list_grid_batch_tiles_and_inspector(qtbot, tmp_pat
         assert quick._batch_settings_drawer.isVisible() is False
 
         # 2. Dedicated Size & Duration columns + centered menu column (10 columns)
-        assert quick.preview_table.columnCount() == 10
+        assert quick.preview_table.columnCount() == 9
         assert quick.preview_table.horizontalHeaderItem(2).text() == "Size"
         assert quick.preview_table.horizontalHeaderItem(3).text() == "Duration"
         assert "B" in quick.preview_table.item(0, 2).text()
         assert "·" not in quick.preview_table.item(0, 2).text()
-        menu_wrap = quick.preview_table.cellWidget(0, 9)
+        menu_wrap = quick.preview_table.cellWidget(0, 8)
         assert menu_wrap is not None and menu_wrap.layout() is not None
 
         # 3. Video Inspector embedded VideoPreviewPlayer + 4 tabs + per-video override + Reset
@@ -292,7 +292,7 @@ def test_redesign_3_step_flow_list_grid_batch_tiles_and_inspector(qtbot, tmp_pat
         quick._recompute_and_refresh_tables()
         win.resize(1920, 1040)
         qtbot.wait(50)
-        assert quick.preview_table.columnWidth(8) >= 88
+        assert quick.preview_table.columnWidth(7) >= 88
         win.grab().save(str(SCREENSHOT_DIR / "redesign_prepare_fullscreen_dark.png"))
         apply_language("zh_CN")
         qtbot.wait(50)

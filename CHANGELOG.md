@@ -1,5 +1,29 @@
 # Changelog
 
+## [1.1.1] — Build 111 (Unified Redesign Across All Pages, Smart Thumbnails, Queue Cleanup & Stability Fixes)
+
+### Added
+- **Channel Management Redesign (`channels.py`, `channel_widgets.py`, `channel_dialog.py`, migration `019_channel_metadata_cache.sql`):**
+  - 4 top summary KPI cards (`Total Channels`, `Connected`, `Disconnected`, `Total Subscribers`), card-based channel list with avatars/handles/status, search/filter/sort, and 3-tab right Inspector (`Basic Info`, `Settings`, `Analytics`).
+  - Redesigned `Add Channel` dialog, real YouTube video count & total views extraction, synced circular avatars across all pages, and unified `DangerConfirmDialog` for destructive actions.
+- **Redesigned Upload Queue, Upload History, Description Template, Settings & Dashboard:**
+  - **Upload Queue:** 4 clickable KPI cards, `60×34` video thumbnails, circular channel avatars, collapsible `Recovery & Diagnostics`, and unified `DangerConfirmDialog` / diagnostic dialogs.
+  - **Upload History:** 4 clickable KPI cards, avatar channel dropdown, date presets, 7-stage milestone overview, Attempts/Recovery/Logs/Verification/Artifacts tabs, and shared `ScreenshotViewerDialog`.
+  - **Description Template:** Unified segmented tab switching and `DangerConfirmDialog`.
+  - **Settings:** Clean `General & Engine` and `Diagnostics & Logs` tabs, compact header banner, 2-column Bento layout, custom browser `Browse...` picker, 4 diagnostic KPI cards, and filterable log viewer.
+  - **Dashboard:** Enlarged 2×3 KPI cards with crisp anti-aliased icons, removed extra sections, and reused unified `ChannelListCard` overview (without extra three-dot menu).
+
+### Changed
+- **Batch Upload Previews (`prepare_view.py`, `schedule_view.py`, `publish_view.py`, `quick_upload_controls.py`):** Automatic video-frame thumbnails when no custom thumbnail is set (with clear uploaded vs. `Snapshot from Video` label in list & grid views), final YouTube titles, larger thumbnails, channel avatars, wider date/timezone controls, and removed duplicate top channel selector.
+- **Streamlined Navigation & Upload Queue Actions:** Removed redundant `Video Library` and `Watch Folders` UI (keeping underlying tables/IPC safe), removed legacy `Simulated Task` / `Create Upload Task` header buttons and dead dialogs (`CreateTaskDialog`, `CreateUploadTaskV4Dialog`), promoted `Upload Selected` as primary action, and showed `Run Simulated` only for simulated tasks.
+- **Global Version Alignment:** Bumped app version to `1.1.1` (Build `111`, `db_migration_version: 19`). Updated `README.md` and added bilingual `release/RELEASE_NOTES_v1.1.1.md`.
+
+### Fixed
+- **Flashing Popup Windows:** Prevented brief top-level window flashes during startup and page switching.
+- **Theme & Style Consistency:** Mapped all missing Light mode hex tokens in `theme_manager.py`, unified `Publishing Calendar` active button styling, replaced unscoped transparent parent stylesheets with `TransparentHost`, and fixed circular avatar anti-aliasing and narrow layout clipping.
+- **Simplified Chinese Translations (`zh_cn.py`):** Removed all 64 duplicate keys (resolving 26 conflicts) and added 23 missing translations.
+- **Build & Test Hygiene:** Removed UTF-8 BOM from `shared/version.json`, added teardown guards on background thumbnail signals, and bound `self` on `QTimer.singleShot` callbacks.
+
 ## [1.1.0] — Build 110 (Batch Upload Redesign, State-Driven Studio Wizard, Tutorial, Theme Fixes & Packaging Fix)
 
 ### Added

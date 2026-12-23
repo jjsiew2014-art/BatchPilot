@@ -30,6 +30,21 @@ if TYPE_CHECKING:
     from ui.pages.quick_upload import QuickUploadPage
 
 
+class _UploadQueueTable(QTableWidget):
+    """QTableWidget keeping the Video column readable while expanding cleanly on wide screens."""
+
+    _MIN_VIDEO_COL = 240
+
+    def resizeEvent(self, event) -> None:  # noqa: N802
+        super().resizeEvent(event)
+        if self.columnCount() < 7:
+            return
+        fixed = sum(self.columnWidth(c) for c in (0, 2, 3, 4, 5, 6))
+        avail = max(self._MIN_VIDEO_COL, self.viewport().width() - fixed - 2)
+        if self.columnWidth(1) != avail:
+            self.setColumnWidth(1, avail)
+
+
 def _make_kpi_divider() -> QFrame:
     div = QFrame()
     div.setObjectName("PublishKpiDivider")
@@ -325,35 +340,42 @@ def build_publish_step(page: QuickUploadPage) -> QWidget:
     q_hdr.addWidget(page.open_queue_btn)
     q_lay.addLayout(q_hdr)
 
-    page.progress_table = QTableWidget(0, 7)
+    page.progress_table = _UploadQueueTable(0, 7)
     page.progress_table.setObjectName("LiveProgressTable")
     page.progress_table.setFrameShape(QFrame.Shape.NoFrame)
     page.progress_table.setShowGrid(False)
     page.progress_table.setAlternatingRowColors(False)
     page.progress_table.setWordWrap(False)
     page.progress_table.setTextElideMode(Qt.TextElideMode.ElideRight)
+    page.progress_table.setHorizontalScrollMode(QTableWidget.ScrollMode.ScrollPerPixel)
     page.progress_table.verticalHeader().setVisible(False)
-    page.progress_table.verticalHeader().setDefaultSectionSize(51)
+    page.progress_table.verticalHeader().setDefaultSectionSize(60)
     page.progress_table.setEditTriggers(QTableWidget.EditTrigger.NoEditTriggers)
     page.progress_table.setFocusPolicy(Qt.FocusPolicy.NoFocus)
     page.progress_table.setHorizontalHeaderLabels(
-        ["#", "Thumbnail", "Video Title", "Progress", "Status", "YouTube URL", "Message"]
+        ["#", "Video", "Channel", "Progress", "Status", "YouTube URL", "Message"]
     )
     ph = page.progress_table.horizontalHeader()
     ph.setDefaultAlignment(Qt.AlignmentFlag.AlignLeft | Qt.AlignmentFlag.AlignVCenter)
+    ph.setStretchLastSection(False)
     ph.setSectionResizeMode(0, QHeaderView.ResizeMode.Fixed)
-    ph.setSectionResizeMode(1, QHeaderView.ResizeMode.Fixed)
-    ph.setSectionResizeMode(2, QHeaderView.ResizeMode.Stretch)
+    ph.setSectionResizeMode(1, QHeaderView.ResizeMode.Interactive)
+    ph.setSectionResizeMode(2, QHeaderView.ResizeMode.Fixed)
     ph.setSectionResizeMode(3, QHeaderView.ResizeMode.Fixed)
     ph.setSectionResizeMode(4, QHeaderView.ResizeMode.Fixed)
     ph.setSectionResizeMode(5, QHeaderView.ResizeMode.Fixed)
     ph.setSectionResizeMode(6, QHeaderView.ResizeMode.Interactive)
-    page.progress_table.setColumnWidth(0, 26)
-    page.progress_table.setColumnWidth(1, 72)
-    page.progress_table.setColumnWidth(3, 114)
-    page.progress_table.setColumnWidth(4, 118)
-    page.progress_table.setColumnWidth(5, 162)
+    page.progress_table.setColumnWidth(0, 28)
+    page.progress_table.setColumnWidth(1, 250)
+    page.progress_table.setColumnWidth(2, 128)
+    page.progress_table.setColumnWidth(3, 120)
+    page.progress_table.setColumnWidth(4, 112)
+    page.progress_table.setColumnWidth(5, 164)
     page.progress_table.setColumnWidth(6, 118)
+    for centered_col in (0, 4):
+        hdr_it = page.progress_table.horizontalHeaderItem(centered_col)
+        if hdr_it is not None:
+            hdr_it.setTextAlignment(Qt.AlignmentFlag.AlignCenter)
     page.progress_table.setMinimumHeight(216)
     page.progress_table.setSelectionBehavior(QTableWidget.SelectionBehavior.SelectRows)
     page.progress_table.setSelectionMode(QTableWidget.SelectionMode.SingleSelection)

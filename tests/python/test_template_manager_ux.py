@@ -7,13 +7,15 @@ from pathlib import Path
 from typing import Any
 
 import pytest
-from PySide6.QtWidgets import QInputDialog, QMessageBox
+from PySide6.QtWidgets import QApplication, QInputDialog, QMessageBox
 
 REPO_ROOT = Path(__file__).resolve().parents[2]
 for _p in (REPO_ROOT, REPO_ROOT / "apps" / "desktop", REPO_ROOT / "workers" / "python" / "src"):
     if str(_p) not in sys.path:
         sys.path.insert(0, str(_p))
 
+from ui.components.channel_widgets import DangerConfirmDialog
+from ui.components.template_widgets import TemplateListCard, VersionTimelineCard
 from ui.pages.description_studio.template_manager_view import TemplateManagerView
 from ytbs_workers.description import DescriptionTemplateEngine
 
@@ -242,13 +244,67 @@ def test_duplicate_auto_selects_copy_and_delete_last_enters_new_mode(
     view._duplicate_current()
     assert view._current_id == "tpl_3"
 
-    # Delete all templates one by one -> deleting the last must transition cleanly to New Template mode
-    monkeypatch.setattr(QMessageBox, "question", lambda *args, **kwargs: QMessageBox.StandardButton.Yes)
+    # Delete all templates one by one using DangerConfirmDialog -> last delete enters New Template mode
+    monkeypatch.setattr(
+        DangerConfirmDialog,
+        "exec",
+        lambda _self: DangerConfirmDialog.DialogCode.Accepted,
+    )
     while core.templates:
         view._delete_current()
     assert view._current_id is None
     assert view._in_new_mode is True
     assert view._save_btn.text() == "Create Template"
+
+
+def test_kpis_cards_tabs_srt_toggle_and_copy(qtbot: Any) -> None:
+    view, _core, _notes = _make_view(qtbot)
+
+    # KPI values match seeded templates (2 total, 1 global, 1 channel, 1 default)
+    assert view._kpi_total._value_lbl.text() == "2"
+    assert view._kpi_global._value_lbl.text() == "1"
+    assert view._kpi_channel._value_lbl.text() == "1"
+    assert view._kpi_default._value_lbl.text() == "1"
+
+    # Clicking KPI cards updates scope filter
+    view._on_kpi_clicked("__global__")
+    assert [t["id"] for t in view._filtered_templates] == ["tpl_1"]
+    view._on_kpi_clicked("__channel__")
+    assert [t["id"] for t in view._filtered_templates] == ["tpl_2"]
+    view._on_kpi_clicked("__all__")
+    assert len(view._filtered_templates) == 2
+
+    # Custom cards mounted inside QListWidget while preserving item text contract
+    w0 = view._list.itemWidget(view._list.item(0))
+    assert isinstance(w0, TemplateListCard)
+    assert "Default Music" in view._list.item(0).text()
+
+    # Tabbed Inspector switches cleanly between Live Preview (0) and Version History (1)
+    assert view._inspector_stack.currentIndex() == 0
+    view._tab_history_btn.click()
+    assert view._inspector_stack.currentIndex() == 1
+    assert view._versions_list.count() == 2
+    vw0 = view._versions_list.itemWidget(view._versions_list.item(0))
+    assert isinstance(vw0, VersionTimelineCard)
+
+    view._tab_preview_btn.click()
+    assert view._inspector_stack.currentIndex() == 0
+
+    # With SRT / Empty SRT toggle updates rendered preview and char quota bar
+    view._editor.setPlainText("{{ title }}{% if srt %}\n{{ srt }}{% endif %}")
+    assert "Line 1 from SRT subtitle" in view._preview.toPlainText()
+    assert view._char_quota_bar._value > 0
+    view._srt_toggle_btn.setChecked(False)
+    assert "Line 1 from SRT subtitle" not in view._preview.toPlainText()
+
+    # Copy preview writes rendered text to clipboard
+    view._copy_preview_text()
+    cb = QApplication.clipboard()
+    if cb is not None:
+        assert cb.text() == view._preview.toPlainText()
+
+    # Refresh theme completes cleanly
+    view.refresh_theme()
 
 
 def test_scope_filter_filters_global_and_channel_templates(qtbot: Any) -> None:

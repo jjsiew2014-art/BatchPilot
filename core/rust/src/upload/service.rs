@@ -170,6 +170,12 @@ pub async fn update_browser_profile_auth(
              verified_channel_name = COALESCE(?, verified_channel_name),
              verified_channel_handle = COALESCE(?, verified_channel_handle),
              verified_at = COALESCE(?, verified_at),
+             avatar_cache_path = COALESCE(?, avatar_cache_path),
+             subscriber_count = COALESCE(?, subscriber_count),
+             video_count = COALESCE(?, video_count),
+             total_views = COALESCE(?, total_views),
+             channel_description = COALESCE(?, channel_description),
+             metadata_synced_at = COALESCE(?, metadata_synced_at),
              auth_message = ?,
              browser_version = COALESCE(?, browser_version),
              playwright_version = COALESCE(?, playwright_version),
@@ -183,6 +189,12 @@ pub async fn update_browser_profile_auth(
     .bind(&input.verified_channel_name)
     .bind(&input.verified_channel_handle)
     .bind(&verified_at)
+    .bind(&input.avatar_cache_path)
+    .bind(input.subscriber_count)
+    .bind(input.video_count)
+    .bind(input.total_views)
+    .bind(&input.channel_description)
+    .bind(&input.metadata_synced_at)
     .bind(input.auth_message.trim())
     .bind(&input.browser_version)
     .bind(&input.playwright_version)

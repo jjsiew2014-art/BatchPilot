@@ -73,7 +73,7 @@ async fn dispatch(ctx: &AppContext, command: &str, payload: Value) -> Result<Val
                 "app": "YT Batch Studio Core",
                 "app_version": env!("CARGO_PKG_VERSION"),
                 "core_version": env!("CARGO_PKG_VERSION"),
-                "build_number": 100,
+                "build_number": 111,
                 "release_channel": "release-candidate",
                 "db_migration_version": db_migration_version,
                 "protocol_version": PROTOCOL_VERSION,

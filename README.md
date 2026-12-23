@@ -10,7 +10,7 @@
 </p>
 
 <p align="center">
-  <img src="https://img.shields.io/badge/version-v1.1.0-6366F1?style=flat-square" alt="Version v1.1.0" />
+  <img src="https://img.shields.io/badge/version-v1.1.1-6366F1?style=flat-square" alt="Version v1.1.1" />
   <img src="https://img.shields.io/badge/platform-Windows%2010%2F11%20x64%20%7C%20macOS%20ARM64-0EA5E9?style=flat-square" alt="Platforms" />
   <img src="https://img.shields.io/badge/theme-Light%20%2F%20Dark%20%2F%20System-10B981?style=flat-square" alt="Themes" />
 </p>
@@ -35,48 +35,41 @@ Your videos, settings and sign-in sessions stay on your computer. There is no Ba
 
 ---
 
-## What's new in v1.1.0
+## What's new in v1.1.1
 
-- **A brand-new Batch Upload page** (formerly "Quick Upload"). It now follows three clear steps, just like uploading in YouTube Studio: **Prepare → Visibility → Publish**.
-- **A guided tutorial.** The first time you open BatchPilot, a short step-by-step tour shows you where everything is. You can replay it any time with the **Tutorial** button at the top right.
-- **Works with YouTube Studio's newer upload screens.** BatchPilot now notices which step YouTube is showing and follows it, instead of assuming the steps never change. If YouTube adds or skips a step, your upload still goes through.
-- **New "Altered content" option.** Tell YouTube whether your videos contain AI-made or edited content, right from Batch Upload.
-- **A clearer Publish page.** See overall progress, the video being uploaded now, a full queue and a live activity log at a glance. Click a YouTube link to open it, or right-click to copy it.
-- **Light and Dark mode are faster and cleaner.** Switching is now instant, and the leftover dark parts in Light mode are fixed.
+- **Redesigned pages across the app.** **Channel Management**, **Dashboard**, **Upload Queue**, **Upload History**, **Description Template**, and **Settings** now all share the same clean design as **Batch Upload**.
+- **Richer previews in Batch Upload.** Videos without a custom thumbnail automatically display a frame from the video (just like YouTube Studio). Schedule and Publish lists now show final YouTube titles, larger thumbnails, channel avatars, and wider date/timezone fields.
+- **Better channel overview & real YouTube stats.** Channel Management now displays avatars, handles, status, subscribers, video counts, and total views clearly, with avatars synced across the app and a tidier 3-tab details panel.
+- **Simpler workspace.** Removed the redundant Video Library, Watch Folders, and legacy Upload Queue creation buttons so every upload flows cleanly from **Batch Upload**.
+- **Smoother & more consistent.** Fixed flashing popup windows when starting or switching pages, unified Light and Dark mode across all screens (including Publishing Calendar), and completed Simplified Chinese translations.
 
-See the full list in the [release notes](release/RELEASE_NOTES_v1.1.0.md).
+See the full list in the [release notes](release/RELEASE_NOTES_v1.1.1.md).
 
 ---
 
 ## What you can do
 
 ### ⚡ Batch Upload
-1. **Prepare** – Scan a folder. BatchPilot finds your videos and automatically matches their thumbnails, description files (`.txt`) and subtitles (`.srt`). Review everything in the Media Queue, preview any video, rename titles in bulk, and set descriptions, playlists, tags, audience and subtitles for all videos at once. You can still change any single video.
-2. **Visibility** – Choose **Private**, **Unlisted**, **Public**, or **Schedule**. When you schedule, pick dates, times, gaps between videos and a daily limit. A small monthly calendar shows what you already have planned.
-3. **Publish** – Start the upload and watch it happen. You can pause, resume or stop at any time.
+1. **Prepare** – Scan a folder. BatchPilot finds your videos and automatically matches their thumbnails, description files (`.txt`) and subtitles (`.srt`). Review everything in the Media Queue with automatic video-frame thumbnails, preview any video, rename titles in bulk, and set descriptions, playlists, tags, audience, AI disclosure and subtitles for all videos at once. You can still change any single video.
+2. **Visibility** – Choose **Private**, **Unlisted**, **Public**, or **Schedule**. When you schedule, pick dates, times, time zones, gaps between videos and a daily limit. A small monthly calendar shows what you already have planned.
+3. **Publish** – Start the upload and watch it happen with real-time progress, live activity logs and clickable YouTube links. You can pause, resume or stop at any time.
 
 ### 🗂️ Several channels, kept apart
-- Every channel has its own browser profile, settings and playlists.
-- BatchPilot checks that you are signed in to the right channel before uploading.
+- Manage all your channels from a clean overview with search, filter, sort and summary cards.
+- Every channel has its own browser profile, avatar, settings and playlists.
 - Signing in happens in a normal Chrome or Edge window, so Google sign-in, 2-step verification and passkeys all work as usual.
 
 ### 📝 Description Template
 - Save reusable description templates with placeholders such as the video title, channel name, subtitles and date.
 - Preview the result before you use it.
 
-### 🚀 Upload Queue and recovery
-- Select many tasks at once with `Shift` or `Ctrl` (`Cmd` on Mac).
-- Before a video is marked **Completed**, BatchPilot checks the file, details, visibility, schedule and video ID.
-- If something is interrupted, you get screenshots and simple recovery options.
-
-### 📚 Video Library, Watch Folders and Calendar
-- **Video Library** – Keep track of your videos, avoid duplicates, and preview videos and subtitles.
-- **Watch Folders** – Let BatchPilot keep an eye on a folder and bring in new videos for your review.
+### 🚀 Upload Queue, History & Calendar
+- **Upload Queue** – Review pending and active tasks with thumbnails, channel avatars and collapsible recovery options. Select multiple tasks with `Shift` or `Ctrl` (`Cmd` on Mac).
 - **Publishing Calendar** – See everything planned by month, week, day or list.
-- **Upload History** – Search past uploads and export reports as CSV, JSON or HTML.
+- **Upload History** – Search past uploads by title, channel, date or video ID, inspect the 7-step timeline and screenshots, and export reports as CSV, JSON or HTML.
 
 ### 🎨 Comfortable to use
-- Switch between **System**, **Light** and **Dark** in **Settings → General**.
+- Switch between **System**, **Light** and **Dark** in **Settings → General & Engine**.
 - English and Simplified Chinese are both supported.
 - Desktop notifications tell you when uploads finish or need your attention.
 
@@ -85,7 +78,7 @@ See the full list in the [release notes](release/RELEASE_NOTES_v1.1.0.md).
 ## Install (for most people)
 
 ### Windows 10 / 11 (64-bit)
-1. Download **`BatchPilot_v1.1.0_windows_x64_setup.exe`** from the [Releases](../../releases) page. You do not need to install Python or anything else.
+1. Download **`BatchPilot_v1.1.1_windows_x64_setup.exe`** from the [Releases](../../releases) page. You do not need to install Python or anything else.
 2. Run the installer. BatchPilot is added to your Start Menu.
 3. Your data (channels, settings, history) is kept in `%LOCALAPPDATA%\YTBatchStudio` and is kept when you update.
 4. Make sure **Google Chrome** or **Microsoft Edge** is installed.
@@ -124,7 +117,7 @@ You need **Python 3.12+**, the **Rust toolchain**, and **Chrome** or **Edge**.
 ```powershell
 powershell -ExecutionPolicy Bypass -File packaging\windows\build_windows.ps1
 ```
-This builds the core engine, runs the privacy check, and creates `release/BatchPilot_v1.1.0_windows_x64_setup.exe`.
+This builds the core engine, runs the privacy check, and creates `release/BatchPilot_v1.1.1_windows_x64_setup.exe`.
 
 ### Run the tests
 ```powershell
@@ -144,5 +137,4 @@ Run test files one at a time. See [docs/TESTING_GUIDE.md](docs/TESTING_GUIDE.md)
 - [DEVELOPMENT.md](DEVELOPMENT.md) – Setting up for development
 - [docs/UPLOAD_WORKFLOW.md](docs/UPLOAD_WORKFLOW.md) – How an upload works step by step
 - [docs/RECOVERY_GUIDE.md](docs/RECOVERY_GUIDE.md) – Fixing interrupted uploads
-- [docs/FOLDER_MONITORING.md](docs/FOLDER_MONITORING.md) – Watch Folders
-- [release/RELEASE_NOTES_v1.1.0.md](release/RELEASE_NOTES_v1.1.0.md) and [CHANGELOG.md](CHANGELOG.md) – What changed in each version
+- [release/RELEASE_NOTES_v1.1.1.md](release/RELEASE_NOTES_v1.1.1.md) and [CHANGELOG.md](CHANGELOG.md) – What changed in each version

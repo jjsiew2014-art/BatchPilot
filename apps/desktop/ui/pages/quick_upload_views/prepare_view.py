@@ -50,6 +50,27 @@ if TYPE_CHECKING:
     from ui.pages.quick_upload import QuickUploadPage
 
 
+class _MediaQueueTable(QTableWidget):
+    """QTableWidget giving Video File (thumbnail + filename + attribute) extra room over YouTube Title."""
+
+    _MIN_VIDEO_COL = 240
+    _MIN_TITLE_COL = 120
+
+    def resizeEvent(self, event) -> None:  # noqa: N802
+        super().resizeEvent(event)
+        if self.columnCount() < 9:
+            return
+        fixed = sum(self.columnWidth(c) for c in (0, 2, 3, 4, 5, 7, 8))
+        avail = max(self._MIN_VIDEO_COL + self._MIN_TITLE_COL, self.viewport().width() - fixed - 2)
+        extra = max(0, avail - (self._MIN_VIDEO_COL + self._MIN_TITLE_COL))
+        vid_w = self._MIN_VIDEO_COL + int(extra * 0.55)
+        ttl_w = avail - vid_w
+        if self.columnWidth(1) != vid_w:
+            self.setColumnWidth(1, vid_w)
+        if self.columnWidth(6) != ttl_w:
+            self.setColumnWidth(6, ttl_w)
+
+
 def build_prepare_step(page: QuickUploadPage, subtitle_languages: list[tuple[str, str]]) -> QWidget:
     """Assemble Step 1 (Prepare): Left Asset Workspace (Source/Channel, Media Queue, Batch Settings) + Right Inspector."""
     step_w = QWidget()
@@ -467,39 +488,39 @@ def _build_media_queue_card(page: QuickUploadPage, parent_lay: QVBoxLayout) -> N
     )
     page._queue_stack.addWidget(page._queue_empty_state)
 
-    page.preview_table = QTableWidget(0, 10)
+    page.preview_table = _MediaQueueTable(0, 9)
     page.preview_table.setObjectName("VideoQueueTable")
     page.preview_table.setShowGrid(False)
     page.preview_table.setWordWrap(False)
     page.preview_table.setAlternatingRowColors(True)
     page.preview_table.verticalHeader().setVisible(False)
-    page.preview_table.verticalHeader().setDefaultSectionSize(48)
+    page.preview_table.verticalHeader().setDefaultSectionSize(60)
     page.preview_table.setEditTriggers(QTableWidget.EditTrigger.NoEditTriggers)
     page.preview_table.setHorizontalHeaderLabels(
-        ["", "Video File", "Size", "Duration", "Thumbnail", "Description", "Subtitles", "YouTube Title", "Status", ""]
+        ["", "Video File", "Size", "Duration", "Description", "Subtitles", "YouTube Title", "Status", ""]
     )
     hh = page.preview_table.horizontalHeader()
     hh.setDefaultAlignment(Qt.AlignmentFlag.AlignLeft | Qt.AlignmentFlag.AlignVCenter)
     hh.setStretchLastSection(False)
     hh.setMinimumSectionSize(28)
     hh.setSectionResizeMode(0, QHeaderView.ResizeMode.Fixed)
-    hh.setSectionResizeMode(1, QHeaderView.ResizeMode.Stretch)
+    hh.setSectionResizeMode(1, QHeaderView.ResizeMode.Interactive)
     hh.setSectionResizeMode(2, QHeaderView.ResizeMode.Fixed)
     hh.setSectionResizeMode(3, QHeaderView.ResizeMode.Fixed)
     hh.setSectionResizeMode(4, QHeaderView.ResizeMode.Fixed)
     hh.setSectionResizeMode(5, QHeaderView.ResizeMode.Fixed)
-    hh.setSectionResizeMode(6, QHeaderView.ResizeMode.Fixed)
-    hh.setSectionResizeMode(7, QHeaderView.ResizeMode.Stretch)
+    hh.setSectionResizeMode(6, QHeaderView.ResizeMode.Interactive)
+    hh.setSectionResizeMode(7, QHeaderView.ResizeMode.Fixed)
     hh.setSectionResizeMode(8, QHeaderView.ResizeMode.Fixed)
-    hh.setSectionResizeMode(9, QHeaderView.ResizeMode.Fixed)
     page.preview_table.setColumnWidth(0, 30)
+    page.preview_table.setColumnWidth(1, 248)
     page.preview_table.setColumnWidth(2, 78)
     page.preview_table.setColumnWidth(3, 74)
-    page.preview_table.setColumnWidth(4, 110)
-    page.preview_table.setColumnWidth(5, 86)
-    page.preview_table.setColumnWidth(6, 76)
-    page.preview_table.setColumnWidth(8, 98)
-    page.preview_table.setColumnWidth(9, 34)
+    page.preview_table.setColumnWidth(4, 86)
+    page.preview_table.setColumnWidth(5, 76)
+    page.preview_table.setColumnWidth(6, 160)
+    page.preview_table.setColumnWidth(7, 98)
+    page.preview_table.setColumnWidth(8, 34)
     page.preview_table.setSelectionBehavior(QTableWidget.SelectionBehavior.SelectRows)
     page.preview_table.setSelectionMode(QTableWidget.SelectionMode.ExtendedSelection)
     page.preview_table.setMinimumHeight(215)

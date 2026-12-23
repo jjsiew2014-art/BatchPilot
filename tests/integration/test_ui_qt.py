@@ -37,7 +37,6 @@ def test_main_window_launches_switches_pages_and_stays_responsive_during_import(
         for key in (
             "quick_upload",
             "channels",
-            "video_library",
             "descriptions",
             "scheduler",
             "upload_queue",
@@ -65,7 +64,7 @@ def test_main_window_launches_switches_pages_and_stays_responsive_during_import(
             nonlocal import_done
             import_done = True
 
-        win.switch_page("video_library")
+        win.switch_page("quick_upload")
         core.call_async(
             "IMPORT_FOLDER",
             {"folder_path": str(FIXTURE_DATASET), "recursive": False, "auto_match_captions": True},

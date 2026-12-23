@@ -41,6 +41,21 @@ if TYPE_CHECKING:
     from ui.pages.quick_upload import QuickUploadPage
 
 
+class _SchedulePreviewTable(QTableWidget):
+    """QTableWidget that keeps Video column readable while expanding on wide screens."""
+
+    _MIN_VIDEO_COL_WIDTH = 236
+
+    def resizeEvent(self, event) -> None:  # noqa: N802
+        super().resizeEvent(event)
+        if self.columnCount() < 7:
+            return
+        fixed = sum(self.columnWidth(c) for c in range(1, self.columnCount()))
+        avail = max(self._MIN_VIDEO_COL_WIDTH, self.viewport().width() - fixed - 2)
+        if self.columnWidth(0) != avail:
+            self.setColumnWidth(0, avail)
+
+
 def build_schedule_step(page: QuickUploadPage) -> QWidget:
     """Assemble Step 2 (Schedule): Left Configuration Stack + Right Schedule/Immediate Preview."""
     step_w = QWidget()
@@ -84,8 +99,8 @@ def build_schedule_step(page: QuickUploadPage) -> QWidget:
     page._schedule_right_stack.addWidget(_build_schedule_preview_card(page))
     right_col.addWidget(page._schedule_right_stack, 1)
 
-    cols.addWidget(left_scroll, 42)
-    cols.addLayout(right_col, 58)
+    cols.addWidget(left_scroll, 36)
+    cols.addLayout(right_col, 64)
     outer.addLayout(cols, 1)
 
     # Bottom subtle review hint banner
@@ -380,15 +395,21 @@ def _build_immediate_summary_card(page: QuickUploadPage) -> QWidget:
     page._imm_table.setShowGrid(False)
     page._imm_table.setAlternatingRowColors(True)
     page._imm_table.verticalHeader().setVisible(False)
-    page._imm_table.verticalHeader().setDefaultSectionSize(42)
+    page._imm_table.verticalHeader().setDefaultSectionSize(60)
     page._imm_table.setEditTriggers(QTableWidget.EditTrigger.NoEditTriggers)
     page._imm_table.setHorizontalHeaderLabels(["#", "Video", "Channel", "Visibility"])
     ih = page._imm_table.horizontalHeader()
     ih.setDefaultAlignment(Qt.AlignmentFlag.AlignLeft | Qt.AlignmentFlag.AlignVCenter)
     ih.setSectionResizeMode(1, QHeaderView.ResizeMode.Stretch)
-    page._imm_table.setColumnWidth(0, 36)
-    page._imm_table.setColumnWidth(2, 130)
-    page._imm_table.setColumnWidth(3, 96)
+    page._imm_table.setColumnWidth(0, 38)
+    page._imm_table.setColumnWidth(2, 168)
+    page._imm_table.setColumnWidth(3, 112)
+    vis_hdr = page._imm_table.horizontalHeaderItem(3)
+    if vis_hdr is not None:
+        vis_hdr.setTextAlignment(Qt.AlignmentFlag.AlignCenter)
+    num_hdr = page._imm_table.horizontalHeaderItem(0)
+    if num_hdr is not None:
+        num_hdr.setTextAlignment(Qt.AlignmentFlag.AlignCenter)
     lay.addWidget(page._imm_table, 1)
 
     page._imm_footer_meta = QLabel("0 videos queued for immediate upload")
@@ -423,25 +444,32 @@ def _build_schedule_preview_card(page: QuickUploadPage) -> QWidget:
     hdr.addWidget(page.refresh_schedule_btn)
     lay.addLayout(hdr)
 
-    page.schedule_table = QTableWidget(0, 7)
+    page.schedule_table = _SchedulePreviewTable(0, 7)
     page.schedule_table.setObjectName("SchedulePreviewTable")
     page.schedule_table.setShowGrid(False)
     page.schedule_table.setAlternatingRowColors(True)
     page.schedule_table.verticalHeader().setVisible(False)
-    page.schedule_table.verticalHeader().setDefaultSectionSize(42)
+    page.schedule_table.verticalHeader().setDefaultSectionSize(60)
     page.schedule_table.setEditTriggers(QTableWidget.EditTrigger.NoEditTriggers)
+    page.schedule_table.setHorizontalScrollMode(QTableWidget.ScrollMode.ScrollPerPixel)
     page.schedule_table.setHorizontalHeaderLabels(
         ["Video", "Channel", "Date", "Time", "Timezone", "Visibility", "Status"]
     )
     sh = page.schedule_table.horizontalHeader()
     sh.setDefaultAlignment(Qt.AlignmentFlag.AlignLeft | Qt.AlignmentFlag.AlignVCenter)
-    sh.setSectionResizeMode(0, QHeaderView.ResizeMode.Stretch)
-    page.schedule_table.setColumnWidth(1, 96)
-    page.schedule_table.setColumnWidth(2, 86)
+    sh.setMinimumSectionSize(52)
+    sh.setStretchLastSection(False)
+    sh.setSectionResizeMode(0, QHeaderView.ResizeMode.Interactive)
+    page.schedule_table.setColumnWidth(0, 240)
+    page.schedule_table.setColumnWidth(1, 148)
+    page.schedule_table.setColumnWidth(2, 88)
     page.schedule_table.setColumnWidth(3, 56)
-    page.schedule_table.setColumnWidth(4, 96)
+    page.schedule_table.setColumnWidth(4, 154)
     page.schedule_table.setColumnWidth(5, 78)
-    page.schedule_table.setColumnWidth(6, 74)
+    page.schedule_table.setColumnWidth(6, 100)
+    st_hdr = page.schedule_table.horizontalHeaderItem(6)
+    if st_hdr is not None:
+        st_hdr.setTextAlignment(Qt.AlignmentFlag.AlignCenter)
     page.schedule_table.setSelectionBehavior(QTableWidget.SelectionBehavior.SelectRows)
     page.schedule_table.setSelectionMode(QTableWidget.SelectionMode.SingleSelection)
     page.schedule_table.setMinimumHeight(210)
@@ -459,13 +487,15 @@ def _build_schedule_preview_card(page: QuickUploadPage) -> QWidget:
     man_outer.addWidget(man_lbl)
 
     man_row = QHBoxLayout()
-    man_row.setSpacing(6)
+    man_row.setSpacing(8)
     tomorrow_man = QDate.currentDate().addDays(1)
     page.manual_sched_date = _ScheduleDateEdit(tomorrow_man)
-    page.manual_sched_date.setMinimumWidth(148)
+    page.manual_sched_date.setMinimumWidth(210)
+    page.manual_sched_date.setSizePolicy(QSizePolicy.Policy.Preferred, QSizePolicy.Policy.Fixed)
     page._configure_schedule_date_edit(page.manual_sched_date, tomorrow_man)
     page.manual_sched_time = QTimeEdit(QTime(12, 0))
     page.manual_sched_time.setDisplayFormat("HH:mm")
+    page.manual_sched_time.setMinimumWidth(96)
     page._protect_wheel(page.manual_sched_time)
     page.apply_manual_sched_btn = QPushButton("Set Date/Time")
     page.apply_manual_sched_btn.setObjectName("SecondaryButton")

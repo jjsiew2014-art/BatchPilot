@@ -575,6 +575,63 @@ def make_icon(name: str, color: str = "#CBD5E1", size: int = 15) -> QIcon:
         tri.closeSubpath()
         painter.drawPath(tri)
         painter.drawLine(QPoint(int(3.6 * p), int(8.0 * p)), QPoint(int(9.2 * p), int(8.0 * p)))
+    elif name == "chart":
+        painter.setPen(Qt.PenStyle.NoPen)
+        painter.setBrush(QColor(color))
+        painter.drawRoundedRect(QRectF(2.5 * p, 8.5 * p, 2.6 * p, 5.0 * p), 0.7 * p, 0.7 * p)
+        painter.drawRoundedRect(QRectF(6.7 * p, 5.2 * p, 2.6 * p, 8.3 * p), 0.7 * p, 0.7 * p)
+        painter.drawRoundedRect(QRectF(10.9 * p, 2.8 * p, 2.6 * p, 10.7 * p), 0.7 * p, 0.7 * p)
+    elif name == "trending_up":
+        path = QPainterPath()
+        path.moveTo(2.4 * p, 11.4 * p)
+        path.lineTo(6.2 * p, 7.6 * p)
+        path.lineTo(9.0 * p, 10.2 * p)
+        path.lineTo(13.6 * p, 4.8 * p)
+        painter.drawPath(path)
+        painter.drawLine(QPoint(int(10.4 * p), int(4.8 * p)), QPoint(int(13.6 * p), int(4.8 * p)))
+        painter.drawLine(QPoint(int(13.6 * p), int(4.8 * p)), QPoint(int(13.6 * p), int(8.0 * p)))
+    elif name == "settings_gear":
+        painter.drawEllipse(QRectF(5.5 * p, 5.5 * p, 5.0 * p, 5.0 * p))
+        painter.drawEllipse(QRectF(2.6 * p, 2.6 * p, 10.8 * p, 10.8 * p))
+        for dx, dy in ((0, -6.0), (0, 6.0), (-6.0, 0), (6.0, 0)):
+            painter.drawLine(
+                QPoint(int((8.0 + dx * 0.78) * p), int((8.0 + dy * 0.78) * p)),
+                QPoint(int((8.0 + dx * 1.0) * p), int((8.0 + dy * 1.0) * p)),
+            )
+    elif name == "user_card":
+        painter.drawEllipse(QRectF(5.2 * p, 2.6 * p, 5.6 * p, 5.4 * p))
+        path = QPainterPath()
+        path.moveTo(2.8 * p, 13.4 * p)
+        path.cubicTo(2.8 * p, 9.8 * p, 13.2 * p, 9.8 * p, 13.2 * p, 13.4 * p)
+        painter.drawPath(path)
+    elif name == "more_horiz":
+        painter.setPen(Qt.PenStyle.NoPen)
+        painter.setBrush(QColor(color))
+        for x in (3.8, 8.0, 12.2):
+            painter.drawEllipse(QRectF((x - 1.05) * p, 6.95 * p, 2.1 * p, 2.1 * p))
+    elif name == "pause_circle":
+        painter.setPen(Qt.PenStyle.NoPen)
+        painter.setBrush(QColor(color))
+        painter.drawEllipse(QRectF(1.6 * p, 1.6 * p, 12.8 * p, 12.8 * p))
+        cpen = QPen(QColor("#0F1422"), 1.9 * p)
+        cpen.setCapStyle(Qt.PenCapStyle.RoundCap)
+        painter.setPen(cpen)
+        painter.drawLine(QPoint(int(6.4 * p), int(5.6 * p)), QPoint(int(6.4 * p), int(10.4 * p)))
+        painter.drawLine(QPoint(int(9.6 * p), int(5.6 * p)), QPoint(int(9.6 * p), int(10.4 * p)))
+    elif name == "shield_alert":
+        path = QPainterPath()
+        path.moveTo(8.0 * p, 2.0 * p)
+        path.lineTo(13.2 * p, 4.0 * p)
+        path.lineTo(13.2 * p, 8.2 * p)
+        path.cubicTo(13.2 * p, 11.4 * p, 10.7 * p, 13.3 * p, 8.0 * p, 14.2 * p)
+        path.cubicTo(5.3 * p, 13.3 * p, 2.8 * p, 11.4 * p, 2.8 * p, 8.2 * p)
+        path.lineTo(2.8 * p, 4.0 * p)
+        path.closeSubpath()
+        painter.drawPath(path)
+        painter.drawLine(QPoint(int(8.0 * p), int(5.4 * p)), QPoint(int(8.0 * p), int(9.0 * p)))
+        painter.setPen(Qt.PenStyle.NoPen)
+        painter.setBrush(QColor(color))
+        painter.drawEllipse(QRectF(7.2 * p, 10.4 * p, 1.6 * p, 1.6 * p))
 
     painter.end()
     return QIcon(px)
@@ -617,7 +674,6 @@ NAV_ICON_MAP: dict[str, str] = {
     "quick_upload": "nav_upload",
     "channels": "nav_channels",
     "descriptions": "nav_template",
-    "video_library": "nav_library",
     "upload_queue": "nav_queue",
     "publishing_calendar": "calendar",
     "history": "nav_history",
@@ -1439,7 +1495,8 @@ class MediaGridCard(QFrame):
         top_overlay.addStretch(1)
         top_overlay.addWidget(self.dur_pill)
 
-        self.thumb_lbl = QLabel("No Thumbnail")
+        self.thumb_lbl = QLabel("")
+        self.thumb_lbl.setObjectName("GridThumbLabel")
         self.thumb_lbl.setAlignment(Qt.AlignmentFlag.AlignCenter)
         self.thumb_lbl.setScaledContents(False)
         self.thumb_lbl.setAttribute(Qt.WidgetAttribute.WA_TransparentForMouseEvents, True)
@@ -1452,6 +1509,12 @@ class MediaGridCard(QFrame):
         self.title_lbl.setObjectName("GridCardTitle")
         self.title_lbl.setWordWrap(False)
         lay.addWidget(self.title_lbl)
+
+        self.thumb_source_lbl = QLabel("")
+        self.thumb_source_lbl.setObjectName("GridThumbSourceLabel")
+        self.thumb_source_lbl.setStyleSheet("background: transparent; font-size: 11px; color: #8B95A5;")
+        self.thumb_source_lbl.setWordWrap(False)
+        lay.addWidget(self.thumb_source_lbl)
 
         bot_row = QHBoxLayout()
         bot_row.setContentsMargins(0, 0, 0, 0)

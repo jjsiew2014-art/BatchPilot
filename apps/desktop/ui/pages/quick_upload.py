@@ -96,9 +96,11 @@ from ui.components import (
     _CalendarPopupCommitFilter,
     _IgnoreUnfocusedWheelFilter,
     _ScheduleDateEdit,
+    _ScheduleThumbBatchRunnable,
     _ThumbBatchDecodeRunnable,
     _ThumbBatchDecodeSignals,
     _TimezoneComboBox,
+    compute_video_frame_cache_key,
     format_duration,
     format_file_size,
     make_divider,
@@ -107,6 +109,11 @@ from ui.components import (
     make_page_title_icon,
     make_rounded_pixmap,
     make_vdivider,
+    make_video_thumb_placeholder_pixmap,
+)
+from ui.components.channel_widgets import (
+    make_channel_avatar_icon,
+    render_channel_avatar_pixmap,
 )
 from ui.pages.quick_upload_views import (
     build_prepare_step,
@@ -173,6 +180,36 @@ _SUBTITLE_LANGUAGES = [
     ("French (fr)", "fr"),
     ("German (de)", "de"),
 ]
+
+
+class _ElidedLabel(QLabel):
+    """Single-line label that cleanly elides overflowing text with an ellipsis."""
+
+    def __init__(self, text: str = "", parent: QWidget | None = None) -> None:
+        super().__init__(text, parent)
+        self._full_text = text
+        self.setSizePolicy(QSizePolicy.Policy.Ignored, QSizePolicy.Policy.Preferred)
+        self.setMinimumWidth(0)
+
+    def fullText(self) -> str:  # noqa: N802
+        return self._full_text
+
+    def setText(self, text: str) -> None:  # noqa: N802
+        self._full_text = text
+        self._update_elided()
+
+    def resizeEvent(self, event) -> None:  # noqa: N802
+        super().resizeEvent(event)
+        self._update_elided()
+
+    def _update_elided(self) -> None:
+        avail = max(8, self.contentsRect().width())
+        elided = self.fontMetrics().elidedText(
+            self._full_text,
+            Qt.TextElideMode.ElideRight,
+            avail,
+        )
+        super().setText(elided)
 
 
 class QuickUploadPage(QWidget):
@@ -247,6 +284,17 @@ class QuickUploadPage(QWidget):
         self._thumb_decode_gen = 0
         self._active_thumb_runnables: set[_ThumbBatchDecodeRunnable] = set()
         self._thumb_labels_by_path: dict[str, list[QLabel]] = {}
+        self._sched_thumb_gen = 0
+        self._active_sched_thumb_runnables: set[_ScheduleThumbBatchRunnable] = set()
+        self._sched_thumb_labels_by_key: dict[tuple[str, str], list[QLabel]] = {}
+        self._imm_thumb_gen = 0
+        self._imm_thumb_labels_by_key: dict[tuple[str, str], list[QLabel]] = {}
+        self._queue_thumb_gen = 0
+        self._queue_thumb_labels_by_key: dict[tuple[str, str], list[QLabel]] = {}
+        self._grid_thumb_gen = 0
+        self._grid_thumb_labels_by_key: dict[tuple[str, str], list[QLabel]] = {}
+        self._pub_thumb_gen = 0
+        self._pub_thumb_labels_by_key: dict[tuple[str, str], list[QLabel]] = {}
 
         self._build_ui()
         self.refresh()
@@ -308,13 +356,6 @@ class QuickUploadPage(QWidget):
         title_col.addWidget(self._header_sub)
         hb_lay.addLayout(title_col, 1)
 
-        # Quick Channel Switcher in Header (synced with Step 1 Channel card)
-        self._header_channel_combo = QComboBox()
-        self._header_channel_combo.setMinimumWidth(160)
-        self._header_channel_combo.setMaximumWidth(210)
-        self._header_channel_combo.setToolTip("Active target YouTube channel.")
-        self._header_channel_combo.currentIndexChanged.connect(self._on_header_channel_changed)
-
         self._drafts_combo = QComboBox()
         self._drafts_combo.setMinimumWidth(150)
         self._drafts_combo.setMaximumWidth(210)
@@ -344,8 +385,6 @@ class QuickUploadPage(QWidget):
         self.tutorial_btn.setToolTip("Replay the interactive Batch Upload walkthrough tutorial.")
         self.tutorial_btn.clicked.connect(lambda: self.start_tutorial(manual=True))
 
-        hb_lay.addWidget(self._header_channel_combo)
-        hb_lay.addWidget(make_vdivider())
         hb_lay.addWidget(self._drafts_combo)
         hb_lay.addWidget(self.load_draft_btn)
         hb_lay.addWidget(self.delete_draft_btn)
@@ -419,6 +458,25 @@ class QuickUploadPage(QWidget):
         self.rescan_btn.setEnabled(has_path)
         self.clear_folder_btn.setEnabled(has_path or scanned or bool(self._items))
 
+    def _channel_avatar_path(self, channel_id: str) -> str | None:
+        cid = str(channel_id or "")
+        prof = getattr(self, "_channel_profiles_by_id", {}).get(cid) or {}
+        path = str(prof.get("avatar_cache_path") or "").strip()
+        return path or None
+
+    def _apply_channel_avatar_to_label(self, name: str, channel_id: str, avatar_path: str | None = None) -> None:
+        if not hasattr(self, "_channel_avatar_lbl"):
+            return
+        pm = render_channel_avatar_pixmap(
+            name,
+            seed=channel_id,
+            size=34,
+            avatar_path=avatar_path or self._channel_avatar_path(channel_id),
+        )
+        self._channel_avatar_lbl.setText("")
+        self._channel_avatar_lbl.setStyleSheet("background: transparent; border: none;")
+        self._channel_avatar_lbl.setPixmap(pm)
+
     def _filter_channels_combo(self, query: str) -> None:
         if self._updating_ui:
             return
@@ -427,44 +485,23 @@ class QuickUploadPage(QWidget):
         self._updating_ui = True
         try:
             self.channel_combo.clear()
+            self.channel_combo.setIconSize(QSize(0, 0))
+            self.channel_combo.view().setIconSize(QSize(20, 20))
             for ch in self._channels:
                 name = str(ch.get("name") or "")
                 if q and q not in name.lower():
                     continue
+                cid = str(ch.get("id") or "")
                 enabled = bool(ch.get("is_enabled", True))
                 label = name if enabled else f"{name} (Disabled)"
-                self.channel_combo.addItem(label, ch["id"])
+                ic = make_channel_avatar_icon(name, seed=cid, size=20, avatar_path=self._channel_avatar_path(cid))
+                self.channel_combo.addItem(ic, label, ch["id"])
             if cur_cid:
                 idx = self.channel_combo.findData(cur_cid)
                 if idx >= 0:
                     self.channel_combo.setCurrentIndex(idx)
         finally:
             self._updating_ui = False
-        self._sync_header_channel_combo()
-
-    def _sync_header_channel_combo(self) -> None:
-        if not hasattr(self, "_header_channel_combo"):
-            return
-        self._updating_ui = True
-        try:
-            self._header_channel_combo.clear()
-            for idx in range(self.channel_combo.count()):
-                self._header_channel_combo.addItem(
-                    self.channel_combo.itemText(idx),
-                    self.channel_combo.itemData(idx),
-                )
-            if self.channel_combo.currentIndex() >= 0:
-                self._header_channel_combo.setCurrentIndex(self.channel_combo.currentIndex())
-        finally:
-            self._updating_ui = False
-
-    def _on_header_channel_changed(self, idx: int) -> None:
-        if self._updating_ui or idx < 0:
-            return
-        cid = self._header_channel_combo.itemData(idx)
-        target_idx = self.channel_combo.findData(cid)
-        if target_idx >= 0 and self.channel_combo.currentIndex() != target_idx:
-            self.channel_combo.setCurrentIndex(target_idx)
 
     # --- 3-Step Navigation & Batch Drawer / Inspector Tab Helpers ---
     def set_step(self, index: int) -> None:
@@ -977,6 +1014,14 @@ class QuickUploadPage(QWidget):
             self._notify(f"Failed loading channels: {exc}", True)
             return
 
+        try:
+            pres = self._core.call("LIST_BROWSER_PROFILES", {})
+            self._channel_profiles_by_id = {
+                str(p["channel_id"]): p for p in (pres.get("profiles") or [])
+            }
+        except Exception:
+            self._channel_profiles_by_id = {}
+
         self._channel_search_edit.setVisible(len(self._channels) > 4)
 
         current_cid = self.channel_combo.currentData()
@@ -988,10 +1033,15 @@ class QuickUploadPage(QWidget):
         self._updating_ui = True
         try:
             self.channel_combo.clear()
+            self.channel_combo.setIconSize(QSize(0, 0))
+            self.channel_combo.view().setIconSize(QSize(20, 20))
             for ch in self._channels:
+                cid = str(ch.get("id") or "")
+                name = str(ch.get("name") or "")
                 enabled = bool(ch.get("is_enabled", True))
-                label = ch["name"] if enabled else f"{ch['name']} (Disabled)"
-                self.channel_combo.addItem(label, ch["id"])
+                label = name if enabled else f"{name} (Disabled)"
+                ic = make_channel_avatar_icon(name, seed=cid, size=20, avatar_path=self._channel_avatar_path(cid))
+                self.channel_combo.addItem(ic, label, ch["id"])
             if current_cid:
                 idx = self.channel_combo.findData(current_cid)
                 if idx >= 0:
@@ -1019,7 +1069,6 @@ class QuickUploadPage(QWidget):
                     self.channel_combo.setCurrentIndex(first_enabled)
         finally:
             self._updating_ui = False
-        self._sync_header_channel_combo()
 
         if self.channel_combo.count() > 0:
             new_cid = str(self.channel_combo.currentData() or "")
@@ -1051,8 +1100,6 @@ class QuickUploadPage(QWidget):
         self._splitter.setEnabled(not frozen)
         if hasattr(self, "_schedule_step"):
             self._schedule_step.setEnabled(not frozen)
-        if hasattr(self, "_header_channel_combo"):
-            self._header_channel_combo.setEnabled(not frozen)
         self._drafts_combo.setEnabled(not frozen)
         if frozen:
             self.load_draft_btn.setEnabled(False)
@@ -1144,9 +1191,11 @@ class QuickUploadPage(QWidget):
             }.get(auth_status, auth_status.replace("_", " ").title())
             self._channel_auth_badge.set_status(badge_text, auth_status)
             if hasattr(self, "_channel_avatar_lbl"):
-                words = [w for w in str(ch.get("name") or "").split() if w]
-                initials = "".join(w[0].upper() for w in words[:2]) or "YT"
-                self._channel_avatar_lbl.setText(initials)
+                self._apply_channel_avatar_to_label(
+                    str(ch.get("name") or ""),
+                    channel_id,
+                    str(bp.get("avatar_cache_path") or "").strip() or None,
+                )
 
             meta_parts = []
             if handle:
@@ -2506,16 +2555,58 @@ class QuickUploadPage(QWidget):
             for it, eff in zip(self._items, self._resolved_items)
             if eff.get("selected", True)
         ]
+
+        self._imm_thumb_gen += 1
+        self._imm_thumb_labels_by_key.clear()
+        pending_thumb_tasks: list[tuple[str, str, str, float | int | None]] = []
+
+        ch_name = cfg.channel_name or "—"
+        ch_id = str(cfg.channel_id or "")
+
         self._imm_table.setRowCount(len(selected))
         for i, (it, eff) in enumerate(selected):
             num_it = QTableWidgetItem(str(i + 1))
+            num_it.setTextAlignment(Qt.AlignmentFlag.AlignCenter)
             num_it.setForeground(QColor("#8B95A5"))
             self._imm_table.setItem(i, 0, num_it)
-            title_it = QTableWidgetItem(str(eff.get("title") or it.get("filename") or ""))
-            title_it.setToolTip(str(it.get("video_path") or ""))
+
+            item_key = str(it.get("item_key") or eff.get("item_key") or "")
+            final_title = str(eff.get("title") or it.get("filename") or "")
+            title_it = QTableWidgetItem("")
+            title_it.setData(Qt.ItemDataRole.UserRole, item_key)
+            title_it.setToolTip(final_title)
             self._imm_table.setItem(i, 1, title_it)
-            self._imm_table.setItem(i, 2, QTableWidgetItem(cfg.channel_name or "—"))
+            self._imm_table.setCellWidget(
+                i,
+                1,
+                self._make_schedule_video_cell(
+                    final_title,
+                    eff.get("thumbnail_path"),
+                    eff.get("video_path") or it.get("video_path"),
+                    it.get("duration_seconds"),
+                    pending_thumb_tasks,
+                    labels_map=self._imm_thumb_labels_by_key,
+                ),
+            )
+
+            ch_it = QTableWidgetItem("")
+            ch_it.setData(Qt.ItemDataRole.UserRole, ch_name)
+            ch_it.setToolTip(ch_name)
+            self._imm_table.setItem(i, 2, ch_it)
+            self._imm_table.setCellWidget(
+                i,
+                2,
+                self._make_schedule_channel_cell(ch_name, ch_id),
+            )
+
             self._imm_table.setCellWidget(i, 3, self._make_cell_badge(vis_text, tone))
+
+        if pending_thumb_tasks:
+            self._schedule_async_sched_thumbs(
+                pending_thumb_tasks,
+                scope="imm",
+            )
+
         self._imm_footer_meta.setText(
             tr(f"{len(selected)} video(s) queued for immediate upload as {vis_text}")
         )
@@ -2857,6 +2948,7 @@ class QuickUploadPage(QWidget):
 
         cfg = self.current_config()
         self._update_schedule_capacity_hint(len(selected_items), cfg)
+        resolved_by_key = {str(r["item_key"]): r for r in self._resolved_items}
         payload: dict[str, Any] = {
             "channel_id": cfg.channel_id,
             "timezone": cfg.timezone,
@@ -2868,7 +2960,9 @@ class QuickUploadPage(QWidget):
             "items": [
                 {
                     "item_key": it["item_key"],
-                    "title": it["title"] or it["filename"],
+                    "title": (resolved_by_key.get(str(it["item_key"])) or {}).get("title")
+                    or it["title"]
+                    or it["filename"],
                     "video_id": it.get("existing_video_id"),
                     "manual_date": it.get("manual_date"),
                     "manual_time": it.get("manual_time"),
@@ -2904,35 +2998,257 @@ class QuickUploadPage(QWidget):
             self.schedule_table.setRowCount(0)
             self._sched_warning_label.setText(tr(f"Schedule configuration error: {exc}"))
 
+    @staticmethod
+    def _schedule_status_badge_spec(status_code: str) -> tuple[str, str]:
+        st = (status_code or "READY").strip().upper()
+        if st == "WARNING":
+            return ("Warning", "warning")
+        if st == "CONFLICT":
+            return ("Conflict", "error")
+        if st == "PAST_TIME":
+            return ("Past Time", "error")
+        if st == "UNSCHEDULED":
+            return ("Unscheduled", "error")
+        return ("Ready", "ready")
+
+    def _make_schedule_video_cell(
+        self,
+        title: str,
+        thumb_path: str | None,
+        video_path: str | None,
+        duration_seconds: float | int | None,
+        pending_tasks: list[tuple[str, str, str, float | int | None]],
+        *,
+        labels_map: dict[tuple[str, str], list[QLabel]] | None = None,
+    ) -> QWidget:
+        wrap = QWidget()
+        wrap.setStyleSheet("background: transparent;")
+        lay = QHBoxLayout(wrap)
+        lay.setContentsMargins(6, 4, 8, 4)
+        lay.setSpacing(10)
+
+        tw, th = 80, 45
+        img_lbl = QLabel()
+        img_lbl.setObjectName("ScheduleThumbLabel")
+        img_lbl.setFixedSize(tw, th)
+        img_lbl.setAlignment(Qt.AlignmentFlag.AlignCenter)
+        img_lbl.setStyleSheet("background: transparent; border: none;")
+
+        target_map = labels_map if labels_map is not None else self._sched_thumb_labels_by_key
+
+        loaded_pm = QPixmap()
+        if thumb_path and Path(thumb_path).is_file():
+            cached = self._THUMB_PIXMAP_CACHE.get(thumb_path)
+            if cached is not None:
+                if not cached.isNull():
+                    loaded_pm = make_rounded_pixmap(cached, tw, th, 5.5)
+            else:
+                target_map.setdefault(("image", thumb_path), []).append(img_lbl)
+                pending_tasks.append((thumb_path, "image", thumb_path, None))
+        elif video_path:
+            vkey = compute_video_frame_cache_key(video_path, duration_seconds)
+            cached_v = self._VIDEO_FRAME_THUMB_CACHE.get(vkey)
+            if cached_v is not None:
+                if not cached_v.isNull():
+                    loaded_pm = make_rounded_pixmap(cached_v, tw, th, 5.5)
+            else:
+                target_map.setdefault(("video", vkey), []).append(img_lbl)
+                pending_tasks.append((vkey, "video", video_path, duration_seconds))
+
+        if not loaded_pm.isNull():
+            img_lbl.setPixmap(loaded_pm)
+        else:
+            img_lbl.setPixmap(make_video_thumb_placeholder_pixmap(tw, th))
+        lay.addWidget(img_lbl, 0, Qt.AlignmentFlag.AlignVCenter)
+
+        ttl_lbl = _ElidedLabel(title)
+        ttl_lbl.setObjectName("ScheduleVideoTitleLabel")
+        ttl_lbl.setToolTip(title)
+        ttl_lbl.setStyleSheet("background: transparent; font-size: 12px; font-weight: 500;")
+        lay.addWidget(ttl_lbl, 1, Qt.AlignmentFlag.AlignVCenter)
+        return wrap
+
+    def _make_schedule_channel_cell(self, channel_name: str, channel_id: str) -> QWidget:
+        wrap = QWidget()
+        wrap.setStyleSheet("background: transparent;")
+        lay = QHBoxLayout(wrap)
+        lay.setContentsMargins(6, 4, 8, 4)
+        lay.setSpacing(7)
+
+        av_lbl = QLabel()
+        av_lbl.setObjectName("ScheduleChannelAvatarLabel")
+        av_lbl.setFixedSize(22, 22)
+        av_lbl.setStyleSheet("background: transparent; border: none;")
+        av_pm = render_channel_avatar_pixmap(
+            channel_name,
+            seed=channel_id,
+            size=22,
+            avatar_path=self._channel_avatar_path(channel_id),
+        )
+        av_lbl.setPixmap(av_pm)
+        lay.addWidget(av_lbl, 0, Qt.AlignmentFlag.AlignVCenter)
+
+        name_lbl = _ElidedLabel(channel_name)
+        name_lbl.setObjectName("ScheduleChannelNameLabel")
+        name_lbl.setToolTip(channel_name)
+        name_lbl.setStyleSheet("background: transparent; font-size: 12px;")
+        lay.addWidget(name_lbl, 1, Qt.AlignmentFlag.AlignVCenter)
+        return wrap
+
+    def _schedule_async_sched_thumbs(
+        self,
+        tasks: list[tuple[str, str, str, float | int | None]],
+        *,
+        scope: str = "sched",
+        thumb_size: tuple[int, int] = (80, 45),
+        radius: float = 5.5,
+    ) -> None:
+        dedup: list[tuple[str, str, str, float | int | None]] = []
+        seen: set[tuple[str, str]] = set()
+        for cache_key, mode, path, duration_s in tasks:
+            sig = (mode, cache_key)
+            if sig in seen:
+                continue
+            seen.add(sig)
+            if mode == "image" and cache_key in self._THUMB_PIXMAP_CACHE:
+                continue
+            if mode == "video" and cache_key in self._VIDEO_FRAME_THUMB_CACHE:
+                continue
+            dedup.append((cache_key, mode, path, duration_s))
+        if not dedup:
+            return
+
+        if scope == "imm":
+            gen_attr = "_imm_thumb_gen"
+            labels_map = self._imm_thumb_labels_by_key
+        elif scope == "queue":
+            gen_attr = "_queue_thumb_gen"
+            labels_map = self._queue_thumb_labels_by_key
+        elif scope == "grid":
+            gen_attr = "_grid_thumb_gen"
+            labels_map = self._grid_thumb_labels_by_key
+        elif scope == "pub":
+            gen_attr = "_pub_thumb_gen"
+            labels_map = self._pub_thumb_labels_by_key
+        else:
+            gen_attr = "_sched_thumb_gen"
+            labels_map = self._sched_thumb_labels_by_key
+        gen = getattr(self, gen_attr)
+        runnable = _ScheduleThumbBatchRunnable(
+            gen,
+            dedup,
+            lambda g: g == getattr(self, gen_attr),
+        )
+        self._active_sched_thumb_runnables.add(runnable)
+
+        def _on_batch(batch_gen: int, results: list[tuple[str, str, QImage]]) -> None:
+            try:
+                _ = self.isVisible()
+            except RuntimeError:
+                return
+            if batch_gen != getattr(self, gen_attr):
+                return
+            for cache_key, mode, img in results:
+                pm = QPixmap.fromImage(img) if not img.isNull() else QPixmap()
+                if mode == "image":
+                    if len(self._THUMB_PIXMAP_CACHE) > 512:
+                        self._THUMB_PIXMAP_CACHE.clear()
+                    self._THUMB_PIXMAP_CACHE[cache_key] = pm
+                else:
+                    if len(self._VIDEO_FRAME_THUMB_CACHE) > 512:
+                        self._VIDEO_FRAME_THUMB_CACHE.clear()
+                    self._VIDEO_FRAME_THUMB_CACHE[cache_key] = pm
+                labels = labels_map.pop((mode, cache_key), [])
+                if not pm.isNull():
+                    rounded = make_rounded_pixmap(pm, thumb_size[0], thumb_size[1], radius)
+                    for lbl in labels:
+                        try:
+                            lbl.setPixmap(rounded)
+                        except RuntimeError:
+                            pass
+
+        def _on_done(_done_gen: int) -> None:
+            self._active_sched_thumb_runnables.discard(runnable)
+
+        runnable.signals.batch_ready.connect(_on_batch)
+        runnable.signals.finished.connect(_on_done)
+        QThreadPool.globalInstance().start(runnable)
+
     def _render_schedule_preview_table(self, prev: dict[str, Any]) -> None:
         vbar = self.schedule_table.verticalScrollBar()
         hbar = self.schedule_table.horizontalScrollBar()
         prev_v = vbar.value()
         prev_h = hbar.value()
         rows = list(prev.get("rows") or [])
+
+        self._sched_thumb_gen += 1
+        self._sched_thumb_labels_by_key.clear()
+        pending_thumb_tasks: list[tuple[str, str, str, float | int | None]] = []
+
+        resolved_by_key = {str(r["item_key"]): r for r in self._resolved_items}
+        raw_by_key = {str(it["item_key"]): it for it in self._items}
+        default_ch_id = str(self.channel_combo.currentData() or "")
+
         self.schedule_table.setRowCount(len(rows))
         for i, row in enumerate(rows):
-            t_item = QTableWidgetItem(str(row.get("title") or ""))
-            t_item.setData(Qt.ItemDataRole.UserRole, row.get("item_key"))
-            t_item.setToolTip(str(row.get("title") or ""))
+            item_key = str(row.get("item_key") or "")
+            eff = resolved_by_key.get(item_key) or {}
+            raw = raw_by_key.get(item_key) or {}
+            final_title = str(eff.get("title") or row.get("title") or raw.get("filename") or "")
+
+            # Keep UserRole item_key on col 0 item for selection, manual override, and reorder
+            t_item = QTableWidgetItem("")
+            t_item.setData(Qt.ItemDataRole.UserRole, item_key)
+            t_item.setToolTip(final_title)
             self.schedule_table.setItem(i, 0, t_item)
-            self.schedule_table.setItem(i, 1, QTableWidgetItem(str(row.get("channel_name") or "")))
+            self.schedule_table.setCellWidget(
+                i,
+                0,
+                self._make_schedule_video_cell(
+                    final_title,
+                    eff.get("thumbnail_path"),
+                    eff.get("video_path") or raw.get("video_path"),
+                    raw.get("duration_seconds"),
+                    pending_thumb_tasks,
+                ),
+            )
+
+            ch_name = str(row.get("channel_name") or "")
+            ch_id = str(row.get("channel_id") or default_ch_id)
+            ch_item = QTableWidgetItem("")
+            ch_item.setData(Qt.ItemDataRole.UserRole, ch_name)
+            ch_item.setToolTip(ch_name)
+            self.schedule_table.setItem(i, 1, ch_item)
+            self.schedule_table.setCellWidget(
+                i,
+                1,
+                self._make_schedule_channel_cell(ch_name, ch_id),
+            )
+
             self.schedule_table.setItem(i, 2, QTableWidgetItem(str(row.get("publication_date") or "-")))
             self.schedule_table.setItem(i, 3, QTableWidgetItem(str(row.get("publication_time") or "-")))
-            self.schedule_table.setItem(i, 4, QTableWidgetItem(str(row.get("timezone") or "")))
-            vis_label = "Manual" if row.get("is_manual_override") else "Scheduled"
+            tz_val = str(row.get("timezone") or "")
+            tz_item = QTableWidgetItem(tz_val)
+            tz_item.setToolTip(tz_val)
+            self.schedule_table.setItem(i, 4, tz_item)
+            vis_label = tr("Manual") if row.get("is_manual_override") else tr("Scheduled")
             self.schedule_table.setItem(i, 5, QTableWidgetItem(vis_label))
 
             st = str(row.get("schedule_status") or "READY")
-            st_item = QTableWidgetItem(st)
-            if st in ("CONFLICT", "PAST_TIME", "UNSCHEDULED"):
-                st_item.setForeground(QColor("#F16D75"))
-            elif st == "WARNING":
-                st_item.setForeground(QColor("#F0AD55"))
-            else:
-                st_item.setForeground(QColor("#38C998"))
-            st_item.setToolTip("\n".join(row.get("warnings") or []))
+            badge_label, badge_key = self._schedule_status_badge_spec(st)
+            st_tip = "\n".join(row.get("warnings") or [])
+            st_item = QTableWidgetItem("")
+            st_item.setData(Qt.ItemDataRole.UserRole, st)
+            st_item.setToolTip(st_tip)
             self.schedule_table.setItem(i, 6, st_item)
+            self.schedule_table.setCellWidget(
+                i,
+                6,
+                self._make_cell_badge(badge_label, badge_key, tooltip=st_tip),
+            )
+
+        if pending_thumb_tasks:
+            self._schedule_async_sched_thumbs(pending_thumb_tasks)
 
         vbar.setValue(min(prev_v, vbar.maximum()))
         hbar.setValue(min(prev_h, hbar.maximum()))
@@ -3048,6 +3364,7 @@ class QuickUploadPage(QWidget):
     @staticmethod
     def _make_cell_badge(text: str, status_key: str, tooltip: str = "") -> QWidget:
         wrap = QWidget()
+        wrap.setStyleSheet("background: transparent;")
         lay = QHBoxLayout(wrap)
         lay.setContentsMargins(2, 2, 2, 2)
         lay.setAlignment(Qt.AlignmentFlag.AlignCenter)
@@ -3058,6 +3375,7 @@ class QuickUploadPage(QWidget):
         return wrap
 
     _THUMB_PIXMAP_CACHE: dict[str, QPixmap] = {}
+    _VIDEO_FRAME_THUMB_CACHE: dict[str, QPixmap] = {}
     _INSP_THUMB_CACHE: dict[tuple[str, int], QPixmap] = {}
 
     @classmethod
@@ -3097,39 +3415,85 @@ class QuickUploadPage(QWidget):
         thumb_path: str | None,
         thumb_status: str,
         pending_paths: list[str] | None = None,
+        *,
+        filename_text: str = "",
+        tooltip: str = "",
+        video_path: str | None = None,
+        duration_seconds: float | int | None = None,
+        pending_video_tasks: list[tuple[str, str, str, float | int | None]] | None = None,
     ) -> QWidget:
         wrap = QWidget()
+        wrap.setStyleSheet("background: transparent;")
         lay = QHBoxLayout(wrap)
-        lay.setContentsMargins(2, 2, 2, 2)
-        lay.setSpacing(5)
+        lay.setContentsMargins(6, 4, 8, 4)
+        lay.setSpacing(10)
 
-        if thumb_path:
-            img = QLabel()
-            img.setObjectName("ThumbPreviewLabel")
-            img.setFixedSize(38, 22)
-            img.setScaledContents(True)
-            img.setStyleSheet("border: 1px solid #252D45; border-radius: 4px; background-color: #0B0E17;")
+        tw, th = 80, 45
+        img = QLabel()
+        img.setObjectName("ThumbPreviewLabel")
+        img.setFixedSize(tw, th)
+        img.setAlignment(Qt.AlignmentFlag.AlignCenter)
+        img.setStyleSheet("background: transparent; border: none;")
+
+        loaded_pm = QPixmap()
+        if thumb_path and Path(thumb_path).is_file():
             cached = self._THUMB_PIXMAP_CACHE.get(thumb_path)
             if cached is not None:
                 if not cached.isNull():
-                    img.setPixmap(cached)
-                    lay.addWidget(img)
+                    loaded_pm = make_rounded_pixmap(cached, tw, th, 5.5)
+            elif pending_video_tasks is not None:
+                self._queue_thumb_labels_by_key.setdefault(("image", thumb_path), []).append(img)
+                pending_video_tasks.append((thumb_path, "image", thumb_path, None))
             else:
-                lay.addWidget(img)
                 self._thumb_labels_by_path.setdefault(thumb_path, []).append(img)
                 if pending_paths is not None:
                     pending_paths.append(thumb_path)
+        elif video_path:
+            vkey = compute_video_frame_cache_key(video_path, duration_seconds)
+            cached_v = self._VIDEO_FRAME_THUMB_CACHE.get(vkey)
+            if cached_v is not None:
+                if not cached_v.isNull():
+                    loaded_pm = make_rounded_pixmap(cached_v, tw, th, 5.5)
+            elif pending_video_tasks is not None:
+                self._queue_thumb_labels_by_key.setdefault(("video", vkey), []).append(img)
+                pending_video_tasks.append((vkey, "video", video_path, duration_seconds))
 
-        lbl = QLabel(tr(thumb_status))
-        if thumb_status == "Ambiguous":
-            lbl.setStyleSheet("font-size: 11px; font-weight: 600; color: #F16D75;")
-        elif thumb_status == "Override":
-            lbl.setStyleSheet("font-size: 11px; font-weight: 600; color: #A5AAFF;")
-        elif thumb_status == "Matched":
-            lbl.setStyleSheet("font-size: 11px; color: #A3B0C2;")
+        if not loaded_pm.isNull():
+            img.setPixmap(loaded_pm)
         else:
-            lbl.setStyleSheet("font-size: 11px; color: #758398;")
-        lay.addWidget(lbl, 1)
+            img.setPixmap(make_video_thumb_placeholder_pixmap(tw, th))
+        lay.addWidget(img, 0, Qt.AlignmentFlag.AlignVCenter)
+
+        text_col = QVBoxLayout()
+        text_col.setContentsMargins(0, 0, 0, 0)
+        text_col.setSpacing(2)
+        text_col.setAlignment(Qt.AlignmentFlag.AlignVCenter)
+
+        if filename_text:
+            fn_lbl = _ElidedLabel(filename_text)
+            fn_lbl.setObjectName("QueueVideoFileLabel")
+            fn_lbl.setStyleSheet("background: transparent; font-size: 12px; font-weight: 500;")
+            if tooltip:
+                fn_lbl.setToolTip(tooltip)
+            text_col.addWidget(fn_lbl)
+
+        display_status = "Snapshot from Video" if thumb_status == "None" else thumb_status
+        lbl = _ElidedLabel(tr(display_status))
+        lbl.setObjectName("ThumbStatusLabel")
+        lbl.setToolTip(tr(display_status))
+        if thumb_status == "Ambiguous":
+            lbl.setStyleSheet("background: transparent; font-size: 11px; font-weight: 600; color: #F16D75;")
+        elif thumb_status == "Override":
+            lbl.setStyleSheet("background: transparent; font-size: 11px; font-weight: 600; color: #A5AAFF;")
+        elif thumb_status == "Matched":
+            lbl.setStyleSheet("background: transparent; font-size: 11px; color: #A3B0C2;")
+        else:
+            lbl.setStyleSheet("background: transparent; font-size: 11px; color: #8B95A5;")
+        text_col.addWidget(lbl)
+
+        lay.addLayout(text_col, 1)
+        if tooltip:
+            wrap.setToolTip(tooltip)
         return wrap
 
     def _schedule_async_thumb_decode(self, paths: list[str]) -> None:
@@ -3185,6 +3549,7 @@ class QuickUploadPage(QWidget):
         self.preview_table.setAutoScroll(False)
         self.preview_table.setUpdatesEnabled(False)
         pending_thumb_paths: list[str] = []
+        pending_queue_thumb_tasks: list[tuple[str, str, str, float | int | None]] = []
         try:
             if not self._items:
                 self._queue_stack.setCurrentIndex(0)
@@ -3208,6 +3573,8 @@ class QuickUploadPage(QWidget):
             if not can_update_in_place:
                 self._thumb_decode_gen += 1
                 self._thumb_labels_by_path.clear()
+                self._queue_thumb_gen += 1
+                self._queue_thumb_labels_by_key.clear()
                 self.preview_table.setRowCount(0)
                 self.preview_table.setRowCount(len(visible_pairs))
 
@@ -3269,14 +3636,36 @@ class QuickUploadPage(QWidget):
                     fn_tip = f"{' · '.join(meta_bits)}\n{fn_tip}"
                 fn_item = self.preview_table.item(i, 1) if can_update_in_place else None
                 if fn_item is None:
-                    fn_item = QTableWidgetItem(fn_display)
+                    fn_item = QTableWidgetItem("")
                     fn_item.setData(Qt.ItemDataRole.UserRole, raw["item_key"])
                     fn_item.setToolTip(fn_tip)
                     self.preview_table.setItem(i, 1, fn_item)
                 else:
-                    if fn_item.text() != fn_display:
-                        fn_item.setText(fn_display)
                     fn_item.setToolTip(fn_tip)
+
+                eff_thumb_status = "Short (Auto)" if is_short else eff["thumb_status"]
+                eff_thumb_path = None if is_short else eff.get("thumbnail_path")
+                v_path = eff.get("video_path") or raw.get("video_path")
+                thumb_sig = (fn_display, fn_tip, eff_thumb_path, eff_thumb_status, v_path, get_language())
+                existing_vid_cell = self.preview_table.cellWidget(i, 1) if can_update_in_place else None
+                if existing_vid_cell is None or existing_vid_cell.property("ytbs_thumb_sig") != thumb_sig:
+                    cell_tip = (
+                        f"{fn_tip}\nYouTube Shorts skip custom thumbnail upload on desktop Studio."
+                        if is_short
+                        else fn_tip
+                    )
+                    vid_w = self._make_thumb_cell(
+                        eff_thumb_path,
+                        eff_thumb_status,
+                        pending_paths=pending_thumb_paths,
+                        filename_text=fn_display,
+                        tooltip=cell_tip,
+                        video_path=v_path,
+                        duration_seconds=raw.get("duration_seconds"),
+                        pending_video_tasks=pending_queue_thumb_tasks,
+                    )
+                    vid_w.setProperty("ytbs_thumb_sig", thumb_sig)
+                    self.preview_table.setCellWidget(i, 1, vid_w)
 
                 dur_s = format_duration(raw.get("duration_seconds"))
                 sz_base = format_file_size(int(raw["file_size"]))
@@ -3296,24 +3685,11 @@ class QuickUploadPage(QWidget):
                 elif dur_item.text() != dur_s:
                     dur_item.setText(dur_s)
 
-                eff_thumb_status = "Short (Auto)" if is_short else eff["thumb_status"]
-                eff_thumb_path = None if is_short else eff.get("thumbnail_path")
-                thumb_sig = (eff_thumb_path, eff_thumb_status)
-                existing_thumb = self.preview_table.cellWidget(i, 4) if can_update_in_place else None
-                if existing_thumb is None or existing_thumb.property("ytbs_thumb_sig") != thumb_sig:
-                    thumb_w = self._make_thumb_cell(
-                        eff_thumb_path, eff_thumb_status, pending_paths=pending_thumb_paths
-                    )
-                    if is_short:
-                        thumb_w.setToolTip("YouTube Shorts skip custom thumbnail upload on desktop Studio.")
-                    thumb_w.setProperty("ytbs_thumb_sig", thumb_sig)
-                    self.preview_table.setCellWidget(i, 4, thumb_w)
-
                 desc_disp = tr(eff["desc_label"])
-                desc_item = self.preview_table.item(i, 5) if can_update_in_place else None
+                desc_item = self.preview_table.item(i, 4) if can_update_in_place else None
                 if desc_item is None:
                     desc_item = QTableWidgetItem(desc_disp)
-                    self.preview_table.setItem(i, 5, desc_item)
+                    self.preview_table.setItem(i, 4, desc_item)
                 elif desc_item.text() != desc_disp:
                     desc_item.setText(desc_disp)
                 if eff["desc_label"] in ("Missing", "Empty TXT", "Ambiguous", "Template Error", "Empty Template", "Unapproved"):
@@ -3324,10 +3700,10 @@ class QuickUploadPage(QWidget):
                     desc_item.setForeground(QColor(QU_TOKENS["text_secondary"]))
 
                 srt_disp = tr(eff["srt_label"])
-                srt_item = self.preview_table.item(i, 6) if can_update_in_place else None
+                srt_item = self.preview_table.item(i, 5) if can_update_in_place else None
                 if srt_item is None:
                     srt_item = QTableWidgetItem(srt_disp)
-                    self.preview_table.setItem(i, 6, srt_item)
+                    self.preview_table.setItem(i, 5, srt_item)
                 elif srt_item.text() != srt_disp:
                     srt_item.setText(srt_disp)
                 if eff["srt_label"] in ("Ambiguous", "Invalid SRT"):
@@ -3337,10 +3713,10 @@ class QuickUploadPage(QWidget):
                 else:
                     srt_item.setForeground(QColor(QU_TOKENS["text_muted"]))
 
-                title_item = self.preview_table.item(i, 7) if can_update_in_place else None
+                title_item = self.preview_table.item(i, 6) if can_update_in_place else None
                 if title_item is None:
                     title_item = QTableWidgetItem(eff["title"])
-                    self.preview_table.setItem(i, 7, title_item)
+                    self.preview_table.setItem(i, 6, title_item)
                 elif title_item.text() != eff["title"]:
                     title_item.setText(eff["title"])
                 title_item.setToolTip(eff["title"])
@@ -3357,14 +3733,14 @@ class QuickUploadPage(QWidget):
                 else:
                     st_label = st.title() if st != "READY" else "Ready"
                 badge_sig = (get_language(), st_label, st.lower(), tip)
-                existing_badge = self.preview_table.cellWidget(i, 8) if can_update_in_place else None
+                existing_badge = self.preview_table.cellWidget(i, 7) if can_update_in_place else None
                 if existing_badge is None or existing_badge.property("ytbs_badge_sig") != badge_sig:
                     badge_w = self._make_cell_badge(st_label, st.lower(), tip)
                     badge_w.setProperty("ytbs_badge_sig", badge_sig)
-                    self.preview_table.setCellWidget(i, 8, badge_w)
+                    self.preview_table.setCellWidget(i, 7, badge_w)
 
-                # Centered Row quick menu button (column 9)
-                existing_menu = self.preview_table.cellWidget(i, 9) if can_update_in_place else None
+                # Centered Row quick menu button (column 8)
+                existing_menu = self.preview_table.cellWidget(i, 8) if can_update_in_place else None
                 if existing_menu is None or existing_menu.property("ytbs_item_key") != raw["item_key"]:
                     menu_wrap = QWidget()
                     menu_wrap.setStyleSheet("background: transparent;")
@@ -3384,7 +3760,7 @@ class QuickUploadPage(QWidget):
                     )
                     menu_lay.addWidget(menu_btn)
                     menu_wrap.setProperty("ytbs_item_key", raw["item_key"])
-                    self.preview_table.setCellWidget(i, 9, menu_wrap)
+                    self.preview_table.setCellWidget(i, 8, menu_wrap)
 
             if selected_row >= 0:
                 sel_model = self.preview_table.selectionModel()
@@ -3423,13 +3799,15 @@ class QuickUploadPage(QWidget):
             self._updating_ui = False
         if pending_thumb_paths:
             self._schedule_async_thumb_decode(pending_thumb_paths)
+        if pending_queue_thumb_tasks:
+            self._schedule_async_sched_thumbs(pending_queue_thumb_tasks, scope="queue")
 
     def _fit_media_queue_columns(self) -> None:
         """Size non-stretch Media Queue columns to fit localized headers, items, and cellWidgets without clipping."""
         tbl = self.preview_table
         fm = tbl.fontMetrics()
         h_fm = tbl.horizontalHeader().fontMetrics()
-        mins = {2: 78, 3: 74, 4: 110, 5: 86, 6: 76, 8: 98}
+        mins = {2: 78, 3: 74, 4: 86, 5: 76, 7: 98}
         rows = tbl.rowCount()
         for col, base_min in mins.items():
             hdr_item = tbl.horizontalHeaderItem(col)
@@ -3459,6 +3837,11 @@ class QuickUploadPage(QWidget):
                 w.deleteLater()
         self._grid_cards.clear()
 
+        self._grid_thumb_gen += 1
+        self._grid_thumb_labels_by_key.clear()
+        pending_grid_tasks: list[tuple[str, str, str, float | int | None]] = []
+        gtw, gth = 184, 74
+
         for raw, eff in visible_pairs:
             k = raw["item_key"]
             card = MediaGridCard(k)
@@ -3475,23 +3858,67 @@ class QuickUploadPage(QWidget):
             card.status_badge.set_state(st_lbl, st.lower())
             card.set_focused_state(k == self._focused_item_key)
 
-            tp = None if raw.get("is_short") else eff.get("thumbnail_path")
-            if tp:
+            is_short = bool(raw.get("is_short", False))
+            eff_thumb_status = "Short (Auto)" if is_short else eff["thumb_status"]
+            tp = None if is_short else eff.get("thumbnail_path")
+            v_path = eff.get("video_path") or raw.get("video_path")
+
+            loaded_pm = QPixmap()
+            if tp and Path(tp).is_file():
                 cached = self._THUMB_PIXMAP_CACHE.get(tp)
-                if cached is not None and not cached.isNull():
-                    card.thumb_lbl.setPixmap(
-                        cached.scaled(192, 82, Qt.AspectRatioMode.KeepAspectRatio, Qt.TransformationMode.SmoothTransformation)
-                    )
+                if cached is not None:
+                    if not cached.isNull():
+                        loaded_pm = make_rounded_pixmap(cached, gtw, gth, 5.5)
                 else:
-                    self._thumb_labels_by_path.setdefault(tp, []).append(card.thumb_lbl)
-                    pending_thumb_paths.append(tp)
+                    self._grid_thumb_labels_by_key.setdefault(("image", tp), []).append(card.thumb_lbl)
+                    pending_grid_tasks.append((tp, "image", tp, None))
+            elif v_path:
+                vkey = compute_video_frame_cache_key(v_path, raw.get("duration_seconds"))
+                cached_v = self._VIDEO_FRAME_THUMB_CACHE.get(vkey)
+                if cached_v is not None:
+                    if not cached_v.isNull():
+                        loaded_pm = make_rounded_pixmap(cached_v, gtw, gth, 5.5)
+                else:
+                    self._grid_thumb_labels_by_key.setdefault(("video", vkey), []).append(card.thumb_lbl)
+                    pending_grid_tasks.append((vkey, "video", v_path, raw.get("duration_seconds")))
+
+            if not loaded_pm.isNull():
+                card.thumb_lbl.setPixmap(loaded_pm)
             else:
-                card.thumb_lbl.setText(tr("Short") if raw.get("is_short") else tr("No Thumbnail"))
+                card.thumb_lbl.setPixmap(make_video_thumb_placeholder_pixmap(gtw, gth))
+
+            display_status = "Snapshot from Video" if eff_thumb_status == "None" else eff_thumb_status
+            card.thumb_source_lbl.setText(tr(display_status))
+            card.thumb_source_lbl.setToolTip(tr(display_status))
+            if eff_thumb_status == "Ambiguous":
+                card.thumb_source_lbl.setStyleSheet(
+                    "background: transparent; font-size: 11px; font-weight: 600; color: #F16D75;"
+                )
+            elif eff_thumb_status == "Override":
+                card.thumb_source_lbl.setStyleSheet(
+                    "background: transparent; font-size: 11px; font-weight: 600; color: #A5AAFF;"
+                )
+            elif eff_thumb_status == "Matched":
+                card.thumb_source_lbl.setStyleSheet(
+                    "background: transparent; font-size: 11px; color: #A3B0C2;"
+                )
+            else:
+                card.thumb_source_lbl.setStyleSheet(
+                    "background: transparent; font-size: 11px; color: #8B95A5;"
+                )
 
             card.focused.connect(self._on_grid_card_focused)
             card.toggled.connect(self._toggle_item_selection)
             self._queue_grid_flow.addWidget(card)
             self._grid_cards[k] = card
+
+        if pending_grid_tasks:
+            self._schedule_async_sched_thumbs(
+                pending_grid_tasks,
+                scope="grid",
+                thumb_size=(gtw, gth),
+                radius=5.5,
+            )
 
     def _on_grid_card_focused(self, item_key: str) -> None:
         item = next((i for i in self._items if i["item_key"] == item_key), None)
@@ -4998,8 +5425,10 @@ class QuickUploadPage(QWidget):
             return 3.0
         return 0.0
 
-    def _lookup_task_media_meta(self, task: dict[str, Any]) -> tuple[str, str]:
-        """Resolve (thumbnail_path, 'size · duration' label) for a Publish queue task."""
+    def _lookup_task_media_details(
+        self, task: dict[str, Any]
+    ) -> tuple[str, str, str, float | int | None]:
+        """Resolve (thumbnail_path, 'size · duration' label, video_path, duration_seconds) for a Publish task."""
         vp = str(task.get("video_path") or task.get("video_file_path") or "")
         fn = str(task.get("video_filename") or "")
         match_it = next(
@@ -5013,13 +5442,16 @@ class QuickUploadPage(QWidget):
         )
         tp = ""
         size_val = int(task.get("video_file_size") or 0)
-        dur_val = float(task.get("duration_sec") or 0.0)
+        dur_val = float(task.get("duration_sec") or task.get("duration_seconds") or 0.0)
+        resolved_vp = vp
         if match_it is not None:
             tp = str(match_it.get("thumbnail_override") or match_it.get("matched_thumbnail") or "")
+            if not resolved_vp:
+                resolved_vp = str(match_it.get("video_path") or "")
             if not size_val:
-                size_val = int(match_it.get("size_bytes") or 0)
+                size_val = int(match_it.get("file_size") or match_it.get("size_bytes") or 0)
             if not dur_val:
-                dur_val = float(match_it.get("duration_sec") or 0.0)
+                dur_val = float(match_it.get("duration_seconds") or match_it.get("duration_sec") or 0.0)
         if not tp:
             tp = str(task.get("thumbnail_file_path") or "")
 
@@ -5030,6 +5462,11 @@ class QuickUploadPage(QWidget):
         if dur_txt != "—":
             parts.append(dur_txt)
         meta_txt = " · ".join(parts) if parts else (fn or "—")
+        return (tp, meta_txt, resolved_vp, dur_val if dur_val > 0 else None)
+
+    def _lookup_task_media_meta(self, task: dict[str, Any]) -> tuple[str, str]:
+        """Resolve (thumbnail_path, 'size · duration' label) for a Publish queue task."""
+        tp, meta_txt, _vp, _dur = self._lookup_task_media_details(task)
         return (tp, meta_txt)
 
     @staticmethod
@@ -5126,9 +5563,14 @@ class QuickUploadPage(QWidget):
 
         title_fg = "#0F172A" if light else "#F1F5F9"
         muted_fg = "#64748B" if light else "#8B95A5"
-        thumb_bg = "#F1F5F9" if light else "#192033"
-        thumb_bd = "#CBD5E1" if light else "#26304B"
         link_fg = "#4F46E5" if light else "#7B88FF"
+
+        self._pub_thumb_gen += 1
+        self._pub_thumb_labels_by_key.clear()
+        pending_pub_tasks: list[tuple[str, str, str, float | int | None]] = []
+
+        cfg_ch_id = str(self.channel_combo.currentData() or "")
+        cfg_ch_name = str(self.channel_combo.currentText() or "")
 
         self.progress_table.setRowCount(0)
         self.progress_table.setRowCount(len(filtered_rows))
@@ -5136,54 +5578,93 @@ class QuickUploadPage(QWidget):
             # Col 0: #
             num_item = QTableWidgetItem(str(seq_num))
             num_item.setTextAlignment(Qt.AlignmentFlag.AlignCenter)
+            num_item.setForeground(QColor(muted_fg))
             self.progress_table.setItem(row_i, 0, num_item)
 
-            # Col 1: Thumbnail (66x37 rounded)
-            tp, meta_txt = self._lookup_task_media_meta(t)
-            self.progress_table.setItem(row_i, 1, QTableWidgetItem(""))
-            th_wrap = QWidget()
-            th_wrap._ytbs_self_themed = True
-            th_lay = QHBoxLayout(th_wrap)
-            th_lay.setContentsMargins(3, 5, 3, 5)
-            th_lay.setAlignment(Qt.AlignmentFlag.AlignCenter)
-            th_lbl = QLabel()
-            th_lbl._ytbs_self_themed = True
-            th_lbl.setFixedSize(66, 37)
-            th_lbl.setAlignment(Qt.AlignmentFlag.AlignCenter)
-            pm = self._load_inspector_thumb_pixmap(tp) if (tp and Path(tp).is_file()) else QPixmap()
-            if not pm.isNull():
-                th_lbl.setPixmap(make_rounded_pixmap(pm, 66, 37, 6.0))
-                th_lbl.setStyleSheet("background: transparent; border: none;")
-            else:
-                th_lbl.setPixmap(make_icon("video", "#64748B" if light else "#7B88A8", 15).pixmap(15, 15))
-                th_lbl.setStyleSheet(
-                    f"background-color: {thumb_bg}; border: 1px solid {thumb_bd}; border-radius: 6px;"
-                )
-            th_lay.addWidget(th_lbl)
-            self.progress_table.setCellWidget(row_i, 1, th_wrap)
-
-            # Col 2: Video Title + Size/Duration subtitle
+            # Col 1: Video (80x45 rounded thumbnail + final YouTube title + size · duration)
+            tp, meta_txt, resolved_vp, dur_val = self._lookup_task_media_details(t)
             title_txt = str(t.get("title") or t.get("video_filename") or "")
-            self.progress_table.setItem(row_i, 2, QTableWidgetItem(""))
-            tv_wrap = QWidget()
-            tv_wrap._ytbs_self_themed = True
-            tv_lay = QVBoxLayout(tv_wrap)
-            tv_lay.setContentsMargins(2, 4, 6, 4)
-            tv_lay.setSpacing(1)
-            tv_lay.addStretch(1)
-            t_lbl = QLabel(title_txt)
+            vid_item = QTableWidgetItem("")
+            vid_item.setData(Qt.ItemDataRole.UserRole, str(t.get("id") or ""))
+            vid_item.setToolTip(f"{title_txt}\n{meta_txt}" if meta_txt else title_txt)
+            self.progress_table.setItem(row_i, 1, vid_item)
+
+            vid_wrap = QWidget()
+            vid_wrap.setStyleSheet("background: transparent;")
+            vid_wrap._ytbs_self_themed = True
+            vid_lay = QHBoxLayout(vid_wrap)
+            vid_lay.setContentsMargins(6, 4, 8, 4)
+            vid_lay.setSpacing(10)
+
+            tw, th = 80, 45
+            th_lbl = QLabel()
+            th_lbl.setObjectName("PublishQueueThumbLabel")
+            th_lbl._ytbs_self_themed = True
+            th_lbl.setFixedSize(tw, th)
+            th_lbl.setAlignment(Qt.AlignmentFlag.AlignCenter)
+            th_lbl.setStyleSheet("background: transparent; border: none;")
+
+            loaded_pm = QPixmap()
+            if tp and Path(tp).is_file():
+                cached = self._THUMB_PIXMAP_CACHE.get(tp)
+                if cached is not None:
+                    if not cached.isNull():
+                        loaded_pm = make_rounded_pixmap(cached, tw, th, 5.5)
+                else:
+                    self._pub_thumb_labels_by_key.setdefault(("image", tp), []).append(th_lbl)
+                    pending_pub_tasks.append((tp, "image", tp, None))
+            elif resolved_vp:
+                vkey = compute_video_frame_cache_key(resolved_vp, dur_val)
+                cached_v = self._VIDEO_FRAME_THUMB_CACHE.get(vkey)
+                if cached_v is not None:
+                    if not cached_v.isNull():
+                        loaded_pm = make_rounded_pixmap(cached_v, tw, th, 5.5)
+                else:
+                    self._pub_thumb_labels_by_key.setdefault(("video", vkey), []).append(th_lbl)
+                    pending_pub_tasks.append((vkey, "video", resolved_vp, dur_val))
+
+            if not loaded_pm.isNull():
+                th_lbl.setPixmap(loaded_pm)
+            else:
+                th_lbl.setPixmap(make_video_thumb_placeholder_pixmap(tw, th))
+            vid_lay.addWidget(th_lbl, 0, Qt.AlignmentFlag.AlignVCenter)
+
+            tv_col = QVBoxLayout()
+            tv_col.setContentsMargins(0, 0, 0, 0)
+            tv_col.setSpacing(2)
+            tv_col.setAlignment(Qt.AlignmentFlag.AlignVCenter)
+            t_lbl = _ElidedLabel(title_txt)
+            t_lbl.setObjectName("PublishQueueTitleLabel")
             t_lbl._ytbs_self_themed = True
-            t_lbl.setMinimumWidth(0)
-            t_lbl.setStyleSheet(f"color: {title_fg}; font-size: 12.5px; font-weight: 600;")
+            t_lbl.setStyleSheet(f"background: transparent; color: {title_fg}; font-size: 12px; font-weight: 600;")
             t_lbl.setToolTip(title_txt)
-            m_lbl = QLabel(meta_txt)
+            m_lbl = _ElidedLabel(meta_txt)
+            m_lbl.setObjectName("PublishQueueMetaLabel")
             m_lbl._ytbs_self_themed = True
-            m_lbl.setMinimumWidth(0)
-            m_lbl.setStyleSheet(f"color: {muted_fg}; font-size: 11px;")
-            tv_lay.addWidget(t_lbl)
-            tv_lay.addWidget(m_lbl)
-            tv_lay.addStretch(1)
-            self.progress_table.setCellWidget(row_i, 2, tv_wrap)
+            m_lbl.setStyleSheet(f"background: transparent; color: {muted_fg}; font-size: 11px;")
+            m_lbl.setToolTip(meta_txt)
+            tv_col.addWidget(t_lbl)
+            tv_col.addWidget(m_lbl)
+            vid_lay.addLayout(tv_col, 1)
+            self.progress_table.setCellWidget(row_i, 1, vid_wrap)
+
+            # Col 2: Channel (22x22 circular avatar + name)
+            ch_id = str(t.get("channel_id") or cfg_ch_id)
+            ch_name = str(t.get("channel_name") or "").strip()
+            if not ch_name and ch_id:
+                ch_rec = next((c for c in self._channels if str(c.get("id")) == ch_id), None)
+                ch_name = str((ch_rec or {}).get("name") or cfg_ch_name or "—")
+            if not ch_name:
+                ch_name = "—"
+            ch_item = QTableWidgetItem("")
+            ch_item.setData(Qt.ItemDataRole.UserRole, ch_name)
+            ch_item.setToolTip(ch_name)
+            self.progress_table.setItem(row_i, 2, ch_item)
+            self.progress_table.setCellWidget(
+                row_i,
+                2,
+                self._make_schedule_channel_cell(ch_name, ch_id),
+            )
 
             # Col 3: Slim Gradient Progress Bar + %
             badge_lbl, tone_key, default_msg = self._publish_stage_presentation(stage)
@@ -5191,30 +5672,32 @@ class QuickUploadPage(QWidget):
             disp_pct = max(0, min(100, int(disp_pct)))
             self.progress_table.setItem(row_i, 3, QTableWidgetItem(""))
             pr_wrap = QWidget()
+            pr_wrap.setStyleSheet("background: transparent;")
             pr_wrap._ytbs_self_themed = True
             pr_lay = QHBoxLayout(pr_wrap)
-            pr_lay.setContentsMargins(2, 0, 4, 0)
-            pr_lay.setSpacing(6)
+            pr_lay.setContentsMargins(4, 0, 6, 0)
+            pr_lay.setSpacing(8)
             pbar = PublishProgressPillBar(7)
             pbar.set_progress(disp_pct, tone_key)
             plbl = QLabel(f"{disp_pct}%")
             plbl._ytbs_self_themed = True
-            plbl.setMinimumWidth(34)
+            plbl.setMinimumWidth(38)
             plbl.setAlignment(Qt.AlignmentFlag.AlignRight | Qt.AlignmentFlag.AlignVCenter)
             plbl.setStyleSheet(
-                f"color: {title_fg}; font-size: 12px; font-weight: 600;"
+                f"background: transparent; color: {title_fg}; font-size: 12px; font-weight: 600;"
             )
             pr_lay.addWidget(pbar, 1)
             pr_lay.addWidget(plbl, 0)
             self.progress_table.setCellWidget(row_i, 3, pr_wrap)
 
-            # Col 4: Status Badge (Icon + Tinted Pill)
+            # Col 4: Status Badge (Centered Icon + Tinted Pill)
             self.progress_table.setItem(row_i, 4, QTableWidgetItem(""))
             st_wrap = QWidget()
+            st_wrap.setStyleSheet("background: transparent;")
             st_wrap._ytbs_self_themed = True
             st_lay = QHBoxLayout(st_wrap)
             st_lay.setContentsMargins(2, 0, 2, 0)
-            st_lay.setAlignment(Qt.AlignmentFlag.AlignLeft | Qt.AlignmentFlag.AlignVCenter)
+            st_lay.setAlignment(Qt.AlignmentFlag.AlignCenter)
             st_lay.addWidget(PublishStatusBadge(badge_lbl, tone_key))
             self.progress_table.setCellWidget(row_i, 4, st_wrap)
 
@@ -5229,6 +5712,7 @@ class QuickUploadPage(QWidget):
             self.progress_table.setItem(row_i, 5, url_item)
             if resolved_url:
                 u_wrap = QWidget()
+                u_wrap.setStyleSheet("background: transparent;")
                 u_wrap._ytbs_self_themed = True
                 u_lay = QHBoxLayout(u_wrap)
                 u_lay.setContentsMargins(4, 0, 4, 0)
@@ -5259,6 +5743,9 @@ class QuickUploadPage(QWidget):
             msg_item = QTableWidgetItem(msg)
             msg_item.setToolTip(msg)
             self.progress_table.setItem(row_i, 6, msg_item)
+
+        if pending_pub_tasks:
+            self._schedule_async_sched_thumbs(pending_pub_tasks, scope="pub")
 
         self._progress_counters_label.setText(
             tr(
@@ -5319,35 +5806,42 @@ class QuickUploadPage(QWidget):
                 cur_pct = int(active_task.get("progress_percent") or 0)
                 cur_stage = str(active_task.get("upload_stage") or "").replace("_", " ").title()
                 cur_msg = str(active_task.get("_live_msg") or cur_stage)
-                tp, meta_txt = self._lookup_task_media_meta(active_task)
+                tp, meta_txt, cur_vp, cur_dur = self._lookup_task_media_details(active_task)
                 self._cur_upload_title.setText(cur_t)
                 self._cur_upload_meta.setText(meta_txt)
                 self._cur_upload_bar.setValue(max(0, min(100, cur_pct)))
                 self._cur_upload_pct_lbl.setText(f"{cur_pct}%")
                 self._cur_upload_stage_lbl.setText(tr(cur_msg))
+                cur_pm = QPixmap()
                 if tp and Path(tp).is_file():
-                    pm = self._load_inspector_thumb_pixmap(tp)
-                    if not pm.isNull():
-                        self._cur_upload_thumb.setStyleSheet("background: transparent; border: none;")
-                        self._cur_upload_thumb.setPixmap(make_rounded_pixmap(pm, 124, 70, 8.0))
-                    else:
-                        self._cur_upload_thumb.setPixmap(QPixmap())
-                        self._cur_upload_thumb.setStyleSheet(cur_thumb_fallback_style)
-                        self._cur_upload_thumb.setText(tr("Uploading"))
+                    cur_pm = self._load_inspector_thumb_pixmap(tp)
+                elif cur_vp:
+                    vkey = compute_video_frame_cache_key(cur_vp, cur_dur)
+                    cached_v = self._VIDEO_FRAME_THUMB_CACHE.get(vkey)
+                    if cached_v is not None and not cached_v.isNull():
+                        cur_pm = cached_v
+                if not cur_pm.isNull():
+                    self._cur_upload_thumb.setStyleSheet("background: transparent; border: none;")
+                    self._cur_upload_thumb.setPixmap(make_rounded_pixmap(cur_pm, 124, 70, 8.0))
                 else:
-                    self._cur_upload_thumb.setPixmap(QPixmap())
-                    self._cur_upload_thumb.setStyleSheet(cur_thumb_fallback_style)
-                    self._cur_upload_thumb.setText(tr("Uploading"))
+                    self._cur_upload_thumb.setStyleSheet("background: transparent; border: none;")
+                    self._cur_upload_thumb.setPixmap(make_video_thumb_placeholder_pixmap(124, 70))
             elif total > 0 and finished >= total and not self._active_batch_run_id:
-                last_tp, _ = self._lookup_task_media_meta(tasks[-1])
-                pm_last = self._load_inspector_thumb_pixmap(last_tp) if (last_tp and Path(last_tp).is_file()) else QPixmap()
+                last_tp, _, last_vp, last_dur = self._lookup_task_media_details(tasks[-1])
+                pm_last = QPixmap()
+                if last_tp and Path(last_tp).is_file():
+                    pm_last = self._load_inspector_thumb_pixmap(last_tp)
+                elif last_vp:
+                    vkey = compute_video_frame_cache_key(last_vp, last_dur)
+                    cached_v = self._VIDEO_FRAME_THUMB_CACHE.get(vkey)
+                    if cached_v is not None and not cached_v.isNull():
+                        pm_last = cached_v
                 if not pm_last.isNull():
                     self._cur_upload_thumb.setStyleSheet("background: transparent; border: none;")
                     self._cur_upload_thumb.setPixmap(make_rounded_pixmap(pm_last, 124, 70, 8.0))
                 else:
-                    self._cur_upload_thumb.setPixmap(QPixmap())
-                    self._cur_upload_thumb.setStyleSheet(cur_thumb_fallback_style)
-                    self._cur_upload_thumb.setText(tr("Done"))
+                    self._cur_upload_thumb.setStyleSheet("background: transparent; border: none;")
+                    self._cur_upload_thumb.setPixmap(make_video_thumb_placeholder_pixmap(124, 70))
                 self._cur_upload_title.setText(tr("Batch complete"))
                 self._cur_upload_meta.setText(tr(f"{succeeded}/{total} succeeded"))
                 self._cur_upload_bar.setValue(100)

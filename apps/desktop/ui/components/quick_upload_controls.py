@@ -2,6 +2,12 @@
 
 from __future__ import annotations
 
+import hashlib
+import os
+import shutil
+import subprocess
+import tempfile
+from pathlib import Path
 from typing import Any
 
 from PySide6.QtCore import (
@@ -9,13 +15,14 @@ from PySide6.QtCore import (
     QEvent,
     QObject,
     QRect,
+    QRectF,
     QRunnable,
     QSize,
     Qt,
     QTimer,
     Signal,
 )
-from PySide6.QtGui import QColor, QImage, QImageReader, QPainter, QPen
+from PySide6.QtGui import QColor, QImage, QImageReader, QPainter, QPainterPath, QPen, QPixmap
 from PySide6.QtWidgets import (
     QCalendarWidget,
     QComboBox,
@@ -104,7 +111,7 @@ class _CalendarPopupCommitFilter(QObject):
         elif etype == QEvent.Type.MouseButtonRelease and getattr(event, "button", lambda: None)() == Qt.MouseButton.LeftButton:
             if self._pressed_valid_day_cell:
                 self._pressed_valid_day_cell = False
-                QTimer.singleShot(0, lambda: self.commit_date(self._calendar.selectedDate()))
+                QTimer.singleShot(0, self, lambda: self.commit_date(self._calendar.selectedDate()))
         return False
 
 
@@ -345,10 +352,215 @@ class _ThumbBatchDecodeRunnable(QRunnable):
                 if len(batch) >= 8:
                     if not self._is_current(self._generation):
                         return
-                    self.signals.batch_ready.emit(self._generation, batch)
+                    try:
+                        self.signals.batch_ready.emit(self._generation, batch)
+                    except RuntimeError:
+                        return
                     batch = []
 
             if batch and self._is_current(self._generation):
-                self.signals.batch_ready.emit(self._generation, batch)
+                try:
+                    self.signals.batch_ready.emit(self._generation, batch)
+                except RuntimeError:
+                    return
         finally:
-            self.signals.finished.emit(self._generation)
+            try:
+                self.signals.finished.emit(self._generation)
+            except RuntimeError:
+                pass
+
+
+def compute_video_frame_cache_key(
+    video_path: str,
+    duration_seconds: float | int | None = None,
+) -> str:
+    """Return a stable cache key for an auto-extracted video frame thumbnail."""
+    try:
+        st = Path(video_path).stat()
+        dur_tag = f"{float(duration_seconds):.1f}" if duration_seconds is not None else "auto"
+        raw = f"{video_path}|{st.st_size}|{st.st_mtime_ns}|{dur_tag}"
+    except OSError:
+        raw = f"{video_path}|missing"
+    return hashlib.sha1(raw.encode("utf-8", errors="ignore")).hexdigest()
+
+
+def _pick_auto_thumbnail_seek_seconds(duration_seconds: float | int | None) -> list[float]:
+    """Choose representative seek timestamps matching YouTube Studio's auto-thumbnail behavior."""
+    if duration_seconds is not None:
+        try:
+            dur = float(duration_seconds)
+            if dur > 2.0:
+                primary = max(1.0, min(dur * 0.25, dur - 0.5))
+                return [primary, 0.0]
+            if dur > 0.2:
+                return [dur * 0.5, 0.0]
+        except (TypeError, ValueError):
+            pass
+    return [1.0, 0.0]
+
+
+def _extract_video_frame_jpeg(
+    video_path: str,
+    cache_key: str,
+    duration_seconds: float | int | None = None,
+) -> Path | None:
+    """Extract a single 16:9 representative video frame into the temp cache using ffmpeg."""
+    if not video_path or not Path(video_path).is_file():
+        return None
+    cache_dir = Path(tempfile.gettempdir()) / "batchpilot_video_thumbs"
+    try:
+        cache_dir.mkdir(parents=True, exist_ok=True)
+    except OSError:
+        return None
+    out_jpg = cache_dir / f"{cache_key}.jpg"
+    if out_jpg.is_file() and out_jpg.stat().st_size > 0:
+        return out_jpg
+
+    ffmpeg_bin = shutil.which("ffmpeg")
+    if not ffmpeg_bin:
+        return None
+
+    creationflags = subprocess.CREATE_NO_WINDOW if os.name == "nt" else 0
+    for seek_s in _pick_auto_thumbnail_seek_seconds(duration_seconds):
+        cmd = [
+            ffmpeg_bin,
+            "-hide_banner",
+            "-loglevel",
+            "error",
+            "-nostdin",
+            "-y",
+            "-ss",
+            f"{seek_s:.2f}",
+            "-i",
+            video_path,
+            "-frames:v",
+            "1",
+            "-vf",
+            "scale=160:90:force_original_aspect_ratio=increase,crop=160:90",
+            "-q:v",
+            "4",
+            str(out_jpg),
+        ]
+        try:
+            res = subprocess.run(
+                cmd,
+                stdout=subprocess.DEVNULL,
+                stderr=subprocess.DEVNULL,
+                timeout=6,
+                creationflags=creationflags,
+                check=False,
+            )
+            if res.returncode == 0 and out_jpg.is_file() and out_jpg.stat().st_size > 0:
+                return out_jpg
+        except (OSError, subprocess.SubprocessError):
+            break
+    return None
+
+
+def make_video_thumb_placeholder_pixmap(width: int = 80, height: int = 45) -> QPixmap:
+    """Render a crisp rounded 16:9 fallback thumbnail with a subtle film icon."""
+    scale = 2
+    pm = QPixmap(width * scale, height * scale)
+    pm.fill(Qt.GlobalColor.transparent)
+    pm.setDevicePixelRatio(scale)
+
+    light = is_light_theme()
+    bg = QColor("#E2E8F0" if light else "#1A2034")
+    border = QColor("#CBD5E1" if light else "#2A334D")
+    icon_hex = "#64748B" if light else "#5B6B8A"
+
+    p = QPainter(pm)
+    p.setRenderHint(QPainter.RenderHint.Antialiasing, True)
+    rect = QRectF(0.5, 0.5, float(width) - 1.0, float(height) - 1.0)
+    path = QPainterPath()
+    path.addRoundedRect(rect, 5.5, 5.5)
+    p.fillPath(path, bg)
+    p.setPen(QPen(border, 1.0))
+    p.drawPath(path)
+
+    ic_size = min(20, max(14, height - 22))
+    ic = make_icon("video", icon_hex, ic_size)
+    ic.paint(p, QRect((width - ic_size) // 2, (height - ic_size) // 2, ic_size, ic_size))
+    p.end()
+    return pm
+
+
+class _ScheduleThumbBatchSignals(QObject):
+    batch_ready = Signal(int, object)  # (generation, list[tuple[str, str, QImage]])
+    finished = Signal(int)
+
+
+class _ScheduleThumbBatchRunnable(QRunnable):
+    """Off-thread loader for Schedule Preview custom thumbnails and auto-extracted video frames."""
+
+    def __init__(
+        self,
+        generation: int,
+        tasks: list[tuple[str, str, str, float | int | None]],
+        is_current_fn,
+        target_size: tuple[int, int] = (160, 90),
+    ) -> None:
+        super().__init__()
+        self._generation = generation
+        # Each task: (cache_key, mode["image"|"video"], path, duration_seconds)
+        self._tasks = tasks
+        self._is_current = is_current_fn
+        self._target_w = max(32, int(target_size[0]))
+        self._target_h = max(18, int(target_size[1]))
+        self.signals = _ScheduleThumbBatchSignals()
+
+    def _read_scaled(self, img_path: str) -> QImage:
+        reader = QImageReader(img_path)
+        reader.setAutoTransform(True)
+        sz = reader.size()
+        if sz.isValid() and sz.width() > 0 and sz.height() > 0:
+            scaled_sz = sz.scaled(
+                QSize(self._target_w * 2, self._target_h * 2),
+                Qt.AspectRatioMode.KeepAspectRatioByExpanding,
+            )
+            reader.setScaledSize(scaled_sz)
+        img = reader.read()
+        if not img.isNull():
+            img = img.scaled(
+                self._target_w,
+                self._target_h,
+                Qt.AspectRatioMode.KeepAspectRatioByExpanding,
+                Qt.TransformationMode.SmoothTransformation,
+            )
+        return img
+
+    def run(self) -> None:
+        batch: list[tuple[str, str, QImage]] = []
+        try:
+            for cache_key, mode, path, duration_s in self._tasks:
+                if not self._is_current(self._generation):
+                    return
+                try:
+                    if mode == "image":
+                        img = self._read_scaled(path)
+                    else:
+                        frame_jpg = _extract_video_frame_jpeg(path, cache_key, duration_s)
+                        img = self._read_scaled(str(frame_jpg)) if frame_jpg else QImage()
+                except Exception:
+                    img = QImage()
+                batch.append((cache_key, mode, img))
+
+                if len(batch) >= 4:
+                    if not self._is_current(self._generation):
+                        return
+                    try:
+                        self.signals.batch_ready.emit(self._generation, batch)
+                    except RuntimeError:
+                        return
+                    batch = []
+
+            if batch and self._is_current(self._generation):
+                try:
+                    self.signals.batch_ready.emit(self._generation, batch)
+                except RuntimeError:
+                    return
+        finally:
+            try:
+                self.signals.finished.emit(self._generation)
+            except RuntimeError:
+                pass

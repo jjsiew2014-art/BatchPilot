@@ -260,7 +260,10 @@ pub async fn get_browser_profile_v4(
             COALESCE(sap.profile_dir, bp.profile_dir) AS profile_dir,
             bp.status, bp.auth_status, bp.expected_youtube_channel_id,
             bp.verified_channel_id, bp.verified_channel_name, bp.verified_channel_handle,
-            bp.verified_at, bp.auth_message, bp.storage_bytes,
+            bp.verified_at,
+            bp.avatar_cache_path, bp.subscriber_count, bp.video_count,
+            bp.total_views, bp.channel_description, bp.metadata_synced_at,
+            bp.auth_message, bp.storage_bytes,
             bp.browser_version, bp.playwright_version,
             bp.last_checked_at, bp.created_at, bp.updated_at
          FROM browser_profiles bp
@@ -282,7 +285,10 @@ pub async fn list_browser_profiles_v4(
             COALESCE(sap.profile_dir, bp.profile_dir) AS profile_dir,
             bp.status, bp.auth_status, bp.expected_youtube_channel_id,
             bp.verified_channel_id, bp.verified_channel_name, bp.verified_channel_handle,
-            bp.verified_at, bp.auth_message, bp.storage_bytes,
+            bp.verified_at,
+            bp.avatar_cache_path, bp.subscriber_count, bp.video_count,
+            bp.total_views, bp.channel_description, bp.metadata_synced_at,
+            bp.auth_message, bp.storage_bytes,
             bp.browser_version, bp.playwright_version,
             bp.last_checked_at, bp.created_at, bp.updated_at
          FROM browser_profiles bp

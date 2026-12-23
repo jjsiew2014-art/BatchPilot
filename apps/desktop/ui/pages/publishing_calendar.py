@@ -568,7 +568,7 @@ class PublishingCalendarPage(QWidget):
         self.next_btn.clicked.connect(self._go_next)
 
         self.period_lbl = QLabel("")
-        self.period_lbl.setStyleSheet("font-size: 16px; font-weight: 700; color: #F8FAFC; padding: 0 6px;")
+        self.period_lbl.setObjectName("CalPeriodLabel")
 
         self._summary_chip = QLabel("0 scheduled")
         self._summary_chip.setObjectName("ChipBadge")
@@ -594,7 +594,7 @@ class PublishingCalendarPage(QWidget):
         ):
             btn = QPushButton(label)
             btn.setObjectName("ViewSegBtn")
-            btn.setProperty("active", False)
+            btn.setProperty("active", "false")
             btn.setCursor(Qt.CursorShape.PointingHandCursor)
             btn.clicked.connect(lambda _c=False, mk=mode_key: self.set_view_mode(mk))
             self._mode_buttons[mode_key] = btn
@@ -796,7 +796,7 @@ class PublishingCalendarPage(QWidget):
         drawer_outer.addWidget(d_scroll)
 
         d_host = QWidget()
-        d_host.setStyleSheet("background: transparent;")
+        d_host.setObjectName("TransparentHost")
         dlay = QVBoxLayout(d_host)
         dlay.setContentsMargins(14, 14, 14, 14)
         dlay.setSpacing(10)
@@ -816,7 +816,7 @@ class PublishingCalendarPage(QWidget):
 
         self.det_title = QLabel("Select a scheduled item")
         self.det_title.setWordWrap(True)
-        self.det_title.setStyleSheet("font-size: 14px; font-weight: 700; color: #F8FAFC;")
+        self.det_title.setObjectName("CalDetailTitle")
         dlay.addWidget(self.det_title)
 
         self.det_badge_row = QHBoxLayout()
@@ -958,7 +958,7 @@ class PublishingCalendarPage(QWidget):
         idx_map = {"month": 0, "week": 1, "day": 2, "list": 3}
         self.view_stack.setCurrentIndex(idx_map.get(mode, 0))
         for k, btn in self._mode_buttons.items():
-            btn.setProperty("active", k == mode)
+            btn.setProperty("active", "true" if k == mode else "false")
             btn.style().unpolish(btn)
             btn.style().polish(btn)
         self._render_current_view()

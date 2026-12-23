@@ -1,15 +1,18 @@
-"""Upload History page styled in the unified V3 dark desktop design system."""
+"""Upload History page — Premium Dark/Light Master-Detail audit & troubleshooting workspace."""
 
 from __future__ import annotations
 
-from datetime import datetime
+from datetime import datetime, timedelta, timezone
+from pathlib import Path
 from typing import Any
 
-from PySide6.QtCore import Qt, QUrl
-from PySide6.QtGui import QDesktopServices
+from PySide6.QtCore import QSize, Qt, QThreadPool, QUrl
+from PySide6.QtGui import QColor, QDesktopServices, QImage, QPixmap
 from PySide6.QtWidgets import (
+    QApplication,
     QComboBox,
     QFrame,
+    QGridLayout,
     QHBoxLayout,
     QHeaderView,
     QLabel,
@@ -19,11 +22,11 @@ from PySide6.QtWidgets import (
     QMenu,
     QPlainTextEdit,
     QPushButton,
-    QSizePolicy,
+    QScrollArea,
     QSplitter,
+    QStackedWidget,
     QTableWidget,
     QTableWidgetItem,
-    QTabWidget,
     QVBoxLayout,
     QWidget,
 )
@@ -31,21 +34,35 @@ from PySide6.QtWidgets import (
 from services.core_client import CoreClient
 from services.worker_manager import WorkerManager
 from ui.components import StatusBadge
-from ui.i18n import tr
+from ui.components.channel_widgets import (
+    ChannelKpiCard,
+    make_channel_avatar_icon,
+    render_channel_avatar_pixmap,
+)
+from ui.components.diagnostic_dialogs import ScreenshotViewerDialog
+from ui.components.quick_upload_controls import (
+    _ScheduleThumbBatchRunnable,
+    compute_video_frame_cache_key,
+    make_video_thumb_placeholder_pixmap,
+)
 from ui.components.quick_upload_widgets import (
     FlowLayout,
     OverrideBadge,
     make_icon,
     make_page_title_icon,
+    make_rounded_pixmap,
     make_vdivider,
 )
+from ui.components.template_widgets import TemplateElidedLabel
+from ui.i18n import tr
+from ui.styles.theme_manager import is_light_theme
 from ytbs_workers.scheduling import detect_system_iana_timezone, format_utc_in_timezone
 
 
 def _format_task_schedule(t: dict[str, Any]) -> str:
     raw = str(t.get("scheduled_publish_utc") or t.get("scheduled_at") or "").strip()
     if not raw:
-        return "Immediate"
+        return tr("Immediate")
     tz = str(t.get("scheduled_timezone") or "").strip() or detect_system_iana_timezone()
     try:
         return format_utc_in_timezone(raw, tz)
@@ -53,7 +70,73 @@ def _format_task_schedule(t: dict[str, Any]) -> str:
         return raw
 
 
+def _format_short_ts(raw: Any) -> str:
+    s = str(raw or "").strip()
+    if not s:
+        return "—"
+    try:
+        dt = datetime.fromisoformat(s.replace("Z", "+00:00"))
+        return dt.astimezone().strftime("%Y-%m-%d %H:%M")
+    except Exception:
+        return s[:16].replace("T", " ")
+
+
+def _format_duration_human(secs: int | float | None) -> str:
+    if secs is None:
+        return "—"
+    total = max(0, int(secs))
+    if total < 60:
+        return f"{total}s"
+    mins, rem = divmod(total, 60)
+    if mins < 60:
+        return f"{mins}m {rem:02d}s"
+    hrs, mins = divmod(mins, 60)
+    return f"{hrs}h {mins:02d}m"
+
+
+def _short_stage_label(stage: str) -> str:
+    key = (stage or "queued").strip().lower()
+    if key == "requires_attention":
+        return "Attention"
+    if key == "awaiting_confirmation":
+        return "Confirm"
+    if key == "visibility_configuring":
+        return "Visibility"
+    if key == "browser_starting":
+        return "Starting"
+    if key == "thumbnail_saving":
+        return "Thumbnail"
+    if key == "details_saving":
+        return "Details"
+    return key.replace("_", " ").title()
+
+
+def _short_verification_label(ver: str) -> tuple[str, str]:
+    key = (ver or "not_verified").strip().lower()
+    if key == "verified":
+        return ("Verified", "verified")
+    if key == "partially_verified":
+        return ("Partial", "partially_verified")
+    if key == "verification_failed":
+        return ("Verify Failed", "verification_failed")
+    if key == "requires_manual_confirmation":
+        return ("Manual", "requires_manual_confirmation")
+    return ("Not Verified", "not_verified")
+
+
+def _short_recovery_label(rec: str) -> str:
+    key = (rec or "none").strip().lower()
+    if key == "requires_user_attention":
+        return "Needs User"
+    if key == "none":
+        return "None"
+    return key.replace("_", " ").title()
+
+
 class HistoryPage(QWidget):
+    _THUMB_CACHE: dict[str, QPixmap] = {}
+    _VIDEO_FRAME_CACHE: dict[str, QPixmap] = {}
+
     def __init__(
         self,
         core: CoreClient,
@@ -67,13 +150,29 @@ class HistoryPage(QWidget):
         self._notify = notify_fn
         self._workers = workers
         self._tasks: list[dict[str, Any]] = []
+        self._all_loaded_tasks: list[dict[str, Any]] = []
+        self._channels_by_id: dict[str, dict[str, Any]] = {}
+        self._channel_avatars: dict[str, str] = {}
+        self._selected_task_id: str | None = None
+        self._current_bundle: dict[str, Any] = {}
+        self._current_logs: list[dict[str, Any]] = []
+        self._current_artifacts: list[dict[str, Any]] = []
+        self._log_level_filter: str = "all"
+        self._date_preset: str = "all"
+        self._attention_kpi_mode: bool = False
+        self._raw_expanded: bool = False
+        self._kpi_cache: tuple[int, int, int, int] = (0, 0, 0, 0)
+        self._thumb_gen: int = 0
+        self._thumb_labels_by_key: dict[tuple[str, str], list[QLabel]] = {}
+        self._active_thumb_runnables: set[_ScheduleThumbBatchRunnable] = set()
+        self._insp_hero_task: dict[str, Any] | None = None
 
         root = QVBoxLayout(self)
         root.setContentsMargins(0, 0, 0, 0)
         root.setSpacing(0)
 
         # ------------------------------------------------------------------
-        # 1. Unified V3 Header Bar
+        # 1. Unified Header Bar
         # ------------------------------------------------------------------
         header_bar = QFrame()
         header_bar.setObjectName("HistoryHeaderBar")
@@ -86,17 +185,18 @@ class HistoryPage(QWidget):
         title_row = QHBoxLayout()
         title_row.setSpacing(10)
 
-        title = QLabel("Upload History")
+        self._title_icon_lbl = make_page_title_icon("nav_history")
+        title = QLabel(tr("Upload History"))
         title.setObjectName("PageTitle")
-        self._count_badge = QLabel("0 records")
+        self._count_badge = QLabel(tr("0 records"))
         self._count_badge.setObjectName("ChipBadge")
-        title_row.addWidget(make_page_title_icon("nav_history"), 0, Qt.AlignmentFlag.AlignVCenter)
+        title_row.addWidget(self._title_icon_lbl, 0, Qt.AlignmentFlag.AlignVCenter)
         title_row.addWidget(title)
         title_row.addWidget(self._count_badge, 0, Qt.AlignmentFlag.AlignVCenter)
         title_row.addStretch(1)
 
         sub = QLabel(
-            "Audit trail of uploads, lifecycle milestones, verification evidence, and recovery decisions"
+            tr("Audit trail of uploads, lifecycle milestones, verification evidence, and recovery decisions")
         )
         sub.setObjectName("PageSubtitle")
         title_box.addLayout(title_row)
@@ -106,72 +206,143 @@ class HistoryPage(QWidget):
         actions = QHBoxLayout()
         actions.setSpacing(8)
 
-        export_btn = QPushButton("Export")
-        export_btn.setObjectName("SecondaryButton")
-        export_btn.setIcon(make_icon("export", "#CBD5E1", 14))
-        export_menu = QMenu(export_btn)
+        self._export_btn = QPushButton(tr("Export"))
+        self._export_btn.setObjectName("SecondaryButton")
+        export_menu = QMenu(self._export_btn)
         for fmt, label in (("csv", "Export CSV"), ("json", "Export JSON"), ("html", "Export HTML")):
-            act = export_menu.addAction(label)
+            act = export_menu.addAction(tr(label))
             act.triggered.connect(lambda _c=False, f=fmt: self._export_history(f))
-        export_btn.setMenu(export_menu)
+        self._export_btn.setMenu(export_menu)
 
-        refresh_btn = QPushButton("Refresh")
-        refresh_btn.setObjectName("SecondaryButton")
-        refresh_btn.setIcon(make_icon("refresh", "#CBD5E1", 14))
-        refresh_btn.clicked.connect(self.refresh)
+        self._refresh_btn = QPushButton(tr("Refresh"))
+        self._refresh_btn.setObjectName("SecondaryButton")
+        self._refresh_btn.clicked.connect(self.refresh)
 
-        self.open_url_btn = QPushButton("Open YouTube URL")
+        self.open_url_btn = QPushButton(tr("Open YouTube URL"))
         self.open_url_btn.setObjectName("PrimaryButton")
-        self.open_url_btn.setIcon(make_icon("video", "#FFFFFF", 14))
         self.open_url_btn.setEnabled(False)
         self.open_url_btn.clicked.connect(self._open_selected_url)
 
-        actions.addWidget(export_btn)
-        actions.addWidget(refresh_btn)
+        actions.addWidget(self._export_btn)
+        actions.addWidget(self._refresh_btn)
         actions.addWidget(make_vdivider())
         actions.addWidget(self.open_url_btn)
         header.addLayout(actions)
         root.addWidget(header_bar)
 
         # ------------------------------------------------------------------
-        # 2. Compact 2-Row Filter & Summary Strip
+        # 2. Content Area: 4 Clickable KPI Cards + Horizontal Master-Detail
         # ------------------------------------------------------------------
-        filter_bar = QFrame()
-        filter_bar.setObjectName("HistoryFilterBar")
-        fb_lay = QVBoxLayout(filter_bar)
-        fb_lay.setContentsMargins(20, 10, 20, 10)
-        fb_lay.setSpacing(8)
+        body = QVBoxLayout()
+        body.setContentsMargins(16, 14, 16, 14)
+        body.setSpacing(12)
 
+        kpi_row = QHBoxLayout()
+        kpi_row.setSpacing(12)
+        self._kpi_total = ChannelKpiCard(
+            "all",
+            "nav_history",
+            "Total Records",
+            0,
+            tone="primary",
+            tooltip="Show all history records",
+        )
+        self._kpi_completed = ChannelKpiCard(
+            "completed",
+            "check_circle_filled",
+            "Completed",
+            0,
+            tone="connected",
+            tooltip="Filter completed uploads",
+        )
+        self._kpi_verified = ChannelKpiCard(
+            "verified",
+            "check",
+            "Verified",
+            0,
+            tone="info",
+            tooltip="Filter verified uploads",
+        )
+        self._kpi_attention = ChannelKpiCard(
+            "attention",
+            "alert_circle_filled",
+            "Failed / Attention",
+            0,
+            tone="warning",
+            tooltip="Filter failed and attention-required uploads",
+        )
+        for card in (
+            self._kpi_total,
+            self._kpi_completed,
+            self._kpi_verified,
+            self._kpi_attention,
+        ):
+            card.clicked.connect(self._on_kpi_clicked)
+            kpi_row.addWidget(card, 1)
+        body.addLayout(kpi_row)
+
+        splitter = QSplitter(Qt.Orientation.Horizontal)
+        splitter.setObjectName("HistorySplitter")
+        splitter.setHandleWidth(12)
+        splitter.setChildrenCollapsible(False)
+
+        # --- Left Pane: Filterable Upload Records Table (~65%) ---
+        table_card = QFrame()
+        table_card.setObjectName("HistoryCard")
+        t_lay = QVBoxLayout(table_card)
+        t_lay.setContentsMargins(14, 12, 14, 12)
+        t_lay.setSpacing(10)
+
+        t_hdr = QHBoxLayout()
+        t_hdr.setSpacing(8)
+        t_title = QLabel(tr("Upload Records"))
+        t_title.setObjectName("SectionTitle")
+        self._table_count_badge = QLabel("0")
+        self._table_count_badge.setObjectName("ChipBadge")
+        t_hint = QLabel(tr("Select a row to inspect milestones, logs, and verification evidence"))
+        t_hint.setObjectName("MetaText")
+        t_hdr.addWidget(t_title)
+        t_hdr.addWidget(self._table_count_badge, 0, Qt.AlignmentFlag.AlignVCenter)
+        t_hdr.addStretch(1)
+        t_hdr.addWidget(t_hint)
+        t_lay.addLayout(t_hdr)
+
+        # Filter Row 1: Search + Channel/Status/Visibility/Verification dropdowns
         row1 = QHBoxLayout()
         row1.setSpacing(8)
 
         self.search_input = QLineEdit()
-        self.search_input.setPlaceholderText("Search title, filename, or YouTube Video ID...")
+        self.search_input.setObjectName("HistorySearchEdit")
+        self.search_input.setPlaceholderText(tr("Search title, filename, or YouTube Video ID..."))
         self.search_input.setClearButtonEnabled(True)
+        self._search_icon_action = self.search_input.addAction(
+            make_icon("search", "#64748B", 14), QLineEdit.ActionPosition.LeadingPosition
+        )
         self.search_input.returnPressed.connect(self._load_history)
         self.search_input.textChanged.connect(self._load_history)
 
         self.ch_filter = QComboBox()
-        self.ch_filter.addItem("All Channels", "all")
-        self.ch_filter.setMinimumWidth(140)
+        self.ch_filter.setIconSize(QSize(18, 18))
+        self.ch_filter.addItem(tr("All Channels"), "all")
+        self.ch_filter.setMinimumWidth(130)
         self.ch_filter.currentIndexChanged.connect(self._load_history)
 
         self.stage_filter = QComboBox()
         for lbl, val in [
             ("All Statuses", "all"),
+            ("Completed", "completed"),
+            ("Failed", "failed"),
+            ("Requires Attention", "requires_attention"),
             ("Queued", "queued"),
             ("Uploading", "uploading"),
             ("Processing", "processing"),
             ("Awaiting Confirmation", "awaiting_confirmation"),
             ("Verifying", "verifying"),
-            ("Completed", "completed"),
-            ("Failed", "failed"),
-            ("Requires Attention", "requires_attention"),
             ("Cancelled", "cancelled"),
         ]:
-            self.stage_filter.addItem(lbl, val)
-        self.stage_filter.setMinimumWidth(135)
-        self.stage_filter.currentIndexChanged.connect(self._load_history)
+            self.stage_filter.addItem(tr(lbl), val)
+        self.stage_filter.setMinimumWidth(122)
+        self.stage_filter.currentIndexChanged.connect(self._on_filter_dropdown_changed)
 
         self.vis_filter = QComboBox()
         for lbl, val in [
@@ -181,8 +352,8 @@ class HistoryPage(QWidget):
             ("Private", "private"),
             ("Scheduled", "scheduled"),
         ]:
-            self.vis_filter.addItem(lbl, val)
-        self.vis_filter.setMinimumWidth(120)
+            self.vis_filter.addItem(tr(lbl), val)
+        self.vis_filter.setMinimumWidth(112)
         self.vis_filter.currentIndexChanged.connect(self._load_history)
 
         self.ver_filter = QComboBox()
@@ -194,110 +365,97 @@ class HistoryPage(QWidget):
             ("Requires Manual Confirmation", "requires_manual_confirmation"),
             ("Not Verified", "not_verified"),
         ]:
-            self.ver_filter.addItem(lbl, val)
-        self.ver_filter.setMinimumWidth(145)
-        self.ver_filter.currentIndexChanged.connect(self._load_history)
+            self.ver_filter.addItem(tr(lbl), val)
+        self.ver_filter.setMinimumWidth(132)
+        self.ver_filter.currentIndexChanged.connect(self._on_filter_dropdown_changed)
 
         row1.addWidget(self.search_input, 2)
         row1.addWidget(self.ch_filter, 1)
         row1.addWidget(self.stage_filter, 1)
         row1.addWidget(self.vis_filter, 1)
         row1.addWidget(self.ver_filter, 1)
-        fb_lay.addLayout(row1)
+        t_lay.addLayout(row1)
 
+        # Filter Row 2: Quick Date Presets + Collapsible Custom Date Inputs + Clear Filters
         row2 = QHBoxLayout()
-        row2.setSpacing(8)
-        dr_lbl = QLabel("Date Range")
+        row2.setSpacing(6)
+
+        dr_lbl = QLabel(tr("Date Range"))
         dr_lbl.setObjectName("MetaText")
+        row2.addWidget(dr_lbl)
+
+        self._date_preset_btns: dict[str, QPushButton] = {}
+        for key, label in [
+            ("all", "All Time"),
+            ("today", "Today"),
+            ("7d", "7D"),
+            ("30d", "30D"),
+            ("custom", "Custom"),
+        ]:
+            btn = QPushButton(tr(label))
+            btn.setObjectName("HistoryDatePresetBtn")
+            btn.setCursor(Qt.CursorShape.PointingHandCursor)
+            btn.setProperty("active", "true" if key == "all" else "false")
+            btn.clicked.connect(lambda _c=False, k=key: self._apply_date_preset(k))
+            self._date_preset_btns[key] = btn
+            row2.addWidget(btn)
+
+        self._custom_date_wrap = QWidget()
+        self._custom_date_wrap.setObjectName("HistoryTransparentHost")
+        cd_lay = QHBoxLayout(self._custom_date_wrap)
+        cd_lay.setContentsMargins(6, 0, 0, 0)
+        cd_lay.setSpacing(6)
 
         self.start_date_edit = QLineEdit()
-        self.start_date_edit.setPlaceholderText("From YYYY-MM-DD")
-        self.start_date_edit.setFixedWidth(138)
+        self.start_date_edit.setPlaceholderText("YYYY-MM-DD")
+        self.start_date_edit.setFixedWidth(104)
         self.start_date_edit.returnPressed.connect(self._load_history)
 
         arrow_lbl = QLabel("→")
         arrow_lbl.setObjectName("MetaText")
 
         self.end_date_edit = QLineEdit()
-        self.end_date_edit.setPlaceholderText("To YYYY-MM-DD")
-        self.end_date_edit.setFixedWidth(138)
+        self.end_date_edit.setPlaceholderText("YYYY-MM-DD")
+        self.end_date_edit.setFixedWidth(104)
         self.end_date_edit.returnPressed.connect(self._load_history)
 
-        apply_dates_btn = QPushButton("Apply Dates")
+        apply_dates_btn = QPushButton(tr("Apply"))
         apply_dates_btn.setObjectName("SecondaryButton")
+        apply_dates_btn.setFixedHeight(28)
         apply_dates_btn.clicked.connect(self._load_history)
 
-        self._clear_filters_btn = QPushButton("Clear Filters")
+        cd_lay.addWidget(self.start_date_edit)
+        cd_lay.addWidget(arrow_lbl)
+        cd_lay.addWidget(self.end_date_edit)
+        cd_lay.addWidget(apply_dates_btn)
+        self._custom_date_wrap.setVisible(False)
+        row2.addWidget(self._custom_date_wrap)
+
+        row2.addStretch(1)
+        self._clear_filters_btn = QPushButton(tr("Clear Filters"))
         self._clear_filters_btn.setObjectName("GhostButton")
         self._clear_filters_btn.setVisible(False)
         self._clear_filters_btn.clicked.connect(self._reset_filters)
-
-        self._sum_completed_badge = OverrideBadge("0 Completed", "inherited")
-        self._sum_verified_badge = OverrideBadge("0 Verified", "inherited")
-        self._sum_failed_badge = OverrideBadge("0 Failed", "inherited")
-
-        row2.addWidget(dr_lbl)
-        row2.addWidget(self.start_date_edit)
-        row2.addWidget(arrow_lbl)
-        row2.addWidget(self.end_date_edit)
-        row2.addWidget(apply_dates_btn)
         row2.addWidget(self._clear_filters_btn)
-        row2.addStretch(1)
-        row2.addWidget(self._sum_completed_badge)
-        row2.addWidget(self._sum_verified_badge)
-        row2.addWidget(self._sum_failed_badge)
-        fb_lay.addLayout(row2)
-        root.addWidget(filter_bar)
+        t_lay.addLayout(row2)
 
-        # ------------------------------------------------------------------
-        # 3. Main Vertical Splitter Workspace
-        # ------------------------------------------------------------------
-        body = QVBoxLayout()
-        body.setContentsMargins(16, 12, 16, 14)
-        body.setSpacing(0)
-
-        splitter = QSplitter(Qt.Orientation.Vertical)
-        splitter.setObjectName("HistorySplitter")
-        splitter.setChildrenCollapsible(False)
-
-        # Top Card: Upload Records Table
-        table_card = QFrame()
-        table_card.setObjectName("HistoryCard")
-        t_lay = QVBoxLayout(table_card)
-        t_lay.setContentsMargins(14, 12, 14, 12)
-        t_lay.setSpacing(8)
-
-        t_hdr = QHBoxLayout()
-        t_hdr.setSpacing(8)
-        t_title = QLabel("Upload Records")
-        t_title.setObjectName("SectionTitle")
-        self._table_count_badge = QLabel("0")
-        self._table_count_badge.setObjectName("ChipBadge")
-        t_hint = QLabel("Select a row to inspect lifecycle milestones, attempts, and logs")
-        t_hint.setObjectName("MetaText")
-        t_hdr.addWidget(t_title)
-        t_hdr.addWidget(self._table_count_badge, 0, Qt.AlignmentFlag.AlignVCenter)
-        t_hdr.addStretch(1)
-        t_hdr.addWidget(t_hint)
-        t_lay.addLayout(t_hdr)
-
-        # Keep cols 0..11 identical to Phase 4/5 contract (col 6 = YouTube Video ID)
+        # History Table: keep cols 0..11 indices intact (col 6 = YouTube Video ID contract)
         self._table = QTableWidget(0, 12)
         self._table.setObjectName("HistoryTable")
         self._table.setHorizontalHeaderLabels(
             [
-                "Mode",
-                "Title / Video",
-                "Channel",
-                "Visibility",
-                "Status",
-                "Verification",
-                "YouTube Video ID",
-                "YouTube URL",
-                "Retries",
-                "Completed / Error",
-                "Duration",
-                "Recovery",
+                tr("Mode"),
+                tr("Title / Video"),
+                tr("Channel"),
+                tr("Visibility"),
+                tr("Status"),
+                tr("Verification"),
+                tr("YouTube Video ID"),
+                tr("YouTube URL"),
+                tr("Retries"),
+                tr("Completed / Error"),
+                tr("Duration"),
+                tr("Recovery"),
             ]
         )
         self._table.setSelectionBehavior(QTableWidget.SelectionBehavior.SelectRows)
@@ -305,153 +463,549 @@ class HistoryPage(QWidget):
         self._table.setEditTriggers(QTableWidget.EditTrigger.NoEditTriggers)
         self._table.setAlternatingRowColors(True)
         self._table.setShowGrid(False)
+        self._table.setHorizontalScrollBarPolicy(Qt.ScrollBarPolicy.ScrollBarAsNeeded)
         self._table.verticalHeader().setVisible(False)
-        self._table.verticalHeader().setDefaultSectionSize(42)
+        self._table.verticalHeader().setDefaultSectionSize(60)
 
         hh = self._table.horizontalHeader()
         hh.setStretchLastSection(False)
-        hh.setSectionResizeMode(1, QHeaderView.ResizeMode.Stretch)
+        hh.setMinimumSectionSize(44)
+        hh.setDefaultAlignment(Qt.AlignmentFlag.AlignLeft | Qt.AlignmentFlag.AlignVCenter)
         col_widths = {
-            0: 114,
-            2: 148,
-            3: 84,
-            4: 144,
-            5: 152,
-            6: 132,
-            7: 195,
-            8: 64,
-            9: 185,
+            0: 62,
+            2: 112,
+            3: 90,
+            4: 92,
+            5: 100,
+            6: 114,
+            7: 160,
+            8: 46,
+            9: 134,
             10: 76,
-            11: 128,
+            11: 110,
         }
         for col, width in col_widths.items():
             hh.setSectionResizeMode(col, QHeaderView.ResizeMode.Interactive)
             self._table.setColumnWidth(col, width)
+        hh.setSectionResizeMode(1, QHeaderView.ResizeMode.Stretch)
+        # Hide 3 low-priority technical columns (moved into right Inspector; indices preserved)
+        for hidden_col in (7, 10, 11):
+            self._table.setColumnHidden(hidden_col, True)
+        for centered_col in (0, 4, 5, 8):
+            hi = self._table.horizontalHeaderItem(centered_col)
+            if hi is not None:
+                hi.setTextAlignment(Qt.AlignmentFlag.AlignCenter)
 
         self._table.itemSelectionChanged.connect(self._load_selected_details)
         t_lay.addWidget(self._table, 1)
         splitter.addWidget(table_card)
 
-        # Bottom Card: Audit Inspector
+        # --- Right Pane: Visual Audit & Troubleshooting Inspector (~35%) ---
         insp_card = QFrame()
         insp_card.setObjectName("HistoryCard")
+        insp_card.setMinimumWidth(370)
         i_lay = QVBoxLayout(insp_card)
-        i_lay.setContentsMargins(14, 12, 14, 12)
-        i_lay.setSpacing(8)
+        i_lay.setContentsMargins(14, 14, 14, 12)
+        i_lay.setSpacing(10)
 
-        insp_hdr = QHBoxLayout()
-        insp_hdr.setSpacing(8)
-        self._insp_title_lbl = QLabel("Select an upload record")
-        self._insp_title_lbl.setObjectName("SectionTitle")
-        self._insp_status_badge = OverrideBadge("No Selection", "inherited")
+        # Hero Card
+        hero_row = QHBoxLayout()
+        hero_row.setSpacing(12)
+        self._hero_thumb = QLabel()
+        self._hero_thumb.setFixedSize(96, 54)
+        self._hero_thumb.setAlignment(Qt.AlignmentFlag.AlignCenter)
+        self._hero_thumb.setStyleSheet("background: transparent; border: none;")
+        self._hero_thumb.setPixmap(make_video_thumb_placeholder_pixmap(96, 54))
+        hero_row.addWidget(self._hero_thumb, 0, Qt.AlignmentFlag.AlignTop)
+
+        hero_meta = QVBoxLayout()
+        hero_meta.setSpacing(4)
+        self._insp_title_lbl = QLabel(tr("Select an upload record"))
+        self._insp_title_lbl.setObjectName("HistoryHeroTitle")
+        self._insp_title_lbl.setWordWrap(True)
+        hero_meta.addWidget(self._insp_title_lbl)
+
+        ch_line = QHBoxLayout()
+        ch_line.setSpacing(6)
+        self._hero_ch_avatar = QLabel()
+        self._hero_ch_avatar.setFixedSize(18, 18)
+        self._hero_ch_avatar.setStyleSheet("background: transparent; border: none;")
+        self._insp_meta_lbl = TemplateElidedLabel("")
+        self._insp_meta_lbl.setObjectName("MetaText")
+        ch_line.addWidget(self._hero_ch_avatar, 0, Qt.AlignmentFlag.AlignVCenter)
+        ch_line.addWidget(self._insp_meta_lbl, 1, Qt.AlignmentFlag.AlignVCenter)
+        hero_meta.addLayout(ch_line)
+        hero_row.addLayout(hero_meta, 1)
+        i_lay.addLayout(hero_row)
+
+        # Badges + Quick Copy / Open Actions
+        badges_row = QHBoxLayout()
+        badges_row.setSpacing(6)
+        self._insp_mode_badge = OverrideBadge("No Selection", "inherited")
+        self._insp_status_badge = OverrideBadge("—", "inherited")
+        self._insp_status_badge.setVisible(False)
         self._insp_ver_badge = OverrideBadge("—", "inherited")
         self._insp_ver_badge.setVisible(False)
-        self._insp_meta_lbl = QLabel("")
-        self._insp_meta_lbl.setObjectName("MetaText")
+        self._insp_dur_chip = QLabel("")
+        self._insp_dur_chip.setObjectName("ChipBadge")
+        self._insp_dur_chip.setVisible(False)
+        badges_row.addWidget(self._insp_mode_badge)
+        badges_row.addWidget(self._insp_status_badge)
+        badges_row.addWidget(self._insp_ver_badge)
+        badges_row.addStretch(1)
+        badges_row.addWidget(self._insp_dur_chip)
+        i_lay.addLayout(badges_row)
 
-        insp_hdr.addWidget(self._insp_title_lbl)
-        insp_hdr.addWidget(self._insp_status_badge, 0, Qt.AlignmentFlag.AlignVCenter)
-        insp_hdr.addWidget(self._insp_ver_badge, 0, Qt.AlignmentFlag.AlignVCenter)
-        insp_hdr.addStretch(1)
-        insp_hdr.addWidget(self._insp_meta_lbl)
-        i_lay.addLayout(insp_hdr)
+        quick_act_row = QHBoxLayout()
+        quick_act_row.setSpacing(6)
+        self._copy_id_btn = QPushButton(tr("Copy ID"))
+        self._copy_id_btn.setObjectName("SecondaryButton")
+        self._copy_id_btn.setFixedHeight(30)
+        self._copy_id_btn.setEnabled(False)
+        self._copy_id_btn.clicked.connect(self._copy_youtube_id)
 
-        self._detail_tabs = QTabWidget()
-        self._detail_tabs.setObjectName("HistoryDetailTabs")
+        self._copy_url_btn = QPushButton(tr("Copy URL"))
+        self._copy_url_btn.setObjectName("SecondaryButton")
+        self._copy_url_btn.setFixedHeight(30)
+        self._copy_url_btn.setEnabled(False)
+        self._copy_url_btn.clicked.connect(self._copy_youtube_url)
 
-        # Tab 0: Complete Record Details & 7 Distinct Lifecycle Milestones
-        det_widget = QWidget()
-        det_lay = QVBoxLayout(det_widget)
-        det_lay.setContentsMargins(10, 10, 10, 10)
-        det_lay.setSpacing(8)
+        self._hero_open_btn = QPushButton(tr("Open"))
+        self._hero_open_btn.setObjectName("SecondaryButton")
+        self._hero_open_btn.setFixedHeight(30)
+        self._hero_open_btn.setEnabled(False)
+        self._hero_open_btn.clicked.connect(self._open_selected_url)
 
+        quick_act_row.addWidget(self._copy_id_btn, 1)
+        quick_act_row.addWidget(self._copy_url_btn, 1)
+        quick_act_row.addWidget(self._hero_open_btn, 1)
+        i_lay.addLayout(quick_act_row)
+
+        # Error / Attention Alert Strip (auto-hidden when clean)
+        self._error_strip = QFrame()
+        self._error_strip.setObjectName("HistoryErrorStrip")
+        es_lay = QHBoxLayout(self._error_strip)
+        es_lay.setContentsMargins(10, 8, 8, 8)
+        es_lay.setSpacing(8)
+        self._error_strip_lbl = QLabel("")
+        self._error_strip_lbl.setObjectName("HistoryErrorText")
+        self._error_strip_lbl.setWordWrap(True)
+        self._jump_logs_btn = QPushButton(tr("View Logs"))
+        self._jump_logs_btn.setObjectName("SecondaryButton")
+        self._jump_logs_btn.setFixedHeight(30)
+        self._jump_logs_btn.clicked.connect(lambda: self._switch_tab(3))
+        es_lay.addWidget(self._error_strip_lbl, 1)
+        es_lay.addWidget(self._jump_logs_btn, 0, Qt.AlignmentFlag.AlignVCenter)
+        self._error_strip.setVisible(False)
+        i_lay.addWidget(self._error_strip)
+
+        # Unified Segmented Tabs (matching Channel Management & Description Template)
+        tab_bar_host = QWidget()
+        tab_bar_host.setObjectName("HistoryTransparentHost")
+        tab_flow = FlowLayout(tab_bar_host, margin=0, h_spacing=5, v_spacing=5)
+        self._tab_btns: list[QPushButton] = []
+        self._tab_base_labels = [
+            "Overview",
+            "Attempts",
+            "Recovery",
+            "Logs",
+            "Verification",
+            "Artifacts",
+        ]
+        for idx, lbl in enumerate(self._tab_base_labels):
+            tb = QPushButton(tr(lbl))
+            tb.setObjectName("InspectorTabBtn")
+            tb.setCursor(Qt.CursorShape.PointingHandCursor)
+            tb.setProperty("active", "true" if idx == 0 else "false")
+            tb.clicked.connect(lambda _c=False, i=idx: self._switch_tab(i))
+            self._tab_btns.append(tb)
+            tab_flow.addWidget(tb)
+        i_lay.addWidget(tab_bar_host)
+
+        # Stacked Tab Content
+        self._tab_stack = QStackedWidget()
+        self._tab_stack.setObjectName("HistoryTransparentHost")
+
+        # Tab 0: Overview (7-Stage Milestones + Structured KV Cards + Collapsible Raw Details)
+        ov_scroll = QScrollArea()
+        ov_scroll.setWidgetResizable(True)
+        ov_scroll.setFrameShape(QFrame.Shape.NoFrame)
+        ov_scroll.setHorizontalScrollBarPolicy(Qt.ScrollBarPolicy.ScrollBarAlwaysOff)
+        ov_host = QWidget()
+        ov_host.setObjectName("HistoryScrollHost")
+        ov_lay = QVBoxLayout(ov_host)
+        ov_lay.setContentsMargins(0, 2, 4, 4)
+        ov_lay.setSpacing(10)
+
+        # 7-Stage Upload Lifecycle Milestones
         ms_box = QFrame()
-        ms_box.setObjectName("SubtleGroup")
-        ms_box.setSizePolicy(QSizePolicy.Policy.Expanding, QSizePolicy.Policy.Minimum)
+        ms_box.setObjectName("HistoryMilestoneCard")
         ms_outer = QVBoxLayout(ms_box)
-        ms_outer.setContentsMargins(10, 8, 10, 8)
-        ms_outer.setSpacing(6)
-        ms_hdr = QLabel("7-Stage Upload Lifecycle Milestones")
-        ms_hdr.setObjectName("MetaText")
+        ms_outer.setContentsMargins(12, 10, 12, 10)
+        ms_outer.setSpacing(8)
+        ms_hdr = QLabel(tr("7-Stage Upload Lifecycle Milestones"))
+        ms_hdr.setObjectName("FieldLabel")
         ms_outer.addWidget(ms_hdr)
 
         ms_flow_host = QWidget()
-        ms_flow_host.setSizePolicy(QSizePolicy.Policy.Expanding, QSizePolicy.Policy.Minimum)
+        ms_flow_host.setObjectName("HistoryTransparentHost")
         ms_flow = FlowLayout(ms_flow_host, margin=0, h_spacing=6, v_spacing=6)
         self._milestone_badges: dict[str, StatusBadge] = {}
-        for key, label in [
-            ("file_uploaded", "1. File Uploaded"),
-            ("processing_completed", "2. Processing Done"),
-            ("metadata_saved", "3. Metadata Saved"),
-            ("visibility_configured", "4. Visibility Set"),
-            ("video_published", "5. Video Published"),
-            ("scheduled_confirmed", "6. Schedule Confirmed"),
-            ("final_verification_completed", "7. Final Verified"),
-        ]:
+        self._milestone_labels = {
+            "file_uploaded": "1. File Uploaded",
+            "processing_completed": "2. Processing Done",
+            "metadata_saved": "3. Metadata Saved",
+            "visibility_configured": "4. Visibility Set",
+            "video_published": "5. Video Published",
+            "scheduled_confirmed": "6. Schedule Confirmed",
+            "final_verification_completed": "7. Final Verified",
+        }
+        for key, label in self._milestone_labels.items():
             badge = StatusBadge(f"{label}: NO", "not_verified")
             self._milestone_badges[key] = badge
             ms_flow.addWidget(badge)
         ms_outer.addWidget(ms_flow_host)
-        det_lay.addWidget(ms_box)
+        ov_lay.addWidget(ms_box)
+
+        # Structured KV Card
+        kv_card = QFrame()
+        kv_card.setObjectName("HistoryKvCard")
+        kv_outer = QVBoxLayout(kv_card)
+        kv_outer.setContentsMargins(12, 10, 12, 10)
+        kv_outer.setSpacing(6)
+        kv_title = QLabel(tr("Record Summary"))
+        kv_title.setObjectName("FieldLabel")
+        kv_outer.addWidget(kv_title)
+
+        kv_grid = QGridLayout()
+        kv_grid.setContentsMargins(0, 0, 0, 0)
+        kv_grid.setHorizontalSpacing(10)
+        kv_grid.setVerticalSpacing(6)
+        kv_grid.setColumnStretch(1, 1)
+
+        self._kv_labels: dict[str, QLabel] = {}
+        kv_specs = [
+            ("visibility", "Visibility"),
+            ("schedule", "Schedule"),
+            ("completed", "Completed"),
+            ("retries", "Retries"),
+            ("recovery", "Recovery"),
+            ("yt_id", "YouTube ID"),
+            ("filename", "Filename"),
+            ("sha256", "SHA-256"),
+        ]
+        for r_idx, (key, lbl_text) in enumerate(kv_specs):
+            k_lbl = QLabel(tr(lbl_text))
+            k_lbl.setObjectName("MetaText")
+            v_lbl = TemplateElidedLabel("—")
+            v_lbl.setObjectName("HistoryKvValue")
+            kv_grid.addWidget(k_lbl, r_idx, 0, Qt.AlignmentFlag.AlignVCenter)
+            if key == "sha256":
+                sh_row = QHBoxLayout()
+                sh_row.setContentsMargins(0, 0, 0, 0)
+                sh_row.setSpacing(4)
+                sh_row.addWidget(v_lbl, 1)
+                self._copy_sha_btn = QPushButton()
+                self._copy_sha_btn.setObjectName("GhostButton")
+                self._copy_sha_btn.setFixedSize(22, 22)
+                self._copy_sha_btn.setToolTip(tr("Copy SHA-256"))
+                self._copy_sha_btn.setEnabled(False)
+                self._copy_sha_btn.clicked.connect(self._copy_sha256)
+                sh_row.addWidget(self._copy_sha_btn)
+                kv_grid.addLayout(sh_row, r_idx, 1)
+            else:
+                kv_grid.addWidget(v_lbl, r_idx, 1, Qt.AlignmentFlag.AlignVCenter)
+            self._kv_labels[key] = v_lbl
+        kv_outer.addLayout(kv_grid)
+        ov_lay.addWidget(kv_card)
+
+        # Collapsible Raw Metadata (keeps self._details_text always populated for contracts)
+        self._raw_toggle_btn = QPushButton(tr("Raw Metadata"))
+        self._raw_toggle_btn.setObjectName("HistoryCollapsibleHeader")
+        self._raw_toggle_btn.setCursor(Qt.CursorShape.PointingHandCursor)
+        self._raw_toggle_btn.clicked.connect(self._toggle_raw_section)
+        ov_lay.addWidget(self._raw_toggle_btn)
 
         self._details_text = QPlainTextEdit()
         self._details_text.setObjectName("HistoryDetailsBox")
         self._details_text.setReadOnly(True)
+        self._details_text.setMinimumHeight(180)
         self._details_text.setPlaceholderText(
-            "Select an upload record above to inspect full metadata, SHA-256 hash, session ID, description version, and error details."
+            tr("Select an upload record above to inspect full metadata, SHA-256 hash, session ID, description version, and error details.")
         )
-        det_lay.addWidget(self._details_text, 1)
-        self._detail_tabs.addTab(det_widget, "Details && Milestones")
+        self._details_text.setVisible(False)
+        ov_lay.addWidget(self._details_text)
+        ov_lay.addStretch(1)
+
+        ov_scroll.setWidget(ov_host)
+        self._tab_stack.addWidget(ov_scroll)
 
         def _make_feed_list() -> QListWidget:
             lw = QListWidget()
             lw.setObjectName("HistoryFeedList")
             lw.setHorizontalScrollBarPolicy(Qt.ScrollBarPolicy.ScrollBarAlwaysOff)
+            lw.setVerticalScrollMode(QListWidget.ScrollMode.ScrollPerPixel)
+            lw.setSpacing(6)
             lw.setWordWrap(True)
             return lw
 
+        # Tab 1: Attempts
         self._attempts_list = _make_feed_list()
-        self._detail_tabs.addTab(self._attempts_list, "Attempts")
+        self._tab_stack.addWidget(self._attempts_list)
 
+        # Tab 2: Recovery
         self._recovery_list = _make_feed_list()
-        self._detail_tabs.addTab(self._recovery_list, "Recovery")
+        self._tab_stack.addWidget(self._recovery_list)
+
+        # Tab 3: Logs (with level filter chips + keyword search)
+        logs_pane = QWidget()
+        logs_pane.setObjectName("HistoryTransparentHost")
+        ll_outer = QVBoxLayout(logs_pane)
+        ll_outer.setContentsMargins(0, 0, 0, 0)
+        ll_outer.setSpacing(8)
+
+        log_filter_row = QHBoxLayout()
+        log_filter_row.setSpacing(4)
+        self._log_level_btns: dict[str, QPushButton] = {}
+        for lvl_key, lvl_lbl in [("all", "All"), ("info", "INFO"), ("warning", "WARN"), ("error", "ERROR")]:
+            lb = QPushButton(tr(lvl_lbl))
+            lb.setObjectName("HistoryLogFilterChip")
+            lb.setCursor(Qt.CursorShape.PointingHandCursor)
+            lb.setProperty("active", "true" if lvl_key == "all" else "false")
+            lb.clicked.connect(lambda _c=False, k=lvl_key: self._set_log_level_filter(k))
+            self._log_level_btns[lvl_key] = lb
+            log_filter_row.addWidget(lb)
+        log_filter_row.addStretch(1)
+        ll_outer.addLayout(log_filter_row)
+
+        self._log_search_edit = QLineEdit()
+        self._log_search_edit.setPlaceholderText(tr("Filter logs..."))
+        self._log_search_edit.setClearButtonEnabled(True)
+        self._log_search_edit.textChanged.connect(self._render_filtered_logs)
+        ll_outer.addWidget(self._log_search_edit)
 
         self._log_list = _make_feed_list()
-        self._detail_tabs.addTab(self._log_list, "Logs")
+        ll_outer.addWidget(self._log_list, 1)
+        self._tab_stack.addWidget(logs_pane)
 
+        # Tab 4: Verification (6-axis pill matrix cards)
         self._ver_list = _make_feed_list()
-        self._detail_tabs.addTab(self._ver_list, "Verification")
+        self._tab_stack.addWidget(self._ver_list)
 
+        # Tab 5: Artifacts (with preview button & double-click viewer)
+        art_pane = QWidget()
+        art_pane.setObjectName("HistoryTransparentHost")
+        ap_lay = QVBoxLayout(art_pane)
+        ap_lay.setContentsMargins(0, 0, 0, 0)
+        ap_lay.setSpacing(6)
         self._art_list = _make_feed_list()
-        self._detail_tabs.addTab(self._art_list, "Artifacts")
+        self._art_list.itemDoubleClicked.connect(self._on_artifact_double_clicked)
+        ap_lay.addWidget(self._art_list, 1)
+        self._preview_art_btn = QPushButton(tr("Preview Screenshot"))
+        self._preview_art_btn.setObjectName("SecondaryButton")
+        self._preview_art_btn.setFixedHeight(30)
+        self._preview_art_btn.setEnabled(False)
+        self._preview_art_btn.clicked.connect(lambda: self._open_artifact_viewer(max(0, self._art_list.currentRow())))
+        ap_lay.addWidget(self._preview_art_btn)
+        self._tab_stack.addWidget(art_pane)
 
-        i_lay.addWidget(self._detail_tabs, 1)
+        i_lay.addWidget(self._tab_stack, 1)
         splitter.addWidget(insp_card)
-        splitter.setSizes([370, 310])
+        splitter.setSizes([980, 420])
 
         body.addWidget(splitter, 1)
         root.addLayout(body, 1)
 
-    @staticmethod
-    def _wrap_badge(text: str, status_key: str) -> QWidget:
-        host = QWidget()
-        lay = QHBoxLayout(host)
-        lay.setContentsMargins(4, 2, 4, 2)
-        lay.setAlignment(Qt.AlignmentFlag.AlignCenter)
-        lay.addWidget(StatusBadge(text, status_key))
-        return host
+        self._sync_icons()
 
+    # ------------------------------------------------------------------
+    # Theme & Icon Helpers
+    # ------------------------------------------------------------------
+    def _sync_icons(self) -> None:
+        light = is_light_theme()
+        fg = "#475569" if light else "#CBD5E1"
+        muted = "#64748B" if light else "#8B95A5"
+        self._export_btn.setIcon(make_icon("export", fg, 14))
+        self._refresh_btn.setIcon(make_icon("refresh", fg, 14))
+        self.open_url_btn.setIcon(make_icon("video", "#FFFFFF", 14))
+        self._copy_id_btn.setIcon(make_icon("copy", fg, 12))
+        self._copy_url_btn.setIcon(make_icon("link", fg, 12))
+        self._hero_open_btn.setIcon(make_icon("external", fg, 12))
+        self._copy_sha_btn.setIcon(make_icon("copy", muted, 12))
+        self._preview_art_btn.setIcon(make_icon("image", fg, 13))
+        if hasattr(self, "_search_icon_action"):
+            self._search_icon_action.setIcon(make_icon("search", muted, 14))
+        self._raw_toggle_btn.setIcon(
+            make_icon("chevron_down" if self._raw_expanded else "chevron_right", fg, 13)
+        )
+
+    def refresh_theme(self) -> None:
+        self._sync_icons()
+        for card in (
+            self._kpi_total,
+            self._kpi_completed,
+            self._kpi_verified,
+            self._kpi_attention,
+        ):
+            if hasattr(card, "refresh_theme"):
+                card.refresh_theme()
+        if self._tasks:
+            self._populate_table(preserve_selection=True)
+        if self._current_bundle:
+            self._render_status_bundle(self._current_bundle)
+        if self._current_logs:
+            self._render_filtered_logs()
+        self._refresh_hero_thumb()
+
+    # ------------------------------------------------------------------
+    # Tab, Section & KPI Navigation
+    # ------------------------------------------------------------------
+    def _switch_tab(self, index: int) -> None:
+        self._tab_stack.setCurrentIndex(index)
+        for i, btn in enumerate(self._tab_btns):
+            btn.setProperty("active", "true" if i == index else "false")
+            btn.style().unpolish(btn)
+            btn.style().polish(btn)
+
+    def _toggle_raw_section(self) -> None:
+        self._raw_expanded = not self._raw_expanded
+        self._details_text.setVisible(self._raw_expanded)
+        fg = "#475569" if is_light_theme() else "#CBD5E1"
+        self._raw_toggle_btn.setIcon(
+            make_icon("chevron_down" if self._raw_expanded else "chevron_right", fg, 13)
+        )
+
+    def _sync_kpi_active(self) -> None:
+        st = self.stage_filter.currentData() or "all"
+        ver = self.ver_filter.currentData() or "all"
+        if self._attention_kpi_mode:
+            active_key = "attention"
+        elif st == "completed" and ver == "all":
+            active_key = "completed"
+        elif ver == "verified" and st == "all":
+            active_key = "verified"
+        elif st in ("failed", "requires_attention") and ver == "all":
+            active_key = "attention"
+        elif st == "all" and ver == "all":
+            active_key = "all"
+        else:
+            active_key = ""
+        for key, card in [
+            ("all", self._kpi_total),
+            ("completed", self._kpi_completed),
+            ("verified", self._kpi_verified),
+            ("attention", self._kpi_attention),
+        ]:
+            card.set_active(key == active_key)
+
+    def _on_kpi_clicked(self, key: str) -> None:
+        self.stage_filter.blockSignals(True)
+        self.ver_filter.blockSignals(True)
+        if key == "all":
+            self._attention_kpi_mode = False
+            self.stage_filter.setCurrentIndex(0)
+            self.ver_filter.setCurrentIndex(0)
+        elif key == "completed":
+            self._attention_kpi_mode = False
+            idx = self.stage_filter.findData("completed")
+            self.stage_filter.setCurrentIndex(idx if idx >= 0 else 0)
+            self.ver_filter.setCurrentIndex(0)
+        elif key == "verified":
+            self._attention_kpi_mode = False
+            self.stage_filter.setCurrentIndex(0)
+            idx = self.ver_filter.findData("verified")
+            self.ver_filter.setCurrentIndex(idx if idx >= 0 else 0)
+        elif key == "attention":
+            self._attention_kpi_mode = True
+            self.stage_filter.setCurrentIndex(0)
+            self.ver_filter.setCurrentIndex(0)
+        self.stage_filter.blockSignals(False)
+        self.ver_filter.blockSignals(False)
+        self._load_history()
+
+    def _on_filter_dropdown_changed(self) -> None:
+        self._attention_kpi_mode = False
+        self._load_history()
+
+    def _apply_date_preset(self, key: str) -> None:
+        self._date_preset = key
+        for k, btn in self._date_preset_btns.items():
+            btn.setProperty("active", "true" if k == key else "false")
+            btn.style().unpolish(btn)
+            btn.style().polish(btn)
+
+        self._custom_date_wrap.setVisible(key == "custom")
+        if key == "custom":
+            self._update_filter_clear_state()
+            return
+
+        now = datetime.now(timezone.utc).astimezone().date()
+        self.start_date_edit.blockSignals(True)
+        self.end_date_edit.blockSignals(True)
+        if key == "all":
+            self.start_date_edit.clear()
+            self.end_date_edit.clear()
+        elif key == "today":
+            s = now.isoformat()
+            self.start_date_edit.setText(s)
+            self.end_date_edit.setText(s)
+        elif key == "7d":
+            self.start_date_edit.setText((now - timedelta(days=6)).isoformat())
+            self.end_date_edit.setText(now.isoformat())
+        elif key == "30d":
+            self.start_date_edit.setText((now - timedelta(days=29)).isoformat())
+            self.end_date_edit.setText(now.isoformat())
+        self.start_date_edit.blockSignals(False)
+        self.end_date_edit.blockSignals(False)
+        self._load_history()
+
+    # ------------------------------------------------------------------
+    # Data Loading & Filtering
+    # ------------------------------------------------------------------
     def refresh(self) -> None:
         self._core.call_async("LIST_CHANNELS", {}, on_success=self._on_channels)
+        self._core.call_async(
+            "LIST_BROWSER_PROFILES",
+            {},
+            on_success=self._cache_browser_profiles,
+            on_error=lambda _e: None,
+        )
         self._load_history()
 
     def _on_channels(self, res: dict[str, Any]) -> None:
+        channels = list(res.get("channels") or [])
+        self._channels_by_id = {str(c.get("id") or ""): c for c in channels}
+        self._rebuild_channel_filter(channels)
+
+    def _cache_browser_profiles(self, res: dict[str, Any]) -> None:
+        avatars: dict[str, str] = {}
+        for p in (res.get("profiles") or []):
+            cid = str(p.get("channel_id") or "")
+            ap = str(p.get("avatar_cache_path") or "").strip()
+            if cid and ap:
+                avatars[cid] = ap
+        self._channel_avatars = avatars
+        if self._channels_by_id:
+            self._rebuild_channel_filter(list(self._channels_by_id.values()))
+        if self._tasks:
+            self._populate_table(preserve_selection=True)
+            self._update_hero_avatar()
+
+    def _rebuild_channel_filter(self, channels: list[dict[str, Any]]) -> None:
         cur = self.ch_filter.currentData()
         self.ch_filter.blockSignals(True)
         self.ch_filter.clear()
-        self.ch_filter.addItem("All Channels", "all")
-        for ch in res.get("channels") or []:
-            self.ch_filter.addItem(str(ch.get("name", "")), ch.get("id"))
+        self.ch_filter.addItem(tr("All Channels"), "all")
+        for ch in channels:
+            cid = str(ch.get("id") or "")
+            name = str(ch.get("name") or "")
+            icon = make_channel_avatar_icon(
+                name or "?",
+                seed=cid,
+                size=18,
+                avatar_path=self._channel_avatars.get(cid),
+            )
+            self.ch_filter.addItem(icon, name, cid)
         if cur:
             idx = self.ch_filter.findData(cur)
             if idx >= 0:
@@ -484,11 +1038,14 @@ class HistoryPage(QWidget):
                 self.ver_filter.currentData() not in (None, "all"),
                 bool(self.start_date_edit.text().strip()),
                 bool(self.end_date_edit.text().strip()),
+                self._attention_kpi_mode,
             ]
         )
         self._clear_filters_btn.setVisible(has_filters)
+        self._sync_kpi_active()
 
     def _reset_filters(self) -> None:
+        self._attention_kpi_mode = False
         for w in (self.search_input, self.start_date_edit, self.end_date_edit):
             w.blockSignals(True)
             w.clear()
@@ -497,6 +1054,12 @@ class HistoryPage(QWidget):
             cb.blockSignals(True)
             cb.setCurrentIndex(0)
             cb.blockSignals(False)
+        self._date_preset = "all"
+        for k, btn in self._date_preset_btns.items():
+            btn.setProperty("active", "true" if k == "all" else "false")
+            btn.style().unpolish(btn)
+            btn.style().polish(btn)
+        self._custom_date_wrap.setVisible(False)
         self._load_history()
 
     def _load_history(self) -> None:
@@ -519,63 +1082,345 @@ class HistoryPage(QWidget):
             s_dt = datetime.fromisoformat(str(s_raw).replace("Z", "+00:00"))
             c_dt = datetime.fromisoformat(str(c_raw).replace("Z", "+00:00"))
             secs = max(0, int((c_dt - s_dt).total_seconds()))
-            return f"{secs}s"
+            return _format_duration_human(secs)
         except Exception:
             return "—"
 
     def _render_tasks(self, res: dict[str, Any]) -> None:
-        self._tasks = list(res.get("tasks") or [])
+        raw_tasks = list(res.get("tasks") or [])
+        self._all_loaded_tasks = raw_tasks
+
+        st_f = self.stage_filter.currentData() or "all"
+        ver_f = self.ver_filter.currentData() or "all"
+        if st_f == "all" and ver_f == "all":
+            total_c = len(raw_tasks)
+            comp_c = sum(1 for t in raw_tasks if (t.get("upload_stage") or t.get("state")) == "completed")
+            ver_c = sum(1 for t in raw_tasks if t.get("verification_status") == "verified")
+            att_c = sum(
+                1
+                for t in raw_tasks
+                if (t.get("upload_stage") or t.get("state")) in ("failed", "requires_attention")
+            )
+            self._kpi_cache = (total_c, comp_c, ver_c, att_c)
+        else:
+            total_c, comp_c, ver_c, att_c = self._kpi_cache
+
+        self._kpi_total.set_value(total_c)
+        self._kpi_completed.set_value(comp_c)
+        self._kpi_verified.set_value(ver_c)
+        self._kpi_attention.set_value(att_c)
+
+        if self._attention_kpi_mode:
+            self._tasks = [
+                t
+                for t in raw_tasks
+                if (t.get("upload_stage") or t.get("state")) in ("failed", "requires_attention")
+            ]
+        else:
+            self._tasks = raw_tasks
+
         count = len(self._tasks)
         self._count_badge.setText(tr(f"{count} {'record' if count == 1 else 'records'}"))
         self._table_count_badge.setText(str(count))
+        self._sync_kpi_active()
+        self._populate_table(preserve_selection=True)
 
-        completed_cnt = sum(1 for t in self._tasks if (t.get("upload_stage") or t.get("state")) == "completed")
-        verified_cnt = sum(1 for t in self._tasks if t.get("verification_status") == "verified")
-        failed_cnt = sum(
-            1
-            for t in self._tasks
-            if (t.get("upload_stage") or t.get("state")) in ("failed", "requires_attention")
-        )
-        self._sum_completed_badge.set_state(
-            f"{completed_cnt} Completed", "ready" if completed_cnt else "inherited"
-        )
-        self._sum_verified_badge.set_state(
-            f"{verified_cnt} Verified", "custom" if verified_cnt else "inherited"
-        )
-        self._sum_failed_badge.set_state(
-            f"{failed_cnt} Failed", "error" if failed_cnt else "inherited"
-        )
+    # ------------------------------------------------------------------
+    # Table Cell Builders & Async Thumbnails
+    # ------------------------------------------------------------------
+    @staticmethod
+    def _wrap_badge(text: str, status_key: str, tooltip: str = "") -> QWidget:
+        host = QWidget()
+        host.setStyleSheet("background: transparent;")
+        lay = QHBoxLayout(host)
+        lay.setContentsMargins(2, 2, 2, 2)
+        lay.setAlignment(Qt.AlignmentFlag.AlignCenter)
+        badge = StatusBadge(text, status_key)
+        if tooltip:
+            badge.setToolTip(tooltip)
+        lay.addWidget(badge)
+        return host
 
+    def _lookup_task_thumb_and_video(self, t: dict[str, Any]) -> tuple[str, str, float | int | None]:
+        tp = str(t.get("thumbnail_file_path") or t.get("thumbnail_path") or "").strip()
+        vp = str(t.get("video_file_path") or t.get("video_path") or "").strip()
+        dur = t.get("duration_sec") or t.get("duration_seconds")
+        return tp, vp, dur
+
+    def _make_video_cell(
+        self,
+        t: dict[str, Any],
+        pending_tasks: list[tuple[str, str, str, float | int | None]],
+    ) -> QWidget:
+        wrap = QWidget()
+        wrap.setStyleSheet("background: transparent;")
+        lay = QHBoxLayout(wrap)
+        lay.setContentsMargins(4, 4, 6, 4)
+        lay.setSpacing(7)
+
+        tw, th = 60, 34
+        img_lbl = QLabel()
+        img_lbl.setObjectName("UHThumbLabel")
+        img_lbl.setFixedSize(tw, th)
+        img_lbl.setAlignment(Qt.AlignmentFlag.AlignCenter)
+        img_lbl.setStyleSheet("background: transparent; border: none;")
+
+        tp, vp, dur = self._lookup_task_thumb_and_video(t)
+        loaded_pm = QPixmap()
+        if tp and Path(tp).is_file():
+            cached = self._THUMB_CACHE.get(tp)
+            if cached is not None:
+                if not cached.isNull():
+                    loaded_pm = make_rounded_pixmap(cached, tw, th, 4.5)
+            else:
+                self._thumb_labels_by_key.setdefault(("image", tp), []).append(img_lbl)
+                pending_tasks.append((tp, "image", tp, None))
+        elif vp:
+            vkey = compute_video_frame_cache_key(vp, dur)
+            cached_v = self._VIDEO_FRAME_CACHE.get(vkey)
+            if cached_v is not None:
+                if not cached_v.isNull():
+                    loaded_pm = make_rounded_pixmap(cached_v, tw, th, 4.5)
+            else:
+                self._thumb_labels_by_key.setdefault(("video", vkey), []).append(img_lbl)
+                pending_tasks.append((vkey, "video", vp, dur))
+
+        img_lbl.setPixmap(loaded_pm if not loaded_pm.isNull() else make_video_thumb_placeholder_pixmap(tw, th))
+        lay.addWidget(img_lbl, 0, Qt.AlignmentFlag.AlignVCenter)
+
+        title_txt = str(t.get("title") or t.get("video_filename") or "")
+        fn_txt = str(t.get("video_filename") or "")
+        text_col = QVBoxLayout()
+        text_col.setContentsMargins(0, 0, 0, 0)
+        text_col.setSpacing(2)
+        text_col.setAlignment(Qt.AlignmentFlag.AlignVCenter)
+
+        t_lbl = TemplateElidedLabel(title_txt)
+        t_lbl.setObjectName("UHVideoTitleLabel")
+        t_lbl.setToolTip(title_txt)
+        text_col.addWidget(t_lbl)
+        if fn_txt and fn_txt != title_txt:
+            sub_lbl = TemplateElidedLabel(fn_txt)
+            sub_lbl.setObjectName("UHVideoSubLabel")
+            sub_lbl.setToolTip(fn_txt)
+            text_col.addWidget(sub_lbl)
+        lay.addLayout(text_col, 1)
+        return wrap
+
+    def _make_channel_cell(self, ch_name: str, ch_id: str) -> QWidget:
+        wrap = QWidget()
+        wrap.setStyleSheet("background: transparent;")
+        lay = QHBoxLayout(wrap)
+        lay.setContentsMargins(4, 4, 6, 4)
+        lay.setSpacing(6)
+
+        av_lbl = QLabel()
+        av_lbl.setObjectName("UHChannelAvatarLabel")
+        av_lbl.setFixedSize(22, 22)
+        av_lbl.setStyleSheet("background: transparent; border: none;")
+        av_lbl.setPixmap(
+            render_channel_avatar_pixmap(
+                ch_name or "?",
+                seed=ch_id,
+                size=22,
+                avatar_path=self._channel_avatars.get(ch_id),
+            )
+        )
+        name_lbl = TemplateElidedLabel(ch_name or "—")
+        name_lbl.setObjectName("UHChannelNameLabel")
+        name_lbl.setToolTip(ch_name or "")
+        lay.addWidget(av_lbl, 0, Qt.AlignmentFlag.AlignVCenter)
+        lay.addWidget(name_lbl, 1, Qt.AlignmentFlag.AlignVCenter)
+        return wrap
+
+    def _schedule_async_thumbs(
+        self,
+        generation: int,
+        pending_tasks: list[tuple[str, str, str, float | int | None]],
+    ) -> None:
+        unique_tasks: list[tuple[str, str, str, float | int | None]] = []
+        seen: set[tuple[str, str]] = set()
+        for item in pending_tasks:
+            sig = (item[1], item[0])
+            if sig not in seen:
+                seen.add(sig)
+                unique_tasks.append(item)
+        if not unique_tasks:
+            return
+        runnable = _ScheduleThumbBatchRunnable(
+            generation,
+            unique_tasks,
+            lambda g: g == self._thumb_gen,
+        )
+        self._active_thumb_runnables.add(runnable)
+        runnable.signals.batch_ready.connect(self._on_thumb_batch_ready)
+        runnable.signals.finished.connect(
+            lambda _gen, r=runnable: self._active_thumb_runnables.discard(r)
+        )
+        QThreadPool.globalInstance().start(runnable)
+
+    def _on_thumb_batch_ready(
+        self, generation: int, batch: list[tuple[str, str, QImage]]
+    ) -> None:
+        try:
+            _ = self.isVisible()
+        except RuntimeError:
+            return
+        for key, kind, img in batch:
+            pm = QPixmap.fromImage(img) if (img is not None and not img.isNull()) else QPixmap()
+            if kind == "image":
+                self._THUMB_CACHE[key] = pm
+            else:
+                self._VIDEO_FRAME_CACHE[key] = pm
+            if generation == self._thumb_gen and not pm.isNull():
+                rounded = make_rounded_pixmap(pm, 60, 34, 4.5)
+                for lbl in self._thumb_labels_by_key.get((kind, key), []):
+                    try:
+                        lbl.setPixmap(rounded)
+                    except RuntimeError:
+                        pass
+        self._refresh_hero_thumb()
+
+    def _populate_table(self, *, preserve_selection: bool = False) -> None:
+        target_id = self._selected_task_id if preserve_selection else None
+        self._thumb_gen += 1
+        self._thumb_labels_by_key.clear()
+        pending_thumbs: list[tuple[str, str, str, float | int | None]] = []
+
+        self._table.blockSignals(True)
         self._table.setRowCount(0)
-        self._table.setRowCount(count)
+        self._table.setRowCount(len(self._tasks))
+        restore_row = -1
+
         for r, t in enumerate(self._tasks):
+            tid = str(t.get("id") or "")
+            if target_id and tid == target_id:
+                restore_row = r
+
             is_sim = bool(t.get("is_simulated", False))
             self._table.setCellWidget(
-                r, 0, self._wrap_badge("SIMULATED" if is_sim else "REAL", "simulated" if is_sim else "real")
-            )
-            self._table.setItem(r, 1, QTableWidgetItem(str(t.get("title") or t.get("video_filename", ""))))
-            self._table.setItem(r, 2, QTableWidgetItem(str(t.get("channel_name", ""))))
-            self._table.setItem(r, 3, QTableWidgetItem(str(t.get("visibility", "")).upper()))
-            st = str(t.get("upload_stage") or t.get("state") or "")
-            self._table.setCellWidget(r, 4, self._wrap_badge(st.replace("_", " ").title(), st))
-            ver = str(t.get("verification_status") or "not_verified")
-            self._table.setCellWidget(r, 5, self._wrap_badge(ver.replace("_", " ").title(), ver))
-            self._table.setItem(r, 6, QTableWidgetItem(str(t.get("youtube_video_id") or "—")))
-            self._table.setItem(r, 7, QTableWidgetItem(str(t.get("youtube_video_url") or "—")))
-            self._table.setItem(r, 8, QTableWidgetItem(str(t.get("retry_count", 0))))
-            summary = t.get("error_message") or t.get("completed_at") or t.get("updated_at") or ""
-            self._table.setItem(r, 9, QTableWidgetItem(str(summary)))
-            self._table.setItem(r, 10, QTableWidgetItem(self._format_duration(t)))
-            rec_st = str(t.get("recovery_status") or "none")
-            self._table.setCellWidget(
-                r, 11, self._wrap_badge(rec_st.replace("_", " ").title(), rec_st)
+                r,
+                0,
+                self._wrap_badge(
+                    "SIM" if is_sim else "REAL",
+                    "simulated" if is_sim else "real",
+                    tooltip="Simulated" if is_sim else "Real YouTube Upload",
+                ),
             )
 
+            # Col 1: keep QTableWidgetItem for visualItemRect Shift/Ctrl click contract
+            vid_it = QTableWidgetItem("")
+            vid_it.setData(Qt.ItemDataRole.UserRole, tid)
+            vid_it.setToolTip(str(t.get("title") or t.get("video_filename") or ""))
+            self._table.setItem(r, 1, vid_it)
+            self._table.setCellWidget(r, 1, self._make_video_cell(t, pending_thumbs))
+
+            ch_id = str(t.get("channel_id") or "")
+            ch_name = str(t.get("channel_name") or "")
+            ch_it = QTableWidgetItem("")
+            ch_it.setData(Qt.ItemDataRole.UserRole, ch_name)
+            self._table.setItem(r, 2, ch_it)
+            self._table.setCellWidget(r, 2, self._make_channel_cell(ch_name, ch_id))
+
+            vis_txt = str(t.get("visibility", "")).capitalize()
+            self._table.setItem(r, 3, QTableWidgetItem(tr(vis_txt)))
+
+            st = str(t.get("upload_stage") or t.get("state") or "")
+            self._table.setCellWidget(
+                r, 4, self._wrap_badge(_short_stage_label(st), st, tooltip=st.replace("_", " ").title())
+            )
+
+            ver = str(t.get("verification_status") or "not_verified")
+            ver_label, ver_key = _short_verification_label(ver)
+            self._table.setCellWidget(
+                r, 5, self._wrap_badge(ver_label, ver_key, tooltip=ver.replace("_", " ").title())
+            )
+
+            # Col 6: plain QTableWidgetItem YouTube Video ID (test_phase4_ui_qt.py contract)
+            yt_id_txt = str(t.get("youtube_video_id") or "—")
+            yt_it = QTableWidgetItem(yt_id_txt)
+            yt_it.setToolTip(str(t.get("youtube_video_id") or ""))
+            self._table.setItem(r, 6, yt_it)
+
+            # Col 7 (hidden): YouTube URL
+            self._table.setItem(r, 7, QTableWidgetItem(str(t.get("youtube_video_url") or "—")))
+
+            # Col 8: Retries
+            ret_it = QTableWidgetItem(str(t.get("retry_count", 0)))
+            ret_it.setTextAlignment(Qt.AlignmentFlag.AlignCenter)
+            self._table.setItem(r, 8, ret_it)
+
+            # Col 9: Completed timestamp or concise Error
+            err_msg = str(t.get("error_message") or "").strip()
+            if err_msg:
+                det_it = QTableWidgetItem(err_msg)
+                det_it.setToolTip(err_msg)
+                det_it.setForeground(QColor("#DC2626" if is_light_theme() else "#F16D75"))
+            else:
+                raw_ts = t.get("completed_at") or t.get("updated_at") or ""
+                det_it = QTableWidgetItem(_format_short_ts(raw_ts))
+                det_it.setToolTip(str(raw_ts))
+            self._table.setItem(r, 9, det_it)
+
+            # Col 10 & 11 (hidden): Duration & Recovery
+            self._table.setItem(r, 10, QTableWidgetItem(self._format_duration(t)))
+            rec_st = str(t.get("recovery_status") or "none")
+            self._table.setItem(r, 11, QTableWidgetItem(_short_recovery_label(rec_st)))
+
+        self._table.blockSignals(False)
+        if restore_row >= 0:
+            self._table.selectRow(restore_row)
+        elif self._tasks:
+            self._table.selectRow(0)
+        else:
+            self._load_selected_details()
+
+        if pending_thumbs:
+            self._schedule_async_thumbs(self._thumb_gen, pending_thumbs)
+
+    # ------------------------------------------------------------------
+    # Inspector & Quick Actions
+    # ------------------------------------------------------------------
     def _selected_task(self) -> dict[str, Any] | None:
         row = self._table.currentRow()
         if 0 <= row < len(self._tasks):
             return self._tasks[row]
         return None
+
+    def _refresh_hero_thumb(self) -> None:
+        t = self._insp_hero_task
+        if not t:
+            self._hero_thumb.setPixmap(make_video_thumb_placeholder_pixmap(96, 54))
+            return
+        tp, vp, dur = self._lookup_task_thumb_and_video(t)
+        pm = QPixmap()
+        if tp and tp in self._THUMB_CACHE and not self._THUMB_CACHE[tp].isNull():
+            pm = self._THUMB_CACHE[tp]
+        elif vp:
+            vkey = compute_video_frame_cache_key(vp, dur)
+            if vkey in self._VIDEO_FRAME_CACHE and not self._VIDEO_FRAME_CACHE[vkey].isNull():
+                pm = self._VIDEO_FRAME_CACHE[vkey]
+        self._hero_thumb.setPixmap(
+            make_rounded_pixmap(pm, 96, 54, 6.0)
+            if not pm.isNull()
+            else make_video_thumb_placeholder_pixmap(96, 54)
+        )
+
+    def _update_hero_avatar(self) -> None:
+        t = self._insp_hero_task
+        if not t:
+            self._hero_ch_avatar.clear()
+            return
+        ch_id = str(t.get("channel_id") or "")
+        ch_name = str(t.get("channel_name") or "")
+        self._hero_ch_avatar.setPixmap(
+            render_channel_avatar_pixmap(
+                ch_name or "?",
+                seed=ch_id,
+                size=18,
+                avatar_path=self._channel_avatars.get(ch_id),
+            )
+        )
 
     def _open_selected_url(self) -> None:
         task = self._selected_task()
@@ -583,6 +1428,27 @@ class HistoryPage(QWidget):
             self._notify("Selected upload has no verified YouTube URL yet.", True)
             return
         QDesktopServices.openUrl(QUrl(str(task["youtube_video_url"])))
+
+    def _copy_youtube_id(self) -> None:
+        task = self._selected_task()
+        yt_id = str((task or {}).get("youtube_video_id") or "").strip()
+        if yt_id:
+            QApplication.clipboard().setText(yt_id)
+            self._notify(tr(f"Copied YouTube ID: {yt_id}"))
+
+    def _copy_youtube_url(self) -> None:
+        task = self._selected_task()
+        url = str((task or {}).get("youtube_video_url") or "").strip()
+        if url:
+            QApplication.clipboard().setText(url)
+            self._notify(tr("YouTube URL copied to clipboard."))
+
+    def _copy_sha256(self) -> None:
+        t = self._current_bundle.get("task") or self._selected_task() or {}
+        sha = str(t.get("video_sha256") or "").strip()
+        if sha:
+            QApplication.clipboard().setText(sha)
+            self._notify(tr("SHA-256 copied to clipboard."))
 
     def _export_history(self, fmt: str) -> None:
         if self._workers is None:
@@ -595,26 +1461,62 @@ class HistoryPage(QWidget):
             on_error=lambda err: self._notify(f"History export failed: {err}", True),
         )
 
+    def _reset_tab_counts(self) -> None:
+        for idx, base in enumerate(self._tab_base_labels):
+            self._tab_btns[idx].setText(tr(base))
+
     def _load_selected_details(self) -> None:
         task = self._selected_task()
+        self._insp_hero_task = task
+        self._selected_task_id = str(task.get("id") or "") if task else None
         if not task:
             self.open_url_btn.setEnabled(False)
-            self._insp_title_lbl.setText("Select an upload record")
-            self._insp_status_badge.set_state("No Selection", "inherited")
+            self._copy_id_btn.setEnabled(False)
+            self._copy_url_btn.setEnabled(False)
+            self._hero_open_btn.setEnabled(False)
+            self._copy_sha_btn.setEnabled(False)
+            self._preview_art_btn.setEnabled(False)
+            self._insp_title_lbl.setText(tr("Select an upload record"))
+            self._insp_mode_badge.set_state("No Selection", "inherited")
+            self._insp_status_badge.setVisible(False)
             self._insp_ver_badge.setVisible(False)
+            self._insp_dur_chip.setVisible(False)
             self._insp_meta_lbl.setText("")
+            self._error_strip.setVisible(False)
+            self._hero_ch_avatar.clear()
+            self._refresh_hero_thumb()
+            for lbl in self._kv_labels.values():
+                lbl.setText("—")
             self._details_text.clear()
             self._attempts_list.clear()
             self._recovery_list.clear()
             self._log_list.clear()
             self._ver_list.clear()
             self._art_list.clear()
+            self._current_bundle = {}
+            self._current_logs = []
+            self._current_artifacts = []
             self._reset_tab_counts()
             return
 
-        self.open_url_btn.setEnabled(bool(task.get("youtube_video_url")))
+        has_url = bool(task.get("youtube_video_url"))
+        has_id = bool(task.get("youtube_video_id"))
+        self.open_url_btn.setEnabled(has_url)
+        self._hero_open_btn.setEnabled(has_url)
+        self._copy_url_btn.setEnabled(has_url)
+        self._copy_id_btn.setEnabled(has_id)
+
         title = str(task.get("title") or task.get("video_filename") or "")
-        self._insp_title_lbl.setText(title if len(title) <= 64 else f"{title[:61]}...")
+        self._insp_title_lbl.setText(title)
+        self._insp_title_lbl.setToolTip(title)
+        self._insp_meta_lbl.setText(str(task.get("channel_name") or ""))
+        self._update_hero_avatar()
+        self._refresh_hero_thumb()
+
+        is_sim = bool(task.get("is_simulated", False))
+        self._insp_mode_badge.set_state(
+            "SIMULATED" if is_sim else "REAL", "warning" if is_sim else "ready"
+        )
 
         st = str(task.get("upload_stage") or task.get("state") or "queued")
         st_tone = (
@@ -622,62 +1524,154 @@ class HistoryPage(QWidget):
             if st == "completed"
             else ("error" if st in ("failed", "requires_attention") else "custom")
         )
-        self._insp_status_badge.set_state(st.replace("_", " ").title(), st_tone)
+        self._insp_status_badge.set_state(_short_stage_label(st), st_tone)
+        self._insp_status_badge.setVisible(True)
 
         ver = str(task.get("verification_status") or "not_verified")
+        ver_lbl, _ver_key = _short_verification_label(ver)
         ver_tone = (
             "ready"
             if ver == "verified"
-            else ("warning" if ver == "partially_verified" else ("error" if ver == "verification_failed" else "inherited"))
+            else (
+                "warning"
+                if ver in ("partially_verified", "requires_manual_confirmation")
+                else ("error" if ver == "verification_failed" else "inherited")
+            )
         )
-        self._insp_ver_badge.set_state(ver.replace("_", " ").title(), ver_tone)
+        self._insp_ver_badge.set_state(ver_lbl, ver_tone)
         self._insp_ver_badge.setVisible(True)
 
-        yt_id = task.get("youtube_video_id") or "—"
-        ch_name = task.get("channel_name") or ""
-        self._insp_meta_lbl.setText(f"{ch_name} · YT ID: {yt_id}")
+        dur_txt = self._format_duration(task)
+        if dur_txt != "—":
+            self._insp_dur_chip.setText(dur_txt)
+            self._insp_dur_chip.setVisible(True)
+        else:
+            self._insp_dur_chip.setVisible(False)
+
+        err_msg = str(task.get("error_message") or "").strip()
+        if err_msg:
+            self._error_strip_lbl.setText(err_msg)
+            self._error_strip.setVisible(True)
+        else:
+            self._error_strip.setVisible(False)
+
+        # Populate quick KV values immediately
+        self._kv_labels["visibility"].setText(tr(str(task.get("visibility") or "").capitalize()) or "—")
+        self._kv_labels["schedule"].setText(_format_task_schedule(task))
+        self._kv_labels["completed"].setText(_format_short_ts(task.get("completed_at") or task.get("updated_at")))
+        self._kv_labels["retries"].setText(f"{task.get('retry_count', 0)} / {task.get('max_retries', 3)}")
+        self._kv_labels["recovery"].setText(tr(_short_recovery_label(str(task.get("recovery_status") or "none"))))
+        self._kv_labels["yt_id"].setText(str(task.get("youtube_video_id") or "—"))
+        self._kv_labels["filename"].setText(str(task.get("video_filename") or "—"))
+        sha = str(task.get("video_sha256") or "")
+        self._kv_labels["sha256"].setText(f"{sha[:18]}…" if len(sha) > 18 else (sha or "—"))
+        self._kv_labels["sha256"].setToolTip(sha)
+        self._copy_sha_btn.setEnabled(bool(sha))
 
         tid = task["id"]
-        self._core.call_async("LIST_TASK_LOGS", {"task_id": tid, "limit": 100}, on_success=self._render_logs)
+        self._core.call_async("LIST_TASK_LOGS", {"task_id": tid, "limit": 120}, on_success=self._render_logs)
         self._core.call_async("GET_UPLOAD_STATUS", {"task_id": tid}, on_success=self._render_status_bundle)
 
-    def _reset_tab_counts(self) -> None:
-        self._detail_tabs.setTabText(1, tr("Attempts"))
-        self._detail_tabs.setTabText(2, tr("Recovery"))
-        self._detail_tabs.setTabText(3, tr("Logs"))
-        self._detail_tabs.setTabText(4, tr("Verification"))
-        self._detail_tabs.setTabText(5, tr("Artifacts"))
+    # ------------------------------------------------------------------
+    # Mini Card Builders for Troubleshooting Tabs
+    # ------------------------------------------------------------------
+    def _add_card_item(self, lw: QListWidget, card: QWidget) -> None:
+        item = QListWidgetItem(lw)
+        card.adjustSize()
+        sh = card.sizeHint()
+        item.setSizeHint(QSize(max(120, sh.width()), max(44, sh.height() + 4)))
+        lw.addItem(item)
+        lw.setItemWidget(item, card)
+
+    def _set_log_level_filter(self, key: str) -> None:
+        self._log_level_filter = key
+        for k, btn in self._log_level_btns.items():
+            btn.setProperty("active", "true" if k == key else "false")
+            btn.style().unpolish(btn)
+            btn.style().polish(btn)
+        self._render_filtered_logs()
 
     def _render_logs(self, res: dict[str, Any]) -> None:
-        logs = list(res.get("logs") or [])
+        self._current_logs = list(res.get("logs") or [])
+        self._tab_btns[3].setText(f"{tr('Logs')} ({len(self._current_logs)})")
+        self._render_filtered_logs()
+
+    def _render_filtered_logs(self) -> None:
         self._log_list.clear()
-        for log in logs:
-            ts = str(log.get("created_at", ""))[:19]
-            lvl = str(log.get("level", "info")).upper()
+        q = self._log_search_edit.text().strip().lower()
+        lvl_f = self._log_level_filter
+        matched = 0
+        for log in self._current_logs:
+            lvl = str(log.get("level", "info")).strip().lower()
+            if lvl_f != "all":
+                if lvl_f == "warning" and lvl not in ("warning", "warn"):
+                    continue
+                elif lvl_f != "warning" and lvl != lvl_f:
+                    continue
+            msg = str(log.get("message") or "")
+            ts = str(log.get("created_at", ""))[:19].replace("T", " ")
             trans = ""
             if log.get("from_state") or log.get("to_state"):
-                trans = f" ({log.get('from_state') or 'start'} → {log.get('to_state') or ''})"
-            self._log_list.addItem(QListWidgetItem(f"[{ts}] [{lvl}]{trans} {log.get('message', '')}"))
-        self._detail_tabs.setTabText(3, tr(f"Logs ({len(logs)})"))
+                trans = f"{log.get('from_state') or 'start'} → {log.get('to_state') or ''}"
+            hay = f"{ts} {lvl} {trans} {msg}".lower()
+            if q and q not in hay:
+                continue
+            matched += 1
+
+            card = QFrame()
+            card.setObjectName("HistoryMiniCard")
+            cl = QVBoxLayout(card)
+            cl.setContentsMargins(10, 8, 10, 8)
+            cl.setSpacing(4)
+
+            top = QHBoxLayout()
+            top.setSpacing(6)
+            lvl_key = "failed" if lvl == "error" else ("warning" if lvl in ("warning", "warn") else "uploading")
+            lvl_badge = StatusBadge(lvl.upper(), lvl_key)
+            top.addWidget(lvl_badge)
+            if trans:
+                tr_lbl = QLabel(trans)
+                tr_lbl.setObjectName("MetaText")
+                top.addWidget(tr_lbl)
+            top.addStretch(1)
+            ts_lbl = QLabel(ts)
+            ts_lbl.setObjectName("MetaText")
+            top.addWidget(ts_lbl)
+            cl.addLayout(top)
+
+            msg_lbl = QLabel(msg)
+            msg_lbl.setObjectName("HistoryLogMsg")
+            msg_lbl.setWordWrap(True)
+            cl.addWidget(msg_lbl)
+            self._add_card_item(self._log_list, card)
+
+        if matched == 0:
+            empty = QListWidgetItem(tr("No matching logs"))
+            empty.setTextAlignment(Qt.AlignmentFlag.AlignCenter)
+            self._log_list.addItem(empty)
 
     def _render_status_bundle(self, bundle: dict[str, Any]) -> None:
+        self._current_bundle = bundle
         t = bundle.get("task") or {}
         milestones = bundle.get("lifecycle_milestones") or {}
-        labels = {
-            "file_uploaded": "1. File Uploaded",
-            "processing_completed": "2. Processing Done",
-            "metadata_saved": "3. Metadata Saved",
-            "visibility_configured": "4. Visibility Set",
-            "video_published": "5. Video Published",
-            "scheduled_confirmed": "6. Schedule Confirmed",
-            "final_verification_completed": "7. Final Verified",
-        }
         for k, badge in self._milestone_badges.items():
             ok = bool(milestones.get(k, False))
-            badge.set_status(f"{labels[k]}: {'YES' if ok else 'NO'}", "verified" if ok else "not_verified")
+            badge.set_status(
+                f"{self._milestone_labels[k]}: {'YES' if ok else 'NO'}",
+                "verified" if ok else "not_verified",
+            )
 
         dur = bundle.get("upload_duration_seconds")
         dur_str = f"{dur} seconds" if dur is not None else "N/A"
+        if dur is not None:
+            self._insp_dur_chip.setText(_format_duration_human(dur))
+            self._insp_dur_chip.setVisible(True)
+
+        sha = str(t.get("video_sha256") or "")
+        self._kv_labels["sha256"].setText(f"{sha[:18]}…" if len(sha) > 18 else (sha or "—"))
+        self._kv_labels["sha256"].setToolTip(sha)
+        self._copy_sha_btn.setEnabled(bool(sha))
+
         lines = [
             f"Video Title:            {t.get('title') or ''}",
             f"Original Filename:      {t.get('video_filename') or ''}",
@@ -704,52 +1698,154 @@ class HistoryPage(QWidget):
         ]
         self._details_text.setPlainText("\n".join(lines))
 
+        # Attempts cards
         attempts = list(bundle.get("attempts") or [])
         self._attempts_list.clear()
         for a in attempts:
-            self._attempts_list.addItem(
-                QListWidgetItem(
-                    f"Attempt #{a.get('attempt_number')} [{a.get('outcome')}] "
-                    f"{a.get('started_stage')} → {a.get('ended_stage')} | "
-                    f"Video ID: {a.get('youtube_video_id') or 'N/A'} | "
-                    f"Remote Checked: {a.get('remote_checked')} | "
-                    f"{a.get('error_message') or ''}"
-                )
+            card = QFrame()
+            card.setObjectName("HistoryMiniCard")
+            cl = QVBoxLayout(card)
+            cl.setContentsMargins(10, 8, 10, 8)
+            cl.setSpacing(4)
+            top = QHBoxLayout()
+            top.setSpacing(6)
+            outcome = str(a.get("outcome") or "unknown").lower()
+            out_key = "verified" if outcome in ("success", "succeeded", "completed") else ("failed" if outcome in ("failed", "error") else "warning")
+            top.addWidget(QLabel(f"#{a.get('attempt_number')}"))
+            top.addWidget(StatusBadge(outcome.upper(), out_key))
+            top.addWidget(QLabel(f"{a.get('started_stage') or '?'} → {a.get('ended_stage') or '?'}"))
+            top.addStretch(1)
+            cl.addLayout(top)
+            meta = QLabel(
+                f"YT ID: {a.get('youtube_video_id') or 'N/A'} · Remote Checked: {a.get('remote_checked')}"
             )
-        self._detail_tabs.setTabText(1, tr(f"Attempts ({len(attempts)})"))
+            meta.setObjectName("MetaText")
+            cl.addWidget(meta)
+            err = str(a.get("error_message") or "").strip()
+            if err:
+                el = QLabel(err)
+                el.setObjectName("HistoryErrorText")
+                el.setWordWrap(True)
+                cl.addWidget(el)
+            self._add_card_item(self._attempts_list, card)
+        self._tab_btns[1].setText(f"{tr('Attempts')} ({len(attempts)})")
 
+        # Recovery decision cards
         rec_events = list(bundle.get("recovery_events") or [])
         self._recovery_list.clear()
         for r in rec_events:
-            self._recovery_list.addItem(
-                QListWidgetItem(
-                    f"[{str(r.get('created_at', ''))[:19]}] {str(r.get('action', '')).upper()} "
-                    f"({r.get('previous_stage')} → {r.get('new_stage')}) | Rec: {r.get('recommendation')} | "
-                    f"SHA256 OK: {r.get('sha256_verified')} | {r.get('decision_reason', '')}"
-                )
+            card = QFrame()
+            card.setObjectName("HistoryMiniCard")
+            cl = QVBoxLayout(card)
+            cl.setContentsMargins(10, 8, 10, 8)
+            cl.setSpacing(4)
+            top = QHBoxLayout()
+            top.setSpacing(6)
+            top.addWidget(StatusBadge(str(r.get("action") or "action").upper(), "uploading"))
+            top.addWidget(QLabel(f"{r.get('previous_stage') or '?'} → {r.get('new_stage') or '?'}"))
+            top.addStretch(1)
+            ts_l = QLabel(str(r.get("created_at", ""))[:19].replace("T", " "))
+            ts_l.setObjectName("MetaText")
+            top.addWidget(ts_l)
+            cl.addLayout(top)
+            meta = QLabel(
+                f"Rec: {r.get('recommendation') or 'none'} · SHA-256 OK: {r.get('sha256_verified')}"
             )
-        self._detail_tabs.setTabText(2, tr(f"Recovery ({len(rec_events)})"))
+            meta.setObjectName("MetaText")
+            cl.addWidget(meta)
+            reason = str(r.get("decision_reason") or "").strip()
+            if reason:
+                rl = QLabel(reason)
+                rl.setObjectName("HistoryLogMsg")
+                rl.setWordWrap(True)
+                cl.addWidget(rl)
+            self._add_card_item(self._recovery_list, card)
+        self._tab_btns[2].setText(f"{tr('Recovery')} ({len(rec_events)})")
 
+        # Verification 6-axis matrix cards
         verifications = list(bundle.get("verifications") or [])
         self._ver_list.clear()
         for v in verifications:
-            line = (
-                f"[{str(v.get('verified_at', ''))[:19]}] {str(v.get('overall_status', '')).upper()} | "
-                f"Upload:{v.get('file_upload_verified')} Record:{v.get('video_record_verified')} "
-                f"Meta:{v.get('metadata_verified')} Thumb:{v.get('thumbnail_verified')} "
-                f"Vis:{v.get('visibility_verified')} Sched:{v.get('schedule_verified')} | "
-                f"ID:{v.get('observed_video_id') or 'N/A'}"
-            )
-            self._ver_list.addItem(QListWidgetItem(line))
-        self._detail_tabs.setTabText(4, tr(f"Verification ({len(verifications)})"))
+            card = QFrame()
+            card.setObjectName("HistoryMiniCard")
+            cl = QVBoxLayout(card)
+            cl.setContentsMargins(10, 8, 10, 8)
+            cl.setSpacing(6)
+            top = QHBoxLayout()
+            top.setSpacing(6)
+            ov_st = str(v.get("overall_status") or "not_verified")
+            ov_lbl, ov_key = _short_verification_label(ov_st)
+            top.addWidget(StatusBadge(ov_lbl, ov_key))
+            obs = QLabel(f"ID: {v.get('observed_video_id') or 'N/A'}")
+            obs.setObjectName("MetaText")
+            top.addWidget(obs)
+            top.addStretch(1)
+            ts_l = QLabel(str(v.get("verified_at", ""))[:19].replace("T", " "))
+            ts_l.setObjectName("MetaText")
+            top.addWidget(ts_l)
+            cl.addLayout(top)
 
-        artifacts = list(bundle.get("artifacts") or [])
-        self._art_list.clear()
-        for a in artifacts:
-            self._art_list.addItem(
-                QListWidgetItem(
-                    f"[{str(a.get('created_at', ''))[:19]}] {a.get('artifact_type')} @ {a.get('stage')}: "
-                    f"{a.get('file_path')} ({a.get('note')})"
+            axes_host = QWidget()
+            axes_host.setObjectName("HistoryTransparentHost")
+            axes_flow = FlowLayout(axes_host, margin=0, h_spacing=5, v_spacing=5)
+            for axis_label, field in [
+                ("Upload", "file_upload_verified"),
+                ("Record", "video_record_verified"),
+                ("Metadata", "metadata_verified"),
+                ("Thumbnail", "thumbnail_verified"),
+                ("Visibility", "visibility_verified"),
+                ("Schedule", "schedule_verified"),
+            ]:
+                passed = bool(v.get(field, False))
+                axes_flow.addWidget(
+                    StatusBadge(
+                        f"{axis_label}: {'✓' if passed else '✕'}",
+                        "verified" if passed else "verification_failed",
+                    )
                 )
-            )
-        self._detail_tabs.setTabText(5, tr(f"Artifacts ({len(artifacts)})"))
+            cl.addWidget(axes_host)
+            self._add_card_item(self._ver_list, card)
+        self._tab_btns[4].setText(f"{tr('Verification')} ({len(verifications)})")
+
+        # Artifacts cards (double-click or button opens ScreenshotViewerDialog)
+        self._current_artifacts = list(bundle.get("artifacts") or [])
+        self._art_list.clear()
+        for a in self._current_artifacts:
+            card = QFrame()
+            card.setObjectName("HistoryMiniCard")
+            cl = QVBoxLayout(card)
+            cl.setContentsMargins(10, 8, 10, 8)
+            cl.setSpacing(4)
+            top = QHBoxLayout()
+            top.setSpacing(6)
+            top.addWidget(StatusBadge(str(a.get("artifact_type") or "artifact").upper(), "uploading"))
+            top.addWidget(QLabel(str(a.get("stage") or "")))
+            top.addStretch(1)
+            ts_l = QLabel(str(a.get("created_at", ""))[:19].replace("T", " "))
+            ts_l.setObjectName("MetaText")
+            top.addWidget(ts_l)
+            cl.addLayout(top)
+            fp = str(a.get("file_path") or "")
+            fp_lbl = TemplateElidedLabel(Path(fp).name if fp else "—")
+            fp_lbl.setObjectName("HistoryKvValue")
+            fp_lbl.setToolTip(fp)
+            cl.addWidget(fp_lbl)
+            note = str(a.get("note") or "").strip()
+            if note:
+                nl = QLabel(note)
+                nl.setObjectName("MetaText")
+                nl.setWordWrap(True)
+                cl.addWidget(nl)
+            self._add_card_item(self._art_list, card)
+        self._tab_btns[5].setText(f"{tr('Artifacts')} ({len(self._current_artifacts)})")
+        self._preview_art_btn.setEnabled(bool(self._current_artifacts))
+
+    def _on_artifact_double_clicked(self, _item: QListWidgetItem) -> None:
+        self._open_artifact_viewer(max(0, self._art_list.currentRow()))
+
+    def _open_artifact_viewer(self, initial_row: int = 0) -> None:
+        if not self._current_artifacts:
+            self._notify(tr("No diagnostic artifacts captured for this record."), True)
+            return
+        dlg = ScreenshotViewerDialog(self._current_artifacts, parent=self, initial_row=initial_row)
+        dlg.exec()

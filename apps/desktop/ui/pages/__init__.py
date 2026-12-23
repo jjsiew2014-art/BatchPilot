@@ -7,7 +7,6 @@ from .quick_upload import QuickUploadPage
 from .scheduler import SchedulerPage
 from .settings import SettingsPage
 from .upload_queue import UploadQueuePage
-from .video_library import VideoLibraryPage
 
 __all__ = [
     "ChannelsPage",
@@ -19,5 +18,4 @@ __all__ = [
     "SchedulerPage",
     "SettingsPage",
     "UploadQueuePage",
-    "VideoLibraryPage",
 ]

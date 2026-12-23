@@ -308,7 +308,7 @@ class VideoPreviewPlayer(QFrame):
         want_play = bool(autoplay and os.environ.get("QT_QPA_PLATFORM", "").lower() != "offscreen")
         target_path = self._current_path
         # Defer FFmpeg/WMF source open to next event-loop tick so selection & inspector repaint stay 0ms responsive
-        QTimer.singleShot(0, lambda g=gen, p=target_path, ap=want_play: self._apply_deferred_source(g, p, ap))
+        QTimer.singleShot(0, self, lambda g=gen, p=target_path, ap=want_play: self._apply_deferred_source(g, p, ap))
 
     def _apply_deferred_source(self, gen: int, file_path: str, autoplay: bool) -> None:
         if self._player is None or gen != self._load_gen or file_path != self._current_path:

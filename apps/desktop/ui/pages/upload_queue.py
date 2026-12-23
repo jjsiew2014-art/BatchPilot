@@ -1,17 +1,17 @@
-"""Upload Queue page styled in V3 Master-Detail design with merged Recovery & Diagnostic tools."""
+"""Upload Queue page — Premium Dark/Light Master-Detail layout aligned with Batch Upload & Channel Management."""
 
 from __future__ import annotations
 
 from pathlib import Path
 from typing import Any
 
-from PySide6.QtCore import Qt
-from PySide6.QtGui import QPixmap
+from PySide6.QtCore import Qt, QThreadPool
+from PySide6.QtGui import QColor, QImage, QPixmap
 from PySide6.QtWidgets import (
+    QApplication,
     QCheckBox,
     QComboBox,
     QDialog,
-    QDialogButtonBox,
     QFormLayout,
     QFrame,
     QGridLayout,
@@ -20,9 +20,7 @@ from PySide6.QtWidgets import (
     QInputDialog,
     QLabel,
     QLineEdit,
-    QListWidget,
     QMessageBox,
-    QProgressBar,
     QPushButton,
     QScrollArea,
     QSizePolicy,
@@ -36,15 +34,28 @@ from PySide6.QtWidgets import (
 from services.core_client import CoreClient
 from services.worker_manager import WorkerManager
 from ui.components import StatusBadge
-from ui.i18n import tr
+from ui.components.channel_widgets import (
+    ChannelKpiCard,
+    DangerConfirmDialog,
+    render_channel_avatar_pixmap,
+)
+from ui.components.quick_upload_controls import (
+    _ScheduleThumbBatchRunnable,
+    compute_video_frame_cache_key,
+    make_video_thumb_placeholder_pixmap,
+)
 from ui.components.quick_upload_widgets import (
     OverrideBadge,
-    make_divider,
+    PublishProgressPillBar,
     make_icon,
     make_page_title_icon,
+    make_rounded_pixmap,
     make_vdivider,
 )
-from ui.dialogs import CreateTaskDialog, CreateUploadTaskV4Dialog
+from ui.components.diagnostic_dialogs import ScreenshotViewerDialog
+from ui.components.template_widgets import TemplateElidedLabel
+from ui.i18n import tr
+from ui.styles.theme_manager import is_light_theme
 from ytbs_workers.scheduling import detect_system_iana_timezone, format_utc_in_timezone
 from ytbs_workers.upload import MockUploadMode
 
@@ -60,31 +71,108 @@ def _format_task_schedule(t: dict[str, Any]) -> str:
         return raw
 
 
+def _short_verification_label(ver: str) -> tuple[str, str]:
+    key = (ver or "not_verified").strip().lower()
+    if key == "verified":
+        return ("Verified", "verified")
+    if key == "partially_verified":
+        return ("Partial", "partially_verified")
+    if key == "verification_failed":
+        return ("Verify Failed", "verification_failed")
+    return ("Not Verified", "not_verified")
+
+
+def _short_stage_label(stage: str) -> str:
+    key = (stage or "queued").strip().lower()
+    if key == "requires_attention":
+        return "Attention"
+    if key == "awaiting_confirmation":
+        return "Confirm"
+    if key == "visibility_configuring":
+        return "Visibility"
+    if key == "browser_starting":
+        return "Starting"
+    if key == "thumbnail_saving":
+        return "Thumbnail"
+    if key == "details_saving":
+        return "Details"
+    return key.replace("_", " ").title()
+
+
 class _ResolveManualDialog(QDialog):
+    """Premium Dark/Light dialog for manual YouTube upload resolution."""
+
     def __init__(self, task: dict[str, Any], parent=None) -> None:
         super().__init__(parent)
-        self.setWindowTitle(f"Resolve Upload Manually — {task.get('video_filename', '')}")
-        self.resize(520, 300)
-        lay = QVBoxLayout(self)
-        form = QFormLayout()
+        self.setObjectName("ResolveManualDialog")
+        self.setWindowTitle(tr(f"Resolve Upload Manually — {task.get('video_filename', '')}"))
+        self.setMinimumWidth(520)
+
+        root = QVBoxLayout(self)
+        root.setContentsMargins(20, 18, 20, 18)
+        root.setSpacing(14)
+
+        # Header
+        hdr = QHBoxLayout()
+        hdr.setSpacing(10)
+        ic = QLabel()
+        ic.setFixedSize(36, 36)
+        ic.setAlignment(Qt.AlignmentFlag.AlignCenter)
+        ic.setStyleSheet(
+            "background-color: #22264B; border: 1px solid #4950A8; border-radius: 18px;"
+            if not is_light_theme()
+            else "background-color: #EEF2FF; border: 1px solid #A5B4FC; border-radius: 18px;"
+        )
+        ic.setPixmap(make_icon("rename", "#818CF8" if not is_light_theme() else "#4F46E5", 17).pixmap(17, 17))
+        tcol = QVBoxLayout()
+        tcol.setSpacing(2)
+        ttl = QLabel(tr("Resolve Upload Manually"))
+        ttl.setObjectName("DialogTitle")
+        sub = QLabel(str(task.get("title") or task.get("video_filename") or ""))
+        sub.setObjectName("MetaText")
+        sub.setWordWrap(True)
+        tcol.addWidget(ttl)
+        tcol.addWidget(sub)
+        hdr.addWidget(ic, 0, Qt.AlignmentFlag.AlignTop)
+        hdr.addLayout(tcol, 1)
+        root.addLayout(hdr)
+
+        # Form card
+        card = QFrame()
+        card.setObjectName("SubtleGroup")
+        form = QFormLayout(card)
+        form.setContentsMargins(14, 14, 14, 14)
+        form.setSpacing(10)
 
         self.vid_edit = QLineEdit(str(task.get("youtube_video_id") or ""))
-        self.vid_edit.setPlaceholderText("Optional confirmed YouTube Video ID (leave blank to re-queue after remote check)")
+        self.vid_edit.setPlaceholderText(
+            tr("Optional confirmed YouTube Video ID (leave blank to re-queue after remote check)")
+        )
         self.url_edit = QLineEdit(str(task.get("youtube_video_url") or ""))
-        self.url_edit.setPlaceholderText("Optional YouTube URL")
-        self.remote_cb = QCheckBox("I inspected YouTube Studio and confirmed this action will not create a duplicate.")
+        self.url_edit.setPlaceholderText(tr("Optional YouTube URL"))
         self.note_edit = QLineEdit("Operator verified remote Studio status manually")
+        self.remote_cb = QCheckBox(
+            tr("I inspected YouTube Studio and confirmed this action will not create a duplicate.")
+        )
 
-        form.addRow("YouTube Video ID:", self.vid_edit)
-        form.addRow("YouTube Video URL:", self.url_edit)
-        form.addRow("Remote Check:", self.remote_cb)
-        form.addRow("Operator Note:", self.note_edit)
-        lay.addLayout(form)
+        form.addRow(tr("YouTube Video ID"), self.vid_edit)
+        form.addRow(tr("YouTube Video URL"), self.url_edit)
+        form.addRow(tr("Operator Note"), self.note_edit)
+        form.addRow("", self.remote_cb)
+        root.addWidget(card)
 
-        btns = QDialogButtonBox(QDialogButtonBox.StandardButton.Ok | QDialogButtonBox.StandardButton.Cancel)
-        btns.accepted.connect(self.accept)
-        btns.rejected.connect(self.reject)
-        lay.addWidget(btns)
+        btns = QHBoxLayout()
+        btns.setSpacing(8)
+        btns.addStretch(1)
+        cancel_btn = QPushButton(tr("Cancel"))
+        cancel_btn.setObjectName("SecondaryButton")
+        cancel_btn.clicked.connect(self.reject)
+        ok_btn = QPushButton(tr("Apply Resolution"))
+        ok_btn.setObjectName("PrimaryButton")
+        ok_btn.clicked.connect(self.accept)
+        btns.addWidget(cancel_btn)
+        btns.addWidget(ok_btn)
+        root.addLayout(btns)
 
     def payload(self) -> dict[str, Any]:
         vid = self.vid_edit.text().strip() or None
@@ -97,40 +185,10 @@ class _ResolveManualDialog(QDialog):
         }
 
 
-class _ScreenshotViewerDialog(QDialog):
-    def __init__(self, artifacts: list[dict[str, Any]], parent=None) -> None:
-        super().__init__(parent)
-        self.setWindowTitle("Diagnostic Screenshots & Artifacts")
-        self.resize(840, 560)
-        lay = QVBoxLayout(self)
-        self._list = QListWidget()
-        self._preview = QLabel("Select an artifact above to view screenshot.")
-        self._preview.setAlignment(Qt.AlignmentFlag.AlignCenter)
-        self._preview.setMinimumHeight(320)
-        lay.addWidget(self._list, 1)
-        lay.addWidget(self._preview, 2)
-        self._artifacts = artifacts
-        for a in artifacts:
-            self._list.addItem(
-                f"[{str(a.get('created_at', ''))[:19]}] {a.get('artifact_type')} @ {a.get('stage')}: {a.get('file_path')}"
-            )
-        self._list.currentRowChanged.connect(self._show_idx)
-        if artifacts:
-            self._list.setCurrentRow(0)
-
-    def _show_idx(self, row: int) -> None:
-        if not (0 <= row < len(self._artifacts)):
-            return
-        fp = Path(str(self._artifacts[row].get("file_path") or ""))
-        if fp.is_file() and fp.suffix.lower() in (".png", ".jpg", ".jpeg", ".webp"):
-            pix = QPixmap(str(fp))
-            if not pix.isNull():
-                self._preview.setPixmap(pix.scaled(780, 340, Qt.AspectRatioMode.KeepAspectRatio))
-                return
-        self._preview.setText(f"Artifact path: {fp}\nNote: {self._artifacts[row].get('note', '')}")
-
-
 class UploadQueuePage(QWidget):
+    _THUMB_CACHE: dict[str, QPixmap] = {}
+    _VIDEO_FRAME_CACHE: dict[str, QPixmap] = {}
+
     def __init__(
         self, core: CoreClient, workers: WorkerManager, notify_fn, parent=None
     ) -> None:
@@ -142,16 +200,21 @@ class UploadQueuePage(QWidget):
         self._tasks: list[dict[str, Any]] = []
         self._filtered_tasks: list[dict[str, Any]] = []
         self._channels_by_id: dict[str, dict[str, Any]] = {}
+        self._channel_avatars: dict[str, str] = {}
         self._selected_task_id: str | None = None
         self._current_artifacts: list[dict[str, Any]] = []
         self._last_diagnostic_text: str = ""
+        self._recovery_expanded: bool = False
+        self._uq_thumb_gen: int = 0
+        self._uq_thumb_labels_by_key: dict[tuple[str, str], list[QLabel]] = {}
+        self._active_thumb_runnables: set[_ScheduleThumbBatchRunnable] = set()
 
         root = QVBoxLayout(self)
         root.setContentsMargins(0, 0, 0, 0)
         root.setSpacing(0)
 
         # ------------------------------------------------------------------
-        # 1. Unified V3 Header Bar
+        # 1. Unified Header Bar (button order strictly preserved for tests)
         # ------------------------------------------------------------------
         header_bar = QFrame()
         header_bar.setObjectName("UQHeaderBar")
@@ -164,83 +227,151 @@ class UploadQueuePage(QWidget):
         title_row = QHBoxLayout()
         title_row.setSpacing(10)
 
-        title = QLabel("Upload Queue")
-        title.setObjectName("PageTitle")
-        self._count_badge = QLabel("0 tasks")
+        self.title_label = QLabel(tr("Upload Queue"))
+        self.title_label.setObjectName("PageTitle")
+        self._count_badge = QLabel(tr("0 tasks"))
         self._count_badge.setObjectName("ChipBadge")
         title_row.addWidget(make_page_title_icon("nav_queue"), 0, Qt.AlignmentFlag.AlignVCenter)
-        title_row.addWidget(title)
+        title_row.addWidget(self.title_label)
         title_row.addWidget(self._count_badge, 0, Qt.AlignmentFlag.AlignVCenter)
         title_row.addStretch(1)
 
-        sub = QLabel(
-            "Pending and active uploads waiting to run or needing attention · Completed uploads move to Upload History"
+        self._subtitle_label = QLabel(
+            tr("Pending and active uploads waiting to run or needing attention · Completed uploads move to Upload History")
         )
-        sub.setObjectName("PageSubtitle")
+        self._subtitle_label.setObjectName("PageSubtitle")
         title_box.addLayout(title_row)
-        title_box.addWidget(sub)
+        title_box.addWidget(self._subtitle_label)
         header.addLayout(title_box, 1)
 
         hdr_actions = QHBoxLayout()
         hdr_actions.setSpacing(8)
 
-        self._hdr_remove_selected_btn = QPushButton("Remove Selected")
+        self._hdr_remove_selected_btn = QPushButton(tr("Remove Selected"))
         self._hdr_remove_selected_btn.setObjectName("SecondaryButton")
-        self._hdr_remove_selected_btn.setIcon(make_icon("trash", "#F87171", 14))
-        self._hdr_remove_selected_btn.setToolTip("Remove selected upload task(s) from the queue")
+        self._hdr_remove_selected_btn.setFixedHeight(34)
+        self._hdr_remove_selected_btn.setToolTip(tr("Remove selected upload task(s) from the queue"))
         self._hdr_remove_selected_btn.setEnabled(False)
         self._hdr_remove_selected_btn.clicked.connect(self._remove_selected)
 
-        dispatch_btn = QPushButton("Dispatch Due")
-        dispatch_btn.setObjectName("SecondaryButton")
-        dispatch_btn.setIcon(make_icon("calendar", "#CBD5E1", 14))
-        dispatch_btn.clicked.connect(self._dispatch_due_scheduled)
+        self._dispatch_btn = QPushButton(tr("Dispatch Due"))
+        self._dispatch_btn.setObjectName("SecondaryButton")
+        self._dispatch_btn.setFixedHeight(34)
+        self._dispatch_btn.clicked.connect(self._dispatch_due_scheduled)
 
-        add_sim_btn = QPushButton("Simulated Task")
-        add_sim_btn.setObjectName("SecondaryButton")
-        add_sim_btn.setIcon(make_icon("queue", "#CBD5E1", 14))
-        add_sim_btn.clicked.connect(self._create_task)
+        self._refresh_btn = QPushButton(tr("Refresh"))
+        self._refresh_btn.setObjectName("SecondaryButton")
+        self._refresh_btn.setFixedHeight(34)
+        self._refresh_btn.clicked.connect(self.refresh)
 
-        refresh_btn = QPushButton("Refresh")
-        refresh_btn.setObjectName("SecondaryButton")
-        refresh_btn.setIcon(make_icon("refresh", "#CBD5E1", 14))
-        refresh_btn.clicked.connect(self.refresh)
-
-        add_real_btn = QPushButton("Create Upload Task")
-        add_real_btn.setObjectName("PrimaryButton")
-        add_real_btn.setIcon(make_icon("plus", "#FFFFFF", 14))
-        add_real_btn.clicked.connect(self._create_real_task)
-
-        self._hdr_upload_selected_btn = QPushButton("Upload Selected")
+        self._hdr_upload_selected_btn = QPushButton(tr("Upload Selected"))
         self._hdr_upload_selected_btn.setObjectName("PrimaryButton")
-        self._hdr_upload_selected_btn.setIcon(make_icon("upload", "#FFFFFF", 14))
-        self._hdr_upload_selected_btn.setToolTip("Batch upload selected task(s) belonging to the same channel")
+        self._hdr_upload_selected_btn.setFixedHeight(34)
+        self._hdr_upload_selected_btn.setToolTip(tr("Batch upload selected task(s) belonging to the same channel"))
         self._hdr_upload_selected_btn.setEnabled(False)
         self._hdr_upload_selected_btn.clicked.connect(self._upload_selected_tasks)
 
         hdr_actions.addWidget(self._hdr_remove_selected_btn)
-        hdr_actions.addWidget(dispatch_btn)
-        hdr_actions.addWidget(add_sim_btn)
-        hdr_actions.addWidget(refresh_btn)
+        hdr_actions.addWidget(self._dispatch_btn)
+        hdr_actions.addWidget(self._refresh_btn)
         hdr_actions.addWidget(make_vdivider())
-        hdr_actions.addWidget(add_real_btn)
         hdr_actions.addWidget(self._hdr_upload_selected_btn)
         header.addLayout(hdr_actions)
         root.addWidget(header_bar)
 
         # ------------------------------------------------------------------
-        # 2. Compact Filter & Fleet Status Strip
+        # 2. Body: 4 Compact Clickable KPI Cards + Master-Detail Bento Cards
         # ------------------------------------------------------------------
-        filter_bar = QFrame()
-        filter_bar.setObjectName("UQFilterBar")
-        f_lay = QHBoxLayout(filter_bar)
-        f_lay.setContentsMargins(20, 10, 20, 10)
-        f_lay.setSpacing(8)
+        body = QVBoxLayout()
+        body.setContentsMargins(16, 12, 16, 14)
+        body.setSpacing(12)
 
+        kpi_row = QHBoxLayout()
+        kpi_row.setContentsMargins(0, 0, 0, 0)
+        kpi_row.setSpacing(12)
+
+        self._kpi_total = ChannelKpiCard(
+            "pending_active",
+            "nav_queue",
+            "Total Tasks",
+            "0",
+            tone="primary",
+            tooltip="Show pending and active tasks",
+        )
+        self._kpi_queued = ChannelKpiCard(
+            "queued",
+            "clock_filled",
+            "Queued",
+            "0",
+            tone="connected",
+            tooltip="Filter queued tasks",
+        )
+        self._kpi_active = ChannelKpiCard(
+            "active",
+            "upload",
+            "Active",
+            "0",
+            tone="info",
+            tooltip="Filter currently uploading or processing tasks",
+        )
+        self._kpi_attention = ChannelKpiCard(
+            "requires_attention",
+            "alert_circle_filled",
+            "Attention / Failed",
+            "0",
+            tone="warning",
+            tooltip="Filter tasks requiring attention or failed",
+        )
+        self._kpi_cards = (self._kpi_total, self._kpi_queued, self._kpi_active, self._kpi_attention)
+        for card in self._kpi_cards:
+            card.clicked.connect(self._on_kpi_clicked)
+            kpi_row.addWidget(card, 1)
+        body.addLayout(kpi_row)
+
+        # Keep legacy summary badges silently updated for backward attribute parity
+        self._sum_queued_badge = OverrideBadge("0 Queued", "inherited")
+        self._sum_active_badge = OverrideBadge("0 Active", "inherited")
+        self._sum_attention_badge = OverrideBadge("0 Attention", "inherited")
+
+        splitter = QSplitter(Qt.Orientation.Horizontal)
+        splitter.setObjectName("UQMainSplitter")
+        splitter.setChildrenCollapsible(False)
+
+        # --- Left Pane: Queue Tasks Card (~74%) ---
+        table_card = QFrame()
+        table_card.setObjectName("UQCard")
+        table_card.setMinimumWidth(520)
+        tl = QVBoxLayout(table_card)
+        tl.setContentsMargins(16, 14, 16, 14)
+        tl.setSpacing(10)
+
+        t_hdr = QHBoxLayout()
+        t_hdr.setSpacing(8)
+        t_title = QLabel(tr("Queue Tasks"))
+        t_title.setObjectName("SectionTitle")
+        self._table_count_badge = QLabel("0")
+        self._table_count_badge.setObjectName("ChipBadge")
+        self.resource_lbl = QLabel(
+            tr("Active Uploads 0/1 · Max Browsers 2 · 2FA/CAPTCHA pauses manually")
+        )
+        self.resource_lbl.setObjectName("MetaText")
+        t_hdr.addWidget(t_title)
+        t_hdr.addWidget(self._table_count_badge, 0, Qt.AlignmentFlag.AlignVCenter)
+        t_hdr.addStretch(1)
+        t_hdr.addWidget(self.resource_lbl)
+        tl.addLayout(t_hdr)
+
+        # Inline Search + State Filter Toolbar
+        flt_row = QHBoxLayout()
+        flt_row.setSpacing(8)
         self._search_edit = QLineEdit()
-        self._search_edit.setPlaceholderText("Search video, channel, or YouTube ID...")
+        self._search_edit.setPlaceholderText(tr("Search video, channel, or YouTube ID..."))
         self._search_edit.setClearButtonEnabled(True)
-        self._search_edit.setMaximumWidth(320)
+        self._search_edit.setMaximumWidth(340)
+        self._search_action = self._search_edit.addAction(
+            make_icon("search", "#64748B" if is_light_theme() else "#8B95A5", 13),
+            QLineEdit.ActionPosition.LeadingPosition,
+        )
         self._search_edit.textChanged.connect(lambda _t: self._apply_filter_and_render(preserve_selection=True))
 
         self._state_filter = QComboBox()
@@ -255,77 +386,36 @@ class UploadQueuePage(QWidget):
             ("Cancelled", "cancelled"),
             ("All Stages", "all"),
         ]:
-            self._state_filter.addItem(label, val)
+            self._state_filter.addItem(tr(label), val)
         self._state_filter.setMinimumWidth(175)
         self._state_filter.currentIndexChanged.connect(lambda _i: self.refresh())
 
-        self._clear_filters_btn = QPushButton("Clear")
+        self._clear_filters_btn = QPushButton(tr("Clear"))
         self._clear_filters_btn.setObjectName("GhostButton")
         self._clear_filters_btn.setVisible(False)
         self._clear_filters_btn.clicked.connect(self._reset_filters)
 
-        self._sum_queued_badge = OverrideBadge("0 Queued", "inherited")
-        self._sum_active_badge = OverrideBadge("0 Active", "inherited")
-        self._sum_attention_badge = OverrideBadge("0 Attention", "inherited")
+        flt_row.addWidget(self._search_edit, 2)
+        flt_row.addWidget(self._state_filter)
+        flt_row.addWidget(self._clear_filters_btn)
+        flt_row.addStretch(1)
+        tl.addLayout(flt_row)
 
-        f_lay.addWidget(self._search_edit, 2)
-        f_lay.addWidget(self._state_filter)
-        f_lay.addWidget(self._clear_filters_btn)
-        f_lay.addStretch(1)
-        f_lay.addWidget(self._sum_queued_badge)
-        f_lay.addWidget(self._sum_active_badge)
-        f_lay.addWidget(self._sum_attention_badge)
-        root.addWidget(filter_bar)
-
-        # ------------------------------------------------------------------
-        # 3. Horizontal Master-Detail Workspace
-        # ------------------------------------------------------------------
-        body = QVBoxLayout()
-        body.setContentsMargins(16, 12, 16, 14)
-        body.setSpacing(0)
-
-        splitter = QSplitter(Qt.Orientation.Horizontal)
-        splitter.setObjectName("UQMainSplitter")
-        splitter.setChildrenCollapsible(False)
-
-        table_card = QFrame()
-        table_card.setObjectName("UQCard")
-        table_card.setMinimumWidth(460)
-        tl = QVBoxLayout(table_card)
-        tl.setContentsMargins(14, 12, 14, 12)
-        tl.setSpacing(8)
-
-        t_hdr = QHBoxLayout()
-        t_hdr.setSpacing(8)
-        t_title = QLabel("Queue Tasks")
-        t_title.setObjectName("SectionTitle")
-        self._table_count_badge = QLabel("0")
-        self._table_count_badge.setObjectName("ChipBadge")
-        self.resource_lbl = QLabel(
-            "Active Uploads 0/1 · Max Browsers 2 · 2FA/CAPTCHA pauses manually"
-        )
-        self.resource_lbl.setObjectName("MetaText")
-        t_hdr.addWidget(t_title)
-        t_hdr.addWidget(self._table_count_badge, 0, Qt.AlignmentFlag.AlignVCenter)
-        t_hdr.addStretch(1)
-        t_hdr.addWidget(self.resource_lbl)
-        tl.addLayout(t_hdr)
-
-        # Strictly preserve cols 0..9 contract (col 7 = YouTube ID)
+        # Strictly preserve cols 0..9 contract, Stretch on cols 1 & 9, stretchLastSection=True
         self._table = QTableWidget(0, 10)
         self._table.setObjectName("UQTable")
         self._table.setHorizontalHeaderLabels(
             [
-                "Mode",
-                "Video",
-                "Channel",
-                "Visibility",
-                "Stage",
-                "Progress",
-                "Verification",
-                "YouTube ID",
-                "Retries",
-                "Scheduled / Error",
+                tr("Mode"),
+                tr("Video"),
+                tr("Channel"),
+                tr("Visibility"),
+                tr("Stage"),
+                tr("Progress"),
+                tr("Verification"),
+                tr("YouTube ID"),
+                tr("Retries"),
+                tr("Schedule / Error"),
             ]
         )
         self._table.setSelectionBehavior(QTableWidget.SelectionBehavior.SelectRows)
@@ -333,36 +423,43 @@ class UploadQueuePage(QWidget):
         self._table.setEditTriggers(QTableWidget.EditTrigger.NoEditTriggers)
         self._table.setAlternatingRowColors(True)
         self._table.setShowGrid(False)
+        self._table.setFocusPolicy(Qt.FocusPolicy.NoFocus)
+        self._table.setHorizontalScrollMode(QTableWidget.ScrollMode.ScrollPerPixel)
         self._table.verticalHeader().setVisible(False)
-        self._table.verticalHeader().setDefaultSectionSize(44)
+        self._table.verticalHeader().setDefaultSectionSize(60)
 
         hh = self._table.horizontalHeader()
         hh.setStretchLastSection(True)
-        hh.setMinimumSectionSize(56)
+        hh.setMinimumSectionSize(48)
+        hh.setDefaultAlignment(Qt.AlignmentFlag.AlignLeft | Qt.AlignmentFlag.AlignVCenter)
         col_widths = {
-            0: 92,
-            2: 130,
-            3: 82,
-            4: 136,
-            5: 104,
-            6: 132,
-            7: 112,
-            8: 62,
+            0: 68,
+            2: 114,
+            3: 88,
+            4: 92,
+            5: 90,
+            6: 100,
+            7: 84,
+            8: 46,
         }
         for col, width in col_widths.items():
             hh.setSectionResizeMode(col, QHeaderView.ResizeMode.Interactive)
             self._table.setColumnWidth(col, width)
         hh.setSectionResizeMode(1, QHeaderView.ResizeMode.Stretch)
         hh.setSectionResizeMode(9, QHeaderView.ResizeMode.Stretch)
+        for centered_col in (0, 4, 6, 8):
+            hi = self._table.horizontalHeaderItem(centered_col)
+            if hi is not None:
+                hi.setTextAlignment(Qt.AlignmentFlag.AlignCenter)
 
         self._table.itemSelectionChanged.connect(self._update_inspector)
         tl.addWidget(self._table, 1)
         splitter.addWidget(table_card)
 
-        # Right Pane: Contextual Task Inspector & Merged Recovery Controls
+        # --- Right Pane: Single-Page Inspector with Collapsible Recovery & Diagnostics (~26%) ---
         insp_card = QFrame()
         insp_card.setObjectName("UQCard")
-        insp_card.setMinimumWidth(340)
+        insp_card.setMinimumWidth(320)
         insp_outer = QVBoxLayout(insp_card)
         insp_outer.setContentsMargins(0, 0, 0, 0)
         insp_outer.setSpacing(0)
@@ -375,14 +472,43 @@ class UploadQueuePage(QWidget):
         insp_host = QWidget()
         insp_host.setObjectName("UQScrollHost")
         il = QVBoxLayout(insp_host)
-        il.setContentsMargins(14, 12, 14, 12)
-        il.setSpacing(10)
+        il.setContentsMargins(16, 14, 16, 14)
+        il.setSpacing(12)
 
-        self._insp_title_lbl = QLabel("Select an upload task")
+        # Hero Card: Thumbnail + Title + Channel Avatar + Semantic Pills
+        hero_row = QHBoxLayout()
+        hero_row.setSpacing(10)
+        self._insp_thumb = QLabel()
+        self._insp_thumb.setFixedSize(96, 54)
+        self._insp_thumb.setAlignment(Qt.AlignmentFlag.AlignCenter)
+        self._insp_thumb.setStyleSheet("background: transparent; border: none;")
+        self._insp_thumb.setPixmap(make_video_thumb_placeholder_pixmap(96, 54))
+        hero_row.addWidget(self._insp_thumb, 0, Qt.AlignmentFlag.AlignTop)
+
+        hero_txt = QVBoxLayout()
+        hero_txt.setSpacing(4)
+        self._insp_title_lbl = QLabel(tr("Select an upload task"))
         self._insp_title_lbl.setObjectName("SectionTitle")
         self._insp_title_lbl.setWordWrap(True)
         self._insp_title_lbl.setSizePolicy(QSizePolicy.Policy.Ignored, QSizePolicy.Policy.Preferred)
-        il.addWidget(self._insp_title_lbl)
+        hero_txt.addWidget(self._insp_title_lbl)
+
+        self._insp_channel_row = QWidget()
+        self._insp_channel_row.setObjectName("TransparentHost")
+        cr_lay = QHBoxLayout(self._insp_channel_row)
+        cr_lay.setContentsMargins(0, 0, 0, 0)
+        cr_lay.setSpacing(6)
+        self._insp_ch_avatar = QLabel()
+        self._insp_ch_avatar.setFixedSize(18, 18)
+        self._insp_ch_avatar.setStyleSheet("background: transparent; border: none;")
+        self._insp_ch_name = TemplateElidedLabel("—")
+        self._insp_ch_name.setObjectName("MetaText")
+        cr_lay.addWidget(self._insp_ch_avatar)
+        cr_lay.addWidget(self._insp_ch_name, 1)
+        self._insp_channel_row.setVisible(False)
+        hero_txt.addWidget(self._insp_channel_row)
+        hero_row.addLayout(hero_txt, 1)
+        il.addLayout(hero_row)
 
         badges_row = QHBoxLayout()
         badges_row.setSpacing(6)
@@ -397,102 +523,168 @@ class UploadQueuePage(QWidget):
         badges_row.addStretch(1)
         il.addLayout(badges_row)
 
+        # Progress + Structured KV Details Card
         det_group = QFrame()
         det_group.setObjectName("SubtleGroup")
         dl = QVBoxLayout(det_group)
-        dl.setContentsMargins(12, 10, 12, 10)
+        dl.setContentsMargins(12, 11, 12, 11)
         dl.setSpacing(8)
 
         pr_hdr = QHBoxLayout()
-        pr_lbl = QLabel("Upload Progress")
+        pr_lbl = QLabel(tr("Upload Progress"))
         pr_lbl.setObjectName("MetaText")
         self._insp_pct_lbl = QLabel("0%")
-        self._insp_pct_lbl.setObjectName("MetaText")
+        self._insp_pct_lbl.setObjectName("FieldLabel")
         pr_hdr.addWidget(pr_lbl)
         pr_hdr.addStretch(1)
         pr_hdr.addWidget(self._insp_pct_lbl)
         dl.addLayout(pr_hdr)
 
-        self._insp_pbar = QProgressBar()
-        self._insp_pbar.setObjectName("UQProgressBar")
-        self._insp_pbar.setTextVisible(False)
-        self._insp_pbar.setRange(0, 100)
-        self._insp_pbar.setValue(0)
+        self._insp_pbar = PublishProgressPillBar(7)
+        self._insp_pbar.set_progress(0, "pending")
         dl.addWidget(self._insp_pbar)
 
+        kv = QGridLayout()
+        kv.setContentsMargins(0, 4, 0, 0)
+        kv.setHorizontalSpacing(10)
+        kv.setVerticalSpacing(6)
+
+        def _make_kv_val() -> QLabel:
+            lbl = QLabel("—")
+            lbl.setObjectName("UQKvValue")
+            lbl.setTextInteractionFlags(Qt.TextInteractionFlag.TextSelectableByMouse)
+            lbl.setWordWrap(True)
+            lbl.setSizePolicy(QSizePolicy.Policy.Ignored, QSizePolicy.Policy.Preferred)
+            return lbl
+
+        def _make_kv_key(txt: str) -> QLabel:
+            lbl = QLabel(tr(txt))
+            lbl.setObjectName("MetaText")
+            return lbl
+
+        self._kv_vis = _make_kv_val()
+        self._kv_retries = _make_kv_val()
+        self._kv_yt_id = _make_kv_val()
+        self._kv_sched = _make_kv_val()
+
+        kv.addWidget(_make_kv_key("Visibility"), 0, 0)
+        kv.addWidget(self._kv_vis, 0, 1)
+        kv.addWidget(_make_kv_key("Retries"), 1, 0)
+        kv.addWidget(self._kv_retries, 1, 1)
+        kv.addWidget(_make_kv_key("YouTube ID"), 2, 0)
+        yt_row = QHBoxLayout()
+        yt_row.setContentsMargins(0, 0, 0, 0)
+        yt_row.setSpacing(4)
+        yt_row.addWidget(self._kv_yt_id, 1)
+        self._copy_yt_id_btn = QPushButton()
+        self._copy_yt_id_btn.setObjectName("GhostButton")
+        self._copy_yt_id_btn.setFixedSize(22, 22)
+        self._copy_yt_id_btn.setToolTip(tr("Copy YouTube ID"))
+        self._copy_yt_id_btn.clicked.connect(self._copy_selected_yt_id)
+        self._copy_yt_id_btn.setVisible(False)
+        yt_row.addWidget(self._copy_yt_id_btn)
+        kv.addLayout(yt_row, 2, 1)
+        kv.addWidget(_make_kv_key("Schedule"), 3, 0)
+        kv.addWidget(self._kv_sched, 3, 1)
+        kv.setColumnStretch(1, 1)
+        dl.addLayout(kv)
+
+        # Compatibility summary label (hidden visual replacement, still updated for diagnostics)
         self._insp_meta_lbl = QLabel(
-            "Select a task from the queue table to start Playwright upload, confirm publication, or inspect recovery."
+            tr("Select a task from the queue table to start Playwright upload, confirm publication, or inspect recovery.")
         )
         self._insp_meta_lbl.setWordWrap(True)
-        self._insp_meta_lbl.setSizePolicy(QSizePolicy.Policy.Ignored, QSizePolicy.Policy.Preferred)
-        self._insp_meta_lbl.setTextInteractionFlags(Qt.TextInteractionFlag.TextSelectableByMouse)
-        self._insp_meta_lbl.setStyleSheet("font-size: 12px; color: #CBD5E1; line-height: 1.4;")
+        self._insp_meta_lbl.setObjectName("MetaText")
         dl.addWidget(self._insp_meta_lbl)
+
+        self._insp_error_box = QFrame()
+        self._insp_error_box.setObjectName("UQErrorStrip")
+        self._insp_error_box.setVisible(False)
+        ebl = QVBoxLayout(self._insp_error_box)
+        ebl.setContentsMargins(10, 7, 10, 7)
+        self._insp_error_lbl = QLabel("")
+        self._insp_error_lbl.setWordWrap(True)
+        self._insp_error_lbl.setTextInteractionFlags(Qt.TextInteractionFlag.TextSelectableByMouse)
+        self._insp_error_lbl.setStyleSheet("background: transparent; font-size: 11px; color: #F16D75;")
+        ebl.addWidget(self._insp_error_lbl)
+        dl.addWidget(self._insp_error_box)
         il.addWidget(det_group)
 
-        # Execution Group
-        exec_lbl = QLabel("Execution")
+        # Execution Actions Group
+        exec_lbl = QLabel(tr("Execution"))
         exec_lbl.setObjectName("FieldLabel")
         il.addWidget(exec_lbl)
 
-        self._start_btn = QPushButton("Start Playwright Upload")
+        self._start_btn = QPushButton(tr("Start Playwright Upload"))
         self._start_btn.setObjectName("AccentButton")
-        self._start_btn.setIcon(make_icon("play", "#A5AAFF", 13))
+        self._start_btn.setFixedHeight(36)
         self._start_btn.clicked.connect(self._start_selected_real)
         il.addWidget(self._start_btn)
 
-        exec_grid = QGridLayout()
-        exec_grid.setContentsMargins(0, 0, 0, 0)
-        exec_grid.setSpacing(6)
+        exec_row = QHBoxLayout()
+        exec_row.setContentsMargins(0, 0, 0, 0)
+        exec_row.setSpacing(8)
 
-        self._confirm_btn = QPushButton("Confirm Publish")
+        self._confirm_btn = QPushButton(tr("Confirm Publish"))
         self._confirm_btn.setObjectName("SecondaryButton")
-        self._confirm_btn.setIcon(make_icon("check_all", "#CBD5E1", 13))
+        self._confirm_btn.setFixedHeight(32)
         self._confirm_btn.clicked.connect(self._confirm_selected)
 
-        self._run_sim_btn = QPushButton("Run Simulated")
+        self._run_sim_btn = QPushButton(tr("Run Simulated"))
         self._run_sim_btn.setObjectName("SecondaryButton")
-        self._run_sim_btn.setIcon(make_icon("play", "#CBD5E1", 13))
+        self._run_sim_btn.setFixedHeight(32)
+        self._run_sim_btn.setVisible(False)
         self._run_sim_btn.clicked.connect(lambda: self._run_selected(MockUploadMode.SUCCESS))
 
-        exec_grid.addWidget(self._confirm_btn, 0, 0)
-        exec_grid.addWidget(self._run_sim_btn, 0, 1)
-        il.addLayout(exec_grid)
+        exec_row.addWidget(self._confirm_btn, 1)
+        exec_row.addWidget(self._run_sim_btn, 1)
+        il.addLayout(exec_row)
 
-        # Recovery & Diagnostics Group (absorbed from Recovery Center)
-        rec_lbl = QLabel("Recovery & Diagnostics")
-        rec_lbl.setObjectName("FieldLabel")
-        il.addWidget(rec_lbl)
+        # Collapsible Recovery & Diagnostics Section (Default Collapsed)
+        rec_card = QFrame()
+        rec_card.setObjectName("SubtleGroup")
+        rc_lay = QVBoxLayout(rec_card)
+        rc_lay.setContentsMargins(0, 0, 0, 0)
+        rc_lay.setSpacing(0)
+
+        self._recovery_toggle_btn = QPushButton(tr("Recovery && Diagnostics"))
+        self._recovery_toggle_btn.setObjectName("UQCollapsibleHeader")
+        self._recovery_toggle_btn.setCursor(Qt.CursorShape.PointingHandCursor)
+        self._recovery_toggle_btn.clicked.connect(self._toggle_recovery_section)
+        rc_lay.addWidget(self._recovery_toggle_btn)
+
+        self._recovery_body = QWidget()
+        self._recovery_body.setObjectName("TransparentHost")
+        self._recovery_body.setVisible(False)
+        rb_lay = QVBoxLayout(self._recovery_body)
+        rb_lay.setContentsMargins(10, 4, 10, 10)
+        rb_lay.setSpacing(8)
 
         rec_grid = QGridLayout()
         rec_grid.setContentsMargins(0, 0, 0, 0)
         rec_grid.setSpacing(6)
 
-        self._diagnose_btn = QPushButton("Diagnose")
+        self._diagnose_btn = QPushButton(tr("Diagnose"))
         self._diagnose_btn.setObjectName("SecondaryButton")
-        self._diagnose_btn.setIcon(make_icon("info", "#CBD5E1", 13))
         self._diagnose_btn.clicked.connect(self._run_local_diagnostic)
 
-        self._safe_retry_btn = QPushButton("Safe Retry")
+        self._safe_retry_btn = QPushButton(tr("Safe Retry"))
         self._safe_retry_btn.setObjectName("SecondaryButton")
-        self._safe_retry_btn.setIcon(make_icon("reset", "#CBD5E1", 13))
         self._safe_retry_btn.clicked.connect(lambda: self._execute_recovery_action("retry"))
 
-        self._resolve_manual_btn = QPushButton("Resolve Manually")
+        self._resolve_manual_btn = QPushButton(tr("Resolve Manually"))
         self._resolve_manual_btn.setObjectName("SecondaryButton")
-        self._resolve_manual_btn.setIcon(make_icon("rename", "#CBD5E1", 13))
         self._resolve_manual_btn.clicked.connect(self._resolve_manually)
 
-        self._view_shots_btn = QPushButton("Screenshots")
+        self._view_shots_btn = QPushButton(tr("Screenshots"))
         self._view_shots_btn.setObjectName("SecondaryButton")
-        self._view_shots_btn.setIcon(make_icon("image", "#CBD5E1", 13))
         self._view_shots_btn.clicked.connect(self._open_screenshots)
 
-        self._recover_btn = QPushButton("Inspect && Recover")
+        self._recover_btn = QPushButton(tr("Inspect && Recover"))
         self._recover_btn.setObjectName("SecondaryButton")
         self._recover_btn.clicked.connect(self._inspect_and_recover_selected)
 
-        self._resolve_btn = QPushButton("Resolve Attention")
+        self._resolve_btn = QPushButton(tr("Resolve Attention"))
         self._resolve_btn.setObjectName("SecondaryButton")
         self._resolve_btn.clicked.connect(self._resolve_attention_selected)
 
@@ -502,47 +694,55 @@ class UploadQueuePage(QWidget):
         rec_grid.addWidget(self._view_shots_btn, 1, 1)
         rec_grid.addWidget(self._recover_btn, 2, 0)
         rec_grid.addWidget(self._resolve_btn, 2, 1)
-        il.addLayout(rec_grid)
+        rb_lay.addLayout(rec_grid)
 
         self._diag_banner = QFrame()
-        self._diag_banner.setObjectName("SubtleGroup")
+        self._diag_banner.setObjectName("UQDiagBanner")
         self._diag_banner.setVisible(False)
         dbl = QVBoxLayout(self._diag_banner)
         dbl.setContentsMargins(10, 8, 10, 8)
         self._diag_lbl = QLabel("")
         self._diag_lbl.setWordWrap(True)
         self._diag_lbl.setSizePolicy(QSizePolicy.Policy.Ignored, QSizePolicy.Policy.Preferred)
-        self._diag_lbl.setStyleSheet("font-size: 11px; color: #A5AAFF;")
+        self._diag_lbl.setTextInteractionFlags(Qt.TextInteractionFlag.TextSelectableByMouse)
+        self._diag_lbl.setStyleSheet("background: transparent; font-size: 11px; color: #A5AAFF;")
         dbl.addWidget(self._diag_lbl)
-        il.addWidget(self._diag_banner)
+        rb_lay.addWidget(self._diag_banner)
+        rc_lay.addWidget(self._recovery_body)
+        il.addWidget(rec_card)
 
-        il.addWidget(make_divider())
+        # Isolated Danger Zone Card (matches Channel Management)
+        danger_card = QFrame()
+        danger_card.setObjectName("DangerZoneCard")
+        dcl = QVBoxLayout(danger_card)
+        dcl.setContentsMargins(12, 10, 12, 10)
+        dcl.setSpacing(8)
 
         act_row = QHBoxLayout()
         act_row.setSpacing(8)
-
-        self._cancel_btn = QPushButton("Cancel Task")
+        self._cancel_btn = QPushButton(tr("Cancel Task"))
         self._cancel_btn.setObjectName("SecondaryButton")
-        self._cancel_btn.setIcon(make_icon("stop", "#CBD5E1", 12))
+        self._cancel_btn.setFixedHeight(32)
         self._cancel_btn.clicked.connect(self._cancel_selected)
 
-        self._remove_btn = QPushButton("Remove")
+        self._remove_btn = QPushButton(tr("Remove"))
         self._remove_btn.setObjectName("DangerButton")
-        self._remove_btn.setIcon(make_icon("trash", "#F16D75", 13))
+        self._remove_btn.setFixedHeight(32)
         self._remove_btn.clicked.connect(self._remove_selected)
 
         act_row.addWidget(self._cancel_btn, 1)
         act_row.addWidget(self._remove_btn, 1)
-        il.addLayout(act_row)
+        dcl.addLayout(act_row)
+        il.addWidget(danger_card)
 
         il.addStretch(1)
         insp_scroll.setWidget(insp_host)
         insp_outer.addWidget(insp_scroll, 1)
         splitter.addWidget(insp_card)
 
-        splitter.setStretchFactor(0, 7)
-        splitter.setStretchFactor(1, 3)
-        splitter.setSizes([960, 380])
+        splitter.setStretchFactor(0, 74)
+        splitter.setStretchFactor(1, 26)
+        splitter.setSizes([1080, 330])
         body.addWidget(splitter, 1)
         root.addLayout(body, 1)
 
@@ -559,49 +759,274 @@ class UploadQueuePage(QWidget):
             self._cancel_btn,
             self._remove_btn,
         )
+        self._sync_icons()
         self._set_actions_enabled(False)
 
+    # ------------------------------------------------------------------
+    # Theme, Icons & Collapsible Recovery
+    # ------------------------------------------------------------------
+    def _toggle_recovery_section(self) -> None:
+        self._set_recovery_expanded(not self._recovery_expanded)
+
+    def _set_recovery_expanded(self, expanded: bool) -> None:
+        self._recovery_expanded = bool(expanded)
+        self._recovery_body.setVisible(self._recovery_expanded)
+        fg = "#475569" if is_light_theme() else "#CBD5E1"
+        self._recovery_toggle_btn.setIcon(
+            make_icon("chevron_down" if self._recovery_expanded else "chevron_right", fg, 13)
+        )
+
+    def _sync_icons(self) -> None:
+        light = is_light_theme()
+        fg = "#475569" if light else "#CBD5E1"
+        muted = "#64748B" if light else "#8B95A5"
+        danger = "#DC2626" if light else "#F16D75"
+
+        self._hdr_remove_selected_btn.setIcon(make_icon("trash", danger, 14))
+        self._dispatch_btn.setIcon(make_icon("calendar", fg, 14))
+        self._refresh_btn.setIcon(make_icon("refresh", fg, 14))
+        self._hdr_upload_selected_btn.setIcon(make_icon("upload", "#FFFFFF", 14))
+
+        self._search_action.setIcon(make_icon("search", muted, 13))
+        self._copy_yt_id_btn.setIcon(make_icon("copy", muted, 12))
+        self._start_btn.setIcon(make_icon("play", "#FFFFFF", 13))
+        self._confirm_btn.setIcon(make_icon("check_all", fg, 13))
+        self._run_sim_btn.setIcon(make_icon("play", fg, 13))
+        self._diagnose_btn.setIcon(make_icon("info", fg, 13))
+        self._safe_retry_btn.setIcon(make_icon("reset", fg, 13))
+        self._resolve_manual_btn.setIcon(make_icon("rename", fg, 13))
+        self._view_shots_btn.setIcon(make_icon("image", fg, 13))
+        self._cancel_btn.setIcon(make_icon("stop", fg, 12))
+        self._remove_btn.setIcon(make_icon("trash", danger, 13))
+        self._recovery_toggle_btn.setIcon(
+            make_icon("chevron_down" if self._recovery_expanded else "chevron_right", fg, 13)
+        )
+        for card in self._kpi_cards:
+            card.refresh_theme()
+
+    def refresh_theme(self) -> None:
+        self._sync_icons()
+        if self._tasks:
+            self._apply_filter_and_render(preserve_selection=True)
+
+    # ------------------------------------------------------------------
+    # Cell Builders & Async Thumbnails
+    # ------------------------------------------------------------------
     @staticmethod
-    def _wrap_badge(text: str, status_key: str) -> QWidget:
+    def _wrap_badge(text: str, status_key: str, tooltip: str = "") -> QWidget:
         host = QWidget()
+        host.setStyleSheet("background: transparent;")
         lay = QHBoxLayout(host)
-        lay.setContentsMargins(4, 2, 4, 2)
+        lay.setContentsMargins(2, 2, 2, 2)
         lay.setAlignment(Qt.AlignmentFlag.AlignCenter)
-        lay.addWidget(StatusBadge(text, status_key))
+        badge = StatusBadge(text, status_key)
+        if tooltip:
+            badge.setToolTip(tooltip)
+        lay.addWidget(badge)
         return host
 
     @staticmethod
     def _wrap_progress(pct: int, indeterminate: bool, stage: str) -> QWidget:
         host = QWidget()
+        host.setStyleSheet("background: transparent;")
         lay = QHBoxLayout(host)
-        lay.setContentsMargins(8, 2, 8, 2)
+        lay.setContentsMargins(6, 2, 6, 2)
         lay.setSpacing(6)
-        pbar = QProgressBar()
-        pbar.setObjectName("UQProgressBar")
-        pbar.setTextVisible(False)
-        if stage == "completed":
-            pbar.setProperty("done", "true")
-        elif stage in ("failed", "requires_attention", "cancelled"):
-            pbar.setProperty("error", "true")
+        tone = (
+            "completed"
+            if stage == "completed"
+            else ("failed" if stage in ("failed", "requires_attention", "cancelled") else ("uploading" if stage in ("uploading", "processing", "details_saving", "thumbnail_saving", "visibility_configuring", "verifying") else "pending"))
+        )
+        pbar = PublishProgressPillBar(7)
+        pbar.set_progress(100 if stage == "completed" else (55 if indeterminate else pct), tone)
 
-        if indeterminate:
-            pbar.setRange(0, 0)
-            pct_text = "…"
-        else:
-            pbar.setRange(0, 100)
-            pbar.setValue(pct)
-            pct_text = f"{pct}%"
-
-        lbl = QLabel(pct_text)
-        lbl.setStyleSheet("font-size: 11px; font-weight: 600; color: #A3B0C2; min-width: 30px;")
+        lbl = QLabel("…" if indeterminate else f"{pct}%")
+        lbl.setStyleSheet("background: transparent; font-size: 11px; font-weight: 600; min-width: 34px;")
         lbl.setAlignment(Qt.AlignmentFlag.AlignRight | Qt.AlignmentFlag.AlignVCenter)
         lay.addWidget(pbar, 1)
         lay.addWidget(lbl)
         return host
 
+    def _lookup_task_thumb_and_video(self, t: dict[str, Any]) -> tuple[str, str, float | int | None]:
+        tp = str(t.get("thumbnail_file_path") or t.get("thumbnail_path") or "").strip()
+        vp = str(t.get("video_path") or t.get("video_file_path") or "").strip()
+        dur = t.get("duration_sec") or t.get("duration_seconds")
+        return tp, vp, dur
+
+    def _make_video_cell(
+        self,
+        t: dict[str, Any],
+        pending_tasks: list[tuple[str, str, str, float | int | None]],
+    ) -> QWidget:
+        wrap = QWidget()
+        wrap.setStyleSheet("background: transparent;")
+        lay = QHBoxLayout(wrap)
+        lay.setContentsMargins(4, 4, 6, 4)
+        lay.setSpacing(7)
+
+        tw, th = 60, 34
+        img_lbl = QLabel()
+        img_lbl.setObjectName("UQThumbLabel")
+        img_lbl.setFixedSize(tw, th)
+        img_lbl.setAlignment(Qt.AlignmentFlag.AlignCenter)
+        img_lbl.setStyleSheet("background: transparent; border: none;")
+
+        tp, vp, dur = self._lookup_task_thumb_and_video(t)
+        loaded_pm = QPixmap()
+        if tp and Path(tp).is_file():
+            cached = self._THUMB_CACHE.get(tp)
+            if cached is not None:
+                if not cached.isNull():
+                    loaded_pm = make_rounded_pixmap(cached, tw, th, 4.5)
+            else:
+                self._uq_thumb_labels_by_key.setdefault(("image", tp), []).append(img_lbl)
+                pending_tasks.append((tp, "image", tp, None))
+        elif vp:
+            vkey = compute_video_frame_cache_key(vp, dur)
+            cached_v = self._VIDEO_FRAME_CACHE.get(vkey)
+            if cached_v is not None:
+                if not cached_v.isNull():
+                    loaded_pm = make_rounded_pixmap(cached_v, tw, th, 4.5)
+            else:
+                self._uq_thumb_labels_by_key.setdefault(("video", vkey), []).append(img_lbl)
+                pending_tasks.append((vkey, "video", vp, dur))
+
+        if not loaded_pm.isNull():
+            img_lbl.setPixmap(loaded_pm)
+        else:
+            img_lbl.setPixmap(make_video_thumb_placeholder_pixmap(tw, th))
+        lay.addWidget(img_lbl, 0, Qt.AlignmentFlag.AlignVCenter)
+
+        title_txt = str(t.get("title") or t.get("video_filename") or "")
+        fn_txt = str(t.get("video_filename") or "")
+        text_col = QVBoxLayout()
+        text_col.setContentsMargins(0, 0, 0, 0)
+        text_col.setSpacing(2)
+        text_col.setAlignment(Qt.AlignmentFlag.AlignVCenter)
+
+        t_lbl = TemplateElidedLabel(title_txt)
+        t_lbl.setObjectName("UQVideoTitleLabel")
+        t_lbl.setToolTip(title_txt)
+        text_col.addWidget(t_lbl)
+        if fn_txt and fn_txt != title_txt:
+            sub_lbl = TemplateElidedLabel(fn_txt)
+            sub_lbl.setObjectName("UQVideoSubLabel")
+            sub_lbl.setToolTip(fn_txt)
+            text_col.addWidget(sub_lbl)
+        lay.addLayout(text_col, 1)
+        return wrap
+
+    def _make_channel_cell(self, ch_name: str, ch_id: str) -> QWidget:
+        wrap = QWidget()
+        wrap.setStyleSheet("background: transparent;")
+        lay = QHBoxLayout(wrap)
+        lay.setContentsMargins(4, 4, 6, 4)
+        lay.setSpacing(6)
+
+        av_lbl = QLabel()
+        av_lbl.setObjectName("UQChannelAvatarLabel")
+        av_lbl.setFixedSize(22, 22)
+        av_lbl.setStyleSheet("background: transparent; border: none;")
+        av_lbl.setPixmap(
+            render_channel_avatar_pixmap(
+                ch_name or "?",
+                seed=ch_id,
+                size=22,
+                avatar_path=self._channel_avatars.get(ch_id),
+            )
+        )
+        name_lbl = TemplateElidedLabel(ch_name or "—")
+        name_lbl.setObjectName("UQChannelNameLabel")
+        name_lbl.setToolTip(ch_name or "")
+        lay.addWidget(av_lbl, 0, Qt.AlignmentFlag.AlignVCenter)
+        lay.addWidget(name_lbl, 1, Qt.AlignmentFlag.AlignVCenter)
+        return wrap
+
+    def _schedule_async_thumbs(
+        self,
+        tasks: list[tuple[str, str, str, float | int | None]],
+    ) -> None:
+        dedup: list[tuple[str, str, str, float | int | None]] = []
+        seen: set[tuple[str, str]] = set()
+        for cache_key, mode, path, duration_s in tasks:
+            sig = (mode, cache_key)
+            if sig in seen:
+                continue
+            seen.add(sig)
+            if mode == "image" and cache_key in self._THUMB_CACHE:
+                continue
+            if mode == "video" and cache_key in self._VIDEO_FRAME_CACHE:
+                continue
+            dedup.append((cache_key, mode, path, duration_s))
+        if not dedup:
+            return
+
+        gen = self._uq_thumb_gen
+        runnable = _ScheduleThumbBatchRunnable(
+            gen,
+            dedup,
+            lambda g: g == self._uq_thumb_gen,
+        )
+        self._active_thumb_runnables.add(runnable)
+
+        def _on_batch(batch_gen: int, results: list[tuple[str, str, QImage]]) -> None:
+            try:
+                _ = self.isVisible()
+            except RuntimeError:
+                return
+            if batch_gen != self._uq_thumb_gen:
+                return
+            for cache_key, mode, img in results:
+                pm = QPixmap.fromImage(img) if not img.isNull() else QPixmap()
+                if mode == "image":
+                    if len(self._THUMB_CACHE) > 256:
+                        self._THUMB_CACHE.clear()
+                    self._THUMB_CACHE[cache_key] = pm
+                else:
+                    if len(self._VIDEO_FRAME_CACHE) > 256:
+                        self._VIDEO_FRAME_CACHE.clear()
+                    self._VIDEO_FRAME_CACHE[cache_key] = pm
+                labels = self._uq_thumb_labels_by_key.pop((mode, cache_key), [])
+                if not pm.isNull():
+                    rounded = make_rounded_pixmap(pm, 64, 36, 4.5)
+                    for lbl in labels:
+                        try:
+                            lbl.setPixmap(rounded)
+                        except RuntimeError:
+                            pass
+
+        def _on_done(_done_gen: int) -> None:
+            self._active_thumb_runnables.discard(runnable)
+
+        runnable.signals.batch_ready.connect(_on_batch)
+        runnable.signals.finished.connect(_on_done)
+        QThreadPool.globalInstance().start(runnable)
+
+    def _copy_selected_yt_id(self) -> None:
+        yt_id = self._kv_yt_id.text().strip()
+        if not yt_id or yt_id == "—":
+            return
+        cb = QApplication.clipboard()
+        if cb is not None:
+            cb.setText(yt_id)
+        self._notify(f"Copied YouTube ID: {yt_id}")
+
     def _set_actions_enabled(self, enabled: bool) -> None:
         for btn in self._task_buttons:
             btn.setEnabled(enabled)
+
+    # ------------------------------------------------------------------
+    # Data Loading & KPI Filtering
+    # ------------------------------------------------------------------
+    def _on_kpi_clicked(self, stage_key: str) -> None:
+        idx = self._state_filter.findData(stage_key)
+        if idx >= 0:
+            self._state_filter.setCurrentIndex(idx)
+
+    def _sync_kpi_active_state(self) -> None:
+        cur_stage = str(self._state_filter.currentData() or "pending_active")
+        for card in self._kpi_cards:
+            card.set_active(card._filter_key == cur_stage)
 
     def refresh(self) -> None:
         snap = self._workers.get_browser_resource_snapshot()
@@ -613,6 +1038,12 @@ class UploadQueuePage(QWidget):
         )
         self._core.call_async("LIST_CHANNELS", {}, on_success=self._cache_channels)
         self._core.call_async(
+            "LIST_BROWSER_PROFILES",
+            {},
+            on_success=self._cache_browser_profiles,
+            on_error=lambda _e: None,
+        )
+        self._core.call_async(
             "GET_UPLOAD_QUEUE",
             {"stage": self._state_filter.currentData(), "include_simulated": True, "limit": 300},
             on_success=self._render_tasks,
@@ -621,6 +1052,17 @@ class UploadQueuePage(QWidget):
 
     def _cache_channels(self, res: dict[str, Any]) -> None:
         self._channels_by_id = {c["id"]: c for c in (res.get("channels") or [])}
+
+    def _cache_browser_profiles(self, res: dict[str, Any]) -> None:
+        avatars: dict[str, str] = {}
+        for p in (res.get("profiles") or []):
+            cid = str(p.get("channel_id") or "")
+            ap = str(p.get("avatar_cache_path") or "").strip()
+            if cid and ap:
+                avatars[cid] = ap
+        self._channel_avatars = avatars
+        if self._tasks:
+            self._apply_filter_and_render(preserve_selection=True)
 
     def _render_tasks(self, res: dict[str, Any]) -> None:
         self._tasks = list(res.get("tasks") or [])
@@ -642,11 +1084,22 @@ class UploadQueuePage(QWidget):
         query = self._search_edit.text().strip().lower()
         stage_val = self._state_filter.currentData() or "pending_active"
         self._clear_filters_btn.setVisible(bool(query) or stage_val != "pending_active")
+        self._sync_kpi_active_state()
 
         total = len(self._tasks)
         self._count_badge.setText(tr(f"{total} {'task' if total == 1 else 'tasks'}"))
 
-        active_stages = {"preparing", "browser_starting", "authenticating", "uploading", "processing", "details_saving", "thumbnail_saving", "visibility_configuring", "verifying"}
+        active_stages = {
+            "preparing",
+            "browser_starting",
+            "authenticating",
+            "uploading",
+            "processing",
+            "details_saving",
+            "thumbnail_saving",
+            "visibility_configuring",
+            "verifying",
+        }
         queued_cnt = 0
         active_cnt = 0
         attn_cnt = 0
@@ -662,23 +1115,26 @@ class UploadQueuePage(QWidget):
                 attn_cnt += 1
 
             if query:
-                hay = f"{t.get('video_filename', '')} {t.get('channel_name', '')} {t.get('youtube_video_id', '')}".lower()
+                hay = f"{t.get('title', '')} {t.get('video_filename', '')} {t.get('channel_name', '')} {t.get('youtube_video_id', '')}".lower()
                 if query not in hay:
                     continue
             filtered.append(t)
 
-        self._sum_queued_badge.set_state(
-            f"{queued_cnt} Queued", "ready" if queued_cnt else "inherited"
-        )
-        self._sum_active_badge.set_state(
-            f"{active_cnt} Active", "custom" if active_cnt else "inherited"
-        )
-        self._sum_attention_badge.set_state(
-            f"{attn_cnt} Attention", "error" if attn_cnt else "inherited"
-        )
+        self._kpi_total.set_value(total)
+        self._kpi_queued.set_value(queued_cnt)
+        self._kpi_active.set_value(active_cnt)
+        self._kpi_attention.set_value(attn_cnt)
+
+        self._sum_queued_badge.set_state(f"{queued_cnt} Queued", "ready" if queued_cnt else "inherited")
+        self._sum_active_badge.set_state(f"{active_cnt} Active", "custom" if active_cnt else "inherited")
+        self._sum_attention_badge.set_state(f"{attn_cnt} Attention", "error" if attn_cnt else "inherited")
 
         self._filtered_tasks = filtered
         self._table_count_badge.setText(str(len(filtered)))
+
+        self._uq_thumb_gen += 1
+        self._uq_thumb_labels_by_key.clear()
+        pending_thumbs: list[tuple[str, str, str, float | int | None]] = []
 
         self._table.blockSignals(True)
         self._table.setRowCount(0)
@@ -691,15 +1147,39 @@ class UploadQueuePage(QWidget):
                 restore_row = r
             is_sim = bool(t.get("is_simulated", False))
             self._table.setCellWidget(
-                r, 0, self._wrap_badge("SIMULATED" if is_sim else "REAL", "simulated" if is_sim else "real")
+                r,
+                0,
+                self._wrap_badge(
+                    "SIM" if is_sim else "REAL",
+                    "simulated" if is_sim else "real",
+                    tooltip="Simulated" if is_sim else "Real YouTube Upload",
+                ),
             )
-            self._table.setItem(r, 1, QTableWidgetItem(str(t.get("video_filename", ""))))
-            self._table.setItem(r, 2, QTableWidgetItem(str(t.get("channel_name", ""))))
-            self._table.setItem(r, 3, QTableWidgetItem(str(t.get("visibility", "private")).upper()))
+
+            # Col 1: Keep QTableWidgetItem for visualItemRect click contracts + mount cellWidget
+            vid_it = QTableWidgetItem("")
+            vid_it.setData(Qt.ItemDataRole.UserRole, tid)
+            vid_it.setToolTip(str(t.get("title") or t.get("video_filename") or ""))
+            self._table.setItem(r, 1, vid_it)
+            self._table.setCellWidget(r, 1, self._make_video_cell(t, pending_thumbs))
+
+            ch_id = str(t.get("channel_id") or "")
+            ch_name = str(t.get("channel_name") or "")
+            ch_it = QTableWidgetItem("")
+            ch_it.setData(Qt.ItemDataRole.UserRole, ch_name)
+            self._table.setItem(r, 2, ch_it)
+            self._table.setCellWidget(r, 2, self._make_channel_cell(ch_name, ch_id))
+
+            vis_txt = str(t.get("visibility", "private")).capitalize()
+            vis_it = QTableWidgetItem(tr(vis_txt))
+            vis_it.setForeground(QColor("#CBD5E1" if not is_light_theme() else "#334155"))
+            self._table.setItem(r, 3, vis_it)
 
             stage = str(t.get("upload_stage") or t.get("state") or "queued")
             self._table.setCellWidget(
-                r, 4, self._wrap_badge(stage.replace("_", " ").title(), stage)
+                r,
+                4,
+                self._wrap_badge(_short_stage_label(stage), stage, tooltip=stage.replace("_", " ").title()),
             )
 
             is_indet = bool(
@@ -709,15 +1189,31 @@ class UploadQueuePage(QWidget):
             self._table.setCellWidget(r, 5, self._wrap_progress(pct, is_indet, stage))
 
             ver = str(t.get("verification_status") or "not_verified")
+            ver_label, ver_key = _short_verification_label(ver)
             self._table.setCellWidget(
-                r, 6, self._wrap_badge(ver.replace("_", " ").title(), ver)
+                r,
+                6,
+                self._wrap_badge(ver_label, ver_key, tooltip=ver.replace("_", " ").title()),
             )
-            self._table.setItem(r, 7, QTableWidgetItem(str(t.get("youtube_video_id") or "—")))
-            self._table.setItem(
-                r, 8, QTableWidgetItem(f"{t.get('retry_count', 0)}/{t.get('max_retries', 3)}")
-            )
-            detail = t.get("error_message") or _format_task_schedule(t) or ""
-            self._table.setItem(r, 9, QTableWidgetItem(str(detail)))
+
+            # Col 7: Plain QTableWidgetItem YouTube ID (test_phase4_ui_qt.py contract)
+            yt_it = QTableWidgetItem(str(t.get("youtube_video_id") or "—"))
+            yt_it.setToolTip(str(t.get("youtube_video_id") or ""))
+            self._table.setItem(r, 7, yt_it)
+
+            ret_it = QTableWidgetItem(f"{t.get('retry_count', 0)}/{t.get('max_retries', 3)}")
+            ret_it.setTextAlignment(Qt.AlignmentFlag.AlignCenter)
+            self._table.setItem(r, 8, ret_it)
+
+            detail = str(t.get("error_message") or _format_task_schedule(t) or "")
+            det_it = QTableWidgetItem(detail)
+            det_it.setToolTip(detail)
+            if t.get("error_message"):
+                det_it.setForeground(QColor("#F16D75" if not is_light_theme() else "#DC2626"))
+            self._table.setItem(r, 9, det_it)
+
+        if pending_thumbs:
+            self._schedule_async_thumbs(pending_thumbs)
 
         if restore_row >= 0:
             self._table.selectRow(restore_row)
@@ -752,19 +1248,24 @@ class UploadQueuePage(QWidget):
         if t is None:
             self._selected_task_id = None
             self._set_actions_enabled(False)
-            self._insp_title_lbl.setText("Select an upload task")
+            self._run_sim_btn.setVisible(False)
+            self._insp_thumb.setPixmap(make_video_thumb_placeholder_pixmap(96, 54))
+            self._insp_title_lbl.setText(tr("Select an upload task"))
+            self._insp_channel_row.setVisible(False)
             self._insp_mode_badge.set_state("No Selection", "inherited")
             self._insp_stage_badge.setVisible(False)
             self._insp_ver_badge.setVisible(False)
             self._insp_pct_lbl.setText("0%")
-            self._insp_pbar.setProperty("done", "false")
-            self._insp_pbar.setProperty("error", "false")
-            self._insp_pbar.setRange(0, 100)
-            self._insp_pbar.setValue(0)
-            self._insp_pbar.style().unpolish(self._insp_pbar)
-            self._insp_pbar.style().polish(self._insp_pbar)
+            self._insp_pbar.set_progress(0, "pending")
+            self._kv_vis.setText("—")
+            self._kv_retries.setText("—")
+            self._kv_yt_id.setText("—")
+            self._copy_yt_id_btn.setVisible(False)
+            self._kv_sched.setText("—")
+            self._insp_error_box.setVisible(False)
+            self._insp_meta_lbl.setVisible(True)
             self._insp_meta_lbl.setText(
-                "Select a task from the queue table to start Playwright upload, confirm publication, or inspect recovery."
+                tr("Select a task from the queue table to start Playwright upload, confirm publication, or inspect recovery.")
             )
             return
 
@@ -776,7 +1277,35 @@ class UploadQueuePage(QWidget):
         title = str(t.get("title") or t.get("video_filename") or "")
         self._insp_title_lbl.setText(title)
 
+        tp, vp, dur = self._lookup_task_thumb_and_video(t)
+        hero_pm = QPixmap()
+        if tp and Path(tp).is_file():
+            hero_pm = self._THUMB_CACHE.get(tp) or QPixmap(tp)
+        elif vp:
+            vkey = compute_video_frame_cache_key(vp, dur)
+            cached_v = self._VIDEO_FRAME_CACHE.get(vkey)
+            if cached_v is not None and not cached_v.isNull():
+                hero_pm = cached_v
+        if not hero_pm.isNull():
+            self._insp_thumb.setPixmap(make_rounded_pixmap(hero_pm, 96, 54, 6.0))
+        else:
+            self._insp_thumb.setPixmap(make_video_thumb_placeholder_pixmap(96, 54))
+
+        ch_id = str(t.get("channel_id") or "")
+        ch_name = str(t.get("channel_name") or "—")
+        self._insp_ch_avatar.setPixmap(
+            render_channel_avatar_pixmap(
+                ch_name,
+                seed=ch_id,
+                size=18,
+                avatar_path=self._channel_avatars.get(ch_id),
+            )
+        )
+        self._insp_ch_name.setText(ch_name)
+        self._insp_channel_row.setVisible(True)
+
         is_sim = bool(t.get("is_simulated", False))
+        self._run_sim_btn.setVisible(is_sim)
         self._insp_mode_badge.set_state(
             "SIMULATED" if is_sim else "REAL", "warning" if is_sim else "ready"
         )
@@ -787,47 +1316,47 @@ class UploadQueuePage(QWidget):
             if stage == "completed"
             else ("error" if stage in ("failed", "requires_attention", "cancelled") else "custom")
         )
-        self._insp_stage_badge.set_state(stage.replace("_", " ").title(), st_tone)
+        self._insp_stage_badge.set_state(_short_stage_label(stage), st_tone)
         self._insp_stage_badge.setVisible(True)
 
         ver = str(t.get("verification_status") or "not_verified")
+        ver_label, _ver_k = _short_verification_label(ver)
         ver_tone = (
             "ready"
             if ver == "verified"
             else ("warning" if ver == "partially_verified" else ("error" if ver == "verification_failed" else "inherited"))
         )
-        self._insp_ver_badge.set_state(ver.replace("_", " ").title(), ver_tone)
+        self._insp_ver_badge.set_state(ver_label, ver_tone)
         self._insp_ver_badge.setVisible(True)
 
         is_indet = bool(
             t.get("progress_indeterminate") and stage in ("uploading", "processing", "verifying")
         )
         pct = int(t.get("progress_percent") or 0)
-        self._insp_pbar.setProperty("done", "true" if stage == "completed" else "false")
-        self._insp_pbar.setProperty("error", "true" if stage in ("failed", "requires_attention", "cancelled") else "false")
-        if is_indet:
-            self._insp_pbar.setRange(0, 0)
-            self._insp_pct_lbl.setText(tr("In progress"))
-        else:
-            self._insp_pbar.setRange(0, 100)
-            self._insp_pbar.setValue(pct)
-            self._insp_pct_lbl.setText(f"{pct}%")
-        self._insp_pbar.style().unpolish(self._insp_pbar)
-        self._insp_pbar.style().polish(self._insp_pbar)
+        pbar_tone = (
+            "completed"
+            if stage == "completed"
+            else ("failed" if stage in ("failed", "requires_attention", "cancelled") else ("uploading" if stage in ("uploading", "processing", "details_saving", "thumbnail_saving", "visibility_configuring", "verifying") else "pending"))
+        )
+        self._insp_pbar.set_progress(100 if stage == "completed" else (55 if is_indet else pct), pbar_tone)
+        self._insp_pct_lbl.setText(tr("In progress") if is_indet else f"{pct}%")
 
         yt_id = str(t.get("youtube_video_id") or "—")
-        sched = _format_task_schedule(t) or "Immediate"
+        sched = _format_task_schedule(t) or tr("Immediate")
         err = str(t.get("error_message") or "").strip()
-        err_wrap = err.replace("\\", "\\\u200b").replace("/", "/\u200b") if err else "None"
-        self._insp_meta_lbl.setText(
-            tr(
-                f"Channel: {t.get('channel_name') or ''}\n"
-                f"Visibility: {str(t.get('visibility', 'private')).upper()}  ·  Retries: {t.get('retry_count', 0)}/{t.get('max_retries', 3)}\n"
-                f"YouTube ID: {yt_id}\n"
-                f"Schedule: {sched}\n"
-                f"Last Error: {err_wrap}"
-            )
-        )
+        self._kv_vis.setText(tr(str(t.get("visibility", "private")).capitalize()))
+        self._kv_retries.setText(f"{t.get('retry_count', 0)}/{t.get('max_retries', 3)}")
+        self._kv_yt_id.setText(yt_id)
+        self._copy_yt_id_btn.setVisible(bool(yt_id and yt_id != "—"))
+        self._kv_sched.setText(sched)
+        self._insp_meta_lbl.setVisible(False)
+
+        if err:
+            err_wrap = err.replace("\\", "\\\u200b").replace("/", "/\u200b")
+            self._insp_error_lbl.setText(err_wrap)
+            self._insp_error_box.setVisible(True)
+        else:
+            self._insp_error_box.setVisible(False)
 
         self._core.call_async(
             "GET_UPLOAD_STATUS",
@@ -857,6 +1386,9 @@ class UploadQueuePage(QWidget):
         self._notify("Select an upload task first.", True)
         return None
 
+    # ------------------------------------------------------------------
+    # Actions (Execution, Recovery & Danger Zone)
+    # ------------------------------------------------------------------
     def _dispatch_due_scheduled(self) -> None:
         self._core.call_async(
             "DISPATCH_DUE_SCHEDULED_PUBLICATIONS",
@@ -870,59 +1402,6 @@ class UploadQueuePage(QWidget):
             ),
             on_error=lambda err: self._notify(f"Dispatch failed: {err}", True),
         )
-
-    def _create_real_task(self) -> None:
-        self._core.call_async(
-            "LIST_VIDEOS",
-            {"limit": 500, "offset": 0},
-            on_success=lambda vres: self._core.call_async(
-                "LIST_CHANNELS",
-                {},
-                on_success=lambda cres: self._show_real_create_dialog(
-                    vres.get("videos") or [], cres.get("channels") or []
-                ),
-            ),
-        )
-
-    def _show_real_create_dialog(
-        self, videos: list[dict[str, Any]], channels: list[dict[str, Any]]
-    ) -> None:
-        dlg = CreateUploadTaskV4Dialog(videos, channels, parent=self)
-        if dlg.exec():
-            self._core.call_async(
-                "CREATE_UPLOAD_TASK_V4",
-                dlg.payload(),
-                on_success=lambda _r: (
-                    self._notify("YouTube Studio upload task created and queued."),
-                    self.refresh(),
-                ),
-                on_error=lambda err: self._notify(f"Create upload task failed: {err}", True),
-            )
-
-    def _create_task(self) -> None:
-        self._core.call_async(
-            "LIST_VIDEOS",
-            {},
-            on_success=lambda vres: self._core.call_async(
-                "LIST_CHANNELS",
-                {},
-                on_success=lambda cres: self._show_create_dialog(
-                    vres.get("videos") or [], cres.get("channels") or []
-                ),
-            ),
-        )
-
-    def _show_create_dialog(
-        self, videos: list[dict[str, Any]], channels: list[dict[str, Any]]
-    ) -> None:
-        dlg = CreateTaskDialog(videos, channels, parent=self)
-        if dlg.exec():
-            self._core.call_async(
-                "CREATE_TASK",
-                dlg.payload(),
-                on_success=lambda _r: (self._notify("[SIMULATED] Task added to queue."), self.refresh()),
-                on_error=lambda err: self._notify(f"Create task failed: {err}", True),
-            )
 
     def _start_selected_real(self) -> None:
         task = self._selected_task()
@@ -960,6 +1439,7 @@ class UploadQueuePage(QWidget):
         task = self._selected_task()
         if not task:
             return
+        self._set_recovery_expanded(True)
         self._core.call_async(
             "RUN_RECOVERY_DIAGNOSTIC",
             {"task_id": task["id"]},
@@ -977,6 +1457,7 @@ class UploadQueuePage(QWidget):
         self._last_diagnostic_text = "\n".join(lines)
         self._diag_lbl.setText(self._last_diagnostic_text)
         self._diag_banner.setVisible(True)
+        self._set_recovery_expanded(True)
         self._notify(f"Recovery diagnostic complete: {diag.get('recommendation')}")
 
     def _execute_recovery_action(self, action: str) -> None:
@@ -1014,7 +1495,7 @@ class UploadQueuePage(QWidget):
         if not self._current_artifacts:
             self._notify("No diagnostic screenshots recorded for the selected task.", True)
             return
-        dlg = _ScreenshotViewerDialog(self._current_artifacts, parent=self)
+        dlg = ScreenshotViewerDialog(self._current_artifacts, parent=self)
         dlg.exec()
 
     def _inspect_and_recover_selected(self) -> None:
@@ -1039,7 +1520,7 @@ class UploadQueuePage(QWidget):
         )
         reply = QMessageBox.question(
             self,
-            "Interrupted Upload Recovery",
+            tr("Interrupted Upload Recovery"),
             msg,
             QMessageBox.StandardButton.Yes | QMessageBox.StandardButton.No,
         )
@@ -1057,8 +1538,8 @@ class UploadQueuePage(QWidget):
             return
         action, ok = QInputDialog.getItem(
             self,
-            "Resolve Attention Item",
-            "Choose resolution action:",
+            tr("Resolve Attention Item"),
+            tr("Choose resolution action:"),
             ["retry_queued", "mark_verified_manual", "cancel"],
             0,
             False,
@@ -1177,8 +1658,35 @@ class UploadQueuePage(QWidget):
         if not tasks:
             self._notify("Please select one or more upload tasks first.", True)
             return
-        self._selected_task_id = None
+
         total = len(tasks)
+        if total == 1:
+            t_name = str(tasks[0].get("title") or tasks[0].get("video_filename") or tr("this task"))
+            heading = f"Remove '{t_name}'?"
+            msg = tr(
+                "This removes the selected task from the upload queue. "
+                "Local video files and already uploaded YouTube videos are not deleted."
+            )
+            confirm_txt = "Remove Task"
+        else:
+            heading = f"Remove {total} selected upload tasks?"
+            msg = tr(
+                "This removes all selected tasks from the upload queue. "
+                "Local video files and already uploaded YouTube videos are not deleted."
+            )
+            confirm_txt = f"Remove {total} Tasks"
+
+        dlg = DangerConfirmDialog(
+            title="Remove Upload Task",
+            heading=heading,
+            message=msg,
+            confirm_button_text=confirm_txt,
+            parent=self,
+        )
+        if dlg.exec() != DangerConfirmDialog.DialogCode.Accepted:
+            return
+
+        self._selected_task_id = None
         state = {"done": 0, "ok": 0, "errors": []}
 
         def _on_one(ok: bool, err: str = "") -> None:

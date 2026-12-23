@@ -113,6 +113,12 @@ async fn phase4_browser_profiles_auth_settings_opt_in_and_thumbnails() {
             auth_message: "Verified in Studio".to_string(),
             browser_version: Some("Chromium 135".to_string()),
             playwright_version: Some("1.65.2".to_string()),
+            avatar_cache_path: None,
+            subscriber_count: None,
+            video_count: None,
+            total_views: None,
+            channel_description: None,
+            metadata_synced_at: None,
         },
     )
     .await

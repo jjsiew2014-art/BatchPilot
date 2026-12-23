@@ -35,7 +35,6 @@ from ui.pages import (
     QuickUploadPage,
     SettingsPage,
     UploadQueuePage,
-    VideoLibraryPage,
 )
 
 
@@ -96,7 +95,6 @@ class MainWindow(QMainWindow):
         dashboard_page = DashboardPage(self._core, self.notify)
         channels_page = ChannelsPage(self._core, self.notify, self._workers)
         descriptions_page = DescriptionsPage(self._core, self._workers, self.notify)
-        video_library_page = VideoLibraryPage(self._core, self.notify, workers=self._workers)
         upload_queue_page = UploadQueuePage(self._core, self._workers, self.notify)
         calendar_page = PublishingCalendarPage(self._core, self.notify)
         history_page = HistoryPage(self._core, self.notify, workers=self._workers)
@@ -110,7 +108,6 @@ class MainWindow(QMainWindow):
             "dashboard": dashboard_page,
             "channels": channels_page,
             "descriptions": descriptions_page,
-            "video_library": video_library_page,
             "upload_queue": upload_queue_page,
             "publishing_calendar": calendar_page,
             "history": history_page,
@@ -130,8 +127,10 @@ class MainWindow(QMainWindow):
         except Exception:
             saved_appearance = get_theme_mode() or "dark"
             saved_language = get_language() or "en"
+        # Always call apply_theme so _PageThemeFilter attaches to the newly created pages
         apply_theme(saved_appearance)
-        apply_language(saved_language)
+        if saved_language != get_language():
+            apply_language(saved_language)
 
         if enable_first_run_tutorial is None:
             is_offscreen = os.environ.get("QT_QPA_PLATFORM", "").strip().lower() == "offscreen"
@@ -166,23 +165,15 @@ class MainWindow(QMainWindow):
     def _wire_events(self) -> None:
         self._events.core_disconnected.connect(self._on_core_disconnected)
         self._events.core_reconnected.connect(self._on_core_reconnected)
-        self._events.import_progress.connect(
-            self.pages["video_library"].handle_import_progress  # type: ignore[attr-defined]
-        )
-        self._events.import_completed.connect(
-            self.pages["video_library"].handle_import_completed  # type: ignore[attr-defined]
-        )
         self._events.channel_changed.connect(
             lambda _e, _p: (
-                self._refresh_current_if({"dashboard", "channels", "descriptions", "video_library", "publishing_calendar", "upload_queue"}),
+                self._refresh_current_if({"dashboard", "channels", "descriptions", "publishing_calendar", "upload_queue"}),
                 self.pages["quick_upload"].refresh_channels_non_destructive(),  # type: ignore[attr-defined]
             )
         )
-        self._events.video_imported.connect(lambda _p: self._refresh_current_if({"dashboard", "video_library", "publishing_calendar"}))
-        self._events.caption_matched.connect(lambda _p: self._refresh_current_if({"video_library"}))
-        self._events.description_generated.connect(lambda _p: self._refresh_current_if({"video_library"}))
+        self._events.video_imported.connect(lambda _p: self._refresh_current_if({"dashboard", "publishing_calendar"}))
         self._events.template_updated.connect(lambda _p: self._refresh_current_if({"descriptions"}))
-        self._events.description_v2_changed.connect(lambda _e, _p: self._refresh_current_if({"video_library", "publishing_calendar"}))
+        self._events.description_v2_changed.connect(lambda _e, _p: self._refresh_current_if({"publishing_calendar"}))
         self._events.task_changed.connect(
             lambda n, p: (
                 self._refresh_current_if({"dashboard", "channels", "upload_queue", "history"}),
@@ -196,7 +187,7 @@ class MainWindow(QMainWindow):
             )
         )
         self._events.recovery_changed.connect(lambda _e, _p: self._refresh_current_if({"dashboard", "upload_queue", "history", "settings"}))
-        self._events.watch_folder_changed.connect(lambda _e, _p: self._refresh_current_if({"dashboard", "channels", "video_library", "upload_queue"}))
+        self._events.watch_folder_changed.connect(lambda _e, _p: self._refresh_current_if({"dashboard", "channels", "upload_queue"}))
         self._events.report_generated.connect(lambda _p: self._refresh_current_if({"settings"}))
         self._events.schedule_changed.connect(lambda _p: self._refresh_current_if({"dashboard", "publishing_calendar"}))
 

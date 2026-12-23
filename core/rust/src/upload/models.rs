@@ -15,6 +15,12 @@ pub struct BrowserProfileV4Record {
     pub verified_channel_name: Option<String>,
     pub verified_channel_handle: Option<String>,
     pub verified_at: Option<String>,
+    pub avatar_cache_path: Option<String>,
+    pub subscriber_count: Option<i64>,
+    pub video_count: Option<i64>,
+    pub total_views: Option<i64>,
+    pub channel_description: Option<String>,
+    pub metadata_synced_at: Option<String>,
     pub auth_message: String,
     pub storage_bytes: i64,
     pub browser_version: Option<String>,
@@ -339,6 +345,18 @@ pub struct UpdateBrowserProfileAuthInput {
     pub auth_message: String,
     pub browser_version: Option<String>,
     pub playwright_version: Option<String>,
+    #[serde(default)]
+    pub avatar_cache_path: Option<String>,
+    #[serde(default)]
+    pub subscriber_count: Option<i64>,
+    #[serde(default)]
+    pub video_count: Option<i64>,
+    #[serde(default)]
+    pub total_views: Option<i64>,
+    #[serde(default)]
+    pub channel_description: Option<String>,
+    #[serde(default)]
+    pub metadata_synced_at: Option<String>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]

@@ -5,6 +5,20 @@ from .app_icon import (
     resolve_app_ico_path,
     resolve_app_icon_path,
 )
+from .channel_widgets import (
+    ChannelAvatarWidget,
+    ChannelKpiCard,
+    ChannelListCard,
+    DangerConfirmDialog,
+    UploadBreakdownBar,
+    channel_connection_state,
+    format_compact_number,
+    make_channel_avatar_icon,
+    render_channel_avatar_pixmap,
+    resolve_channel_handle,
+    resolve_verified_channel_id,
+    resolve_youtube_url,
+)
 from .circular_progress import CircularProgressWidget
 from .drop_zone import VideoDropZone
 from .quick_monthly_calendar import QuickMonthlyCalendar
@@ -12,9 +26,13 @@ from .quick_upload_controls import (
     _CalendarPopupCommitFilter,
     _IgnoreUnfocusedWheelFilter,
     _ScheduleDateEdit,
+    _ScheduleThumbBatchRunnable,
+    _ScheduleThumbBatchSignals,
     _ThumbBatchDecodeRunnable,
     _ThumbBatchDecodeSignals,
     _TimezoneComboBox,
+    compute_video_frame_cache_key,
+    make_video_thumb_placeholder_pixmap,
 )
 from .quick_upload_widgets import (
     NAV_ICON_MAP,
@@ -42,13 +60,26 @@ from .sidebar import Sidebar
 from .stat_card import StatCard
 from .status_badge import StatusBadge, badge_colors_for_status
 from .stepper_bar import StepperBar
+from .template_widgets import (
+    CharQuotaBar,
+    TemplateElidedLabel,
+    TemplateIconBadge,
+    TemplateListCard,
+    VersionTimelineCard,
+    resolve_category_visual,
+)
 from .tutorial_overlay import TutorialOverlay, TutorialStep
 from .video_preview_player import VideoPreviewPlayer
 
 __all__ = [
     "ActivityTimelineWidget",
     "AutoSizeStackedWidget",
+    "ChannelAvatarWidget",
+    "ChannelKpiCard",
+    "ChannelListCard",
+    "CharQuotaBar",
     "CircularProgressWidget",
+    "DangerConfirmDialog",
     "EmptyStateWidget",
     "FlowLayout",
     "MediaGridCard",
@@ -64,28 +95,45 @@ __all__ = [
     "StatPill",
     "StatusBadge",
     "StepperBar",
+    "TemplateElidedLabel",
+    "TemplateIconBadge",
+    "TemplateListCard",
     "TutorialOverlay",
     "TutorialStep",
+    "UploadBreakdownBar",
+    "VersionTimelineCard",
     "VideoDropZone",
     "VideoPreviewPlayer",
     "_CalendarPopupCommitFilter",
     "_IgnoreUnfocusedWheelFilter",
     "_ScheduleDateEdit",
+    "_ScheduleThumbBatchRunnable",
+    "_ScheduleThumbBatchSignals",
     "_ThumbBatchDecodeRunnable",
     "_ThumbBatchDecodeSignals",
     "_TimezoneComboBox",
+    "compute_video_frame_cache_key",
+    "make_video_thumb_placeholder_pixmap",
     "apply_windows_taskbar_icon",
     "badge_colors_for_status",
+    "channel_connection_state",
+    "format_compact_number",
     "format_duration",
     "format_file_size",
     "load_app_icon",
     "load_app_pixmap",
+    "make_channel_avatar_icon",
     "make_divider",
     "make_field_group",
     "make_icon",
     "make_page_title_icon",
     "make_rounded_pixmap",
     "make_vdivider",
+    "render_channel_avatar_pixmap",
     "resolve_app_ico_path",
     "resolve_app_icon_path",
+    "resolve_category_visual",
+    "resolve_channel_handle",
+    "resolve_verified_channel_id",
+    "resolve_youtube_url",
 ]

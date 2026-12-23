@@ -5,7 +5,7 @@ from __future__ import annotations
 from pathlib import Path
 
 from services import CoreClient, EventListener, WorkerManager
-from ui.dialogs import ChannelUploadSettingsDialog, CreateUploadTaskV4Dialog
+from ui.dialogs import ChannelUploadSettingsDialog
 from ui.main_window import MainWindow
 from ytbs_workers.security import CredentialStore, InMemoryCredentialBackend
 
@@ -101,22 +101,16 @@ def test_phase4_desktop_ui_channels_queue_history_and_reports(
         qtbot.addWidget(win)
         win.show()
 
-        # 1. Channels page shows verified auth status & ChannelUploadSettingsDialog builds valid payload
+        # 1. Channels page displays redesigned card list & ChannelUploadSettingsDialog builds valid payload
         win.switch_page("channels")
         ch_page = win.pages["channels"]
-        qtbot.waitUntil(lambda: ch_page._table.rowCount() == 1, timeout=5000)
+        qtbot.waitUntil(lambda: len(ch_page._channel_cards) == 1, timeout=5000)
         settings = core.call("GET_CHANNEL_UPLOAD_SETTINGS", {"channel_id": cid})
         us_dlg = ChannelUploadSettingsDialog(ch, settings, parent=win)
         qtbot.addWidget(us_dlg)
         assert us_dlg.payload()["confirmation_mode"] == "manual_confirmation"
 
-        # 2. CreateUploadTaskV4Dialog builds valid real task payload
-        vids = core.call("LIST_VIDEOS", {})["videos"]
-        ct_dlg = CreateUploadTaskV4Dialog(vids, [ch], parent=win)
-        qtbot.addWidget(ct_dlg)
-        assert ct_dlg.payload()["is_simulated"] is False
-
-        # 3. Upload Queue defaults to Pending & Active (hides completed tasks), and Completed filter shows REAL task
+        # 2. Upload Queue defaults to Pending & Active (hides completed tasks), and Completed filter shows REAL task
         win.switch_page("upload_queue")
         uq_page = win.pages["upload_queue"]
         assert uq_page._state_filter.currentData() == "pending_active"
@@ -143,6 +137,10 @@ def test_phase4_desktop_ui_channels_queue_history_and_reports(
         assert idx_chrome >= 0
         set_page._browser_channel.setCurrentIndex(idx_chrome)
         set_page._save_settings()
+        qtbot.waitUntil(
+            lambda: (core.call("GET_SETTINGS", {}).get("settings") or {}).get("browser.channel") == "chrome",
+            timeout=5000,
+        )
         saved_settings = core.call("GET_SETTINGS", {})["settings"]
         assert saved_settings.get("browser.channel") == "chrome"
     finally:

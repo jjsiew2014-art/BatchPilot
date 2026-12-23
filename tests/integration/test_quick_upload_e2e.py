@@ -242,13 +242,13 @@ def test_b_quick_upload_ui_config_playlists_audience_tags_srt_and_screenshots(
 
     core, _events, workers, win = _boot_styled_stack(data_dir, qtbot)
     try:
-        # 1. Default landing page is Dashboard and sidebar shows streamlined 8 Primary + Settings without + Advanced
+        # 1. Default landing page is Dashboard and sidebar shows streamlined 7 Primary + Settings without + Advanced
         from ui.components.sidebar import ADVANCED_NAV_ITEMS, PRIMARY_NAV_ITEMS
 
         assert [k for k, _ in PRIMARY_NAV_ITEMS[:2]] == ["dashboard", "quick_upload"]
         assert "channels" in [k for k, _ in PRIMARY_NAV_ITEMS]
         assert "descriptions" in [k for k, _ in PRIMARY_NAV_ITEMS]
-        assert "video_library" in [k for k, _ in PRIMARY_NAV_ITEMS]
+        assert "video_library" not in [k for k, _ in PRIMARY_NAV_ITEMS]
         assert "publishing_calendar" in [k for k, _ in PRIMARY_NAV_ITEMS]
         assert ADVANCED_NAV_ITEMS == []
         assert getattr(win, "_current_page_key") == "dashboard"
@@ -258,7 +258,6 @@ def test_b_quick_upload_ui_config_playlists_audience_tags_srt_and_screenshots(
             "quick_upload",
             "channels",
             "descriptions",
-            "video_library",
             "upload_queue",
             "publishing_calendar",
             "history",

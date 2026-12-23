@@ -39,6 +39,7 @@ def badge_colors_for_status(status: str) -> tuple[str, str, str]:
         "queued",
         "imported",
         "ready",
+        "success",
     ):
         return ("#ECFDF5", "#6EE7B7", "#047857") if light else ("#132E26", "#246B54", "#38C998")
     if key in (

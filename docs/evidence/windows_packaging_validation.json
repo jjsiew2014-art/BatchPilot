@@ -1,13 +1,14 @@
 {
-  "executed_at_utc": "2026-12-15T02:44:33.993723+00:00",
-  "setup_exe": "YTBatchStudio-1.0.5-win64-setup-UNSIGNED.exe",
-  "setup_size_mb": 133.5,
+  "executed_at_utc": "2026-12-23T02:02:21.438130+00:00",
+  "setup_exe": "YTBatchStudio-1.1.1-win64-setup-UNSIGNED.exe",
+  "setup_size_mb": 124.59,
   "signed": false,
   "steps": {
     "fresh_silent_install": "PASS",
     "privacy_no_personal_data_bundled": "PASS",
     "installed_core_ipc_and_db": "PASS",
     "frozen_desktop_exe_startup": "PASS",
+    "native_video_preview_initialization": "PASS",
     "upgrade_preserves_user_data": "PASS",
     "clean_silent_uninstall": "PASS"
   },

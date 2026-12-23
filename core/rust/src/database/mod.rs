@@ -25,6 +25,7 @@ const MIGRATION_015: &str = include_str!("../../../../migrations/015_upload_task
 const MIGRATION_016: &str = include_str!("../../../../migrations/016_channel_playlists_sort_order.sql");
 const MIGRATION_017: &str = include_str!("../../../../migrations/017_upload_task_multi_playlists.sql");
 const MIGRATION_018: &str = include_str!("../../../../migrations/018_upload_task_altered_content.sql");
+const MIGRATION_019: &str = include_str!("../../../../migrations/019_channel_metadata_cache.sql");
 
 struct MigrationSpec {
     version: i64,
@@ -122,6 +123,11 @@ const MIGRATIONS: &[MigrationSpec] = &[
         version: 18,
         name: "018_upload_task_altered_content",
         sql: MIGRATION_018,
+    },
+    MigrationSpec {
+        version: 19,
+        name: "019_channel_metadata_cache",
+        sql: MIGRATION_019,
     },
 ];
 

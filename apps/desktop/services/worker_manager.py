@@ -9,6 +9,7 @@ import random
 import threading
 import uuid
 from collections.abc import Callable
+from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any
 
@@ -51,6 +52,11 @@ from ytbs_workers.upload import (
     UploadProgress,
     UploadRequest,
     UploadResult,
+)
+from ytbs_workers.youtube_studio.pages.studio_home_page import (
+    build_public_channel_about_url,
+    fetch_public_channel_metadata_http,
+    merge_channel_metadata,
 )
 from ytbs_workers.youtube_studio.services import (
     ChannelIdentityResult,
@@ -114,6 +120,7 @@ class WorkerManager:
         self._report_exporter = ReportExporter(reports_dir)
         self._diagnostics_dir = Path(reports_dir).parent / "diagnostics"
         self._profiles_dir = Path(reports_dir).parent / "profiles"
+        self._avatars_dir = Path(reports_dir).parent / "cache" / "avatars"
         self._profile_manager = BrowserProfileManager(self._profiles_dir)
         self._folder_watcher = FolderWatcherService(self._core)
         self._notification_service = NotificationService(self._core, adapter=notification_adapter)
@@ -654,6 +661,114 @@ class WorkerManager:
 
         self._submit(_run, on_success=on_success, on_error=on_error)
 
+    def _cache_channel_avatar(self, channel_id: str, avatar_url: str | None) -> str | None:
+        """Safely download a public channel avatar image (no cookies/secrets, max 5 MB) into cache/avatars."""
+        if not avatar_url or not str(avatar_url).startswith(("http://", "https://")):
+            return None
+        try:
+            import urllib.request
+
+            req = urllib.request.Request(
+                str(avatar_url),
+                headers={"User-Agent": "BatchPilot/1.1"},
+            )
+            with urllib.request.urlopen(req, timeout=8) as resp:  # noqa: S310
+                ctype = str(resp.headers.get("Content-Type") or "").lower()
+                if ctype and not ctype.startswith("image/"):
+                    return None
+                data = resp.read(5 * 1024 * 1024 + 1)
+                if not data or len(data) > 5 * 1024 * 1024:
+                    return None
+            ext = ".jpg"
+            if "png" in ctype:
+                ext = ".png"
+            elif "webp" in ctype:
+                ext = ".webp"
+            elif "gif" in ctype:
+                ext = ".gif"
+            self._avatars_dir.mkdir(parents=True, exist_ok=True)
+            safe_id = "".join(ch for ch in str(channel_id) if ch.isalnum() or ch in ("-", "_")) or "channel"
+            dest = self._avatars_dir / f"{safe_id}{ext}"
+            tmp = self._avatars_dir / f".{safe_id}.tmp"
+            tmp.write_bytes(data)
+            tmp.replace(dest)
+            return str(dest)
+        except Exception:
+            return None
+
+    def sync_channel_public_metadata_async(
+        self,
+        channel: dict[str, Any],
+        *,
+        verified_channel_id: str | None = None,
+        verified_channel_handle: str | None = None,
+        on_success: Callable[[dict[str, Any]], None],
+        on_error: Callable[[Exception], None],
+    ) -> None:
+        """Fast lightweight sync of public avatar, subscribers, videos, views, and bio via /about ytInitialData."""
+
+        def _run(_sig: _TaskSignals) -> dict[str, Any]:
+            cid = str(channel["id"])
+            ch_url = str(channel.get("url") or "")
+            prof_info = self._core.call("GET_BROWSER_PROFILE_INFO", {"channel_id": cid})
+            about_url = build_public_channel_about_url(
+                channel_id=verified_channel_id or prof_info.get("verified_channel_id") or prof_info.get("expected_youtube_channel_id"),
+                channel_handle=verified_channel_handle or prof_info.get("verified_channel_handle"),
+                channel_url=ch_url,
+            )
+            if not about_url:
+                return {"synced": False, "reason": "no_public_url", "message": "No YouTube channel URL or ID available to sync."}
+
+            meta = fetch_public_channel_metadata_http(about_url)
+            avatar_cache_path = (
+                self._cache_channel_avatar(cid, meta.get("avatar_url"))
+                if meta.get("avatar_url")
+                else None
+            )
+            has_meta = any(
+                meta.get(k) is not None
+                for k in ("subscriber_count", "video_count", "total_views", "channel_description")
+            ) or avatar_cache_path is not None
+
+            if not has_meta:
+                return {
+                    "synced": False,
+                    "reason": "empty_metadata",
+                    "message": "Could not read public stats from YouTube /about page. Try 'Verify Identity' in Settings.",
+                }
+
+            now_iso = datetime.now(timezone.utc).isoformat()
+            self._core.call(
+                "UPDATE_BROWSER_PROFILE_AUTH",
+                {
+                    "channel_id": cid,
+                    "auth_status": str(prof_info.get("auth_status") or "not_configured"),
+                    "auth_message": str(prof_info.get("auth_message") or ""),
+                    "avatar_cache_path": avatar_cache_path,
+                    "subscriber_count": meta.get("subscriber_count"),
+                    "video_count": meta.get("video_count"),
+                    "total_views": meta.get("total_views"),
+                    "channel_description": meta.get("channel_description"),
+                    "metadata_synced_at": now_iso,
+                },
+            )
+            parts = []
+            if meta.get("subscriber_count") is not None:
+                parts.append(f"{meta['subscriber_count']:,} subscribers")
+            if meta.get("video_count") is not None:
+                parts.append(f"{meta['video_count']:,} videos")
+            if meta.get("total_views") is not None:
+                parts.append(f"{meta['total_views']:,} views")
+            summary = ", ".join(parts) if parts else "avatar/description updated"
+            return {
+                "synced": True,
+                "about_url": about_url,
+                "metadata": meta,
+                "message": f"Synced '{channel.get('name', '')}': {summary}.",
+            }
+
+        self._submit(_run, on_success=on_success, on_error=on_error)
+
     def verify_channel_identity_async(
         self,
         channel: dict[str, Any],
@@ -704,6 +819,59 @@ class WorkerManager:
                         studio_url=target_url,
                         navigate=True,
                     )
+                    if res.verified and any(
+                        getattr(res, fld) is None
+                        for fld in (
+                            "observed_avatar_url",
+                            "observed_subscriber_count",
+                            "observed_video_count",
+                            "observed_total_views",
+                            "observed_channel_description",
+                        )
+                    ):
+                        about_url = build_public_channel_about_url(
+                            channel_id=res.observed_channel_id or expected_uc_id,
+                            channel_handle=res.observed_channel_handle or settings.get("expected_youtube_channel_handle"),
+                            channel_url=ch_url,
+                        )
+                        if about_url:
+                            cur_meta = {
+                                "avatar_url": res.observed_avatar_url,
+                                "subscriber_count": res.observed_subscriber_count,
+                                "video_count": res.observed_video_count,
+                                "total_views": res.observed_total_views,
+                                "channel_description": res.observed_channel_description,
+                            }
+                            http_meta = fetch_public_channel_metadata_http(about_url)
+                            merged = merge_channel_metadata(cur_meta, http_meta)
+                            res = res.model_copy(
+                                update={
+                                    "observed_avatar_url": merged.get("avatar_url"),
+                                    "observed_subscriber_count": merged.get("subscriber_count"),
+                                    "observed_video_count": merged.get("video_count"),
+                                    "observed_total_views": merged.get("total_views"),
+                                    "observed_channel_description": merged.get("channel_description"),
+                                }
+                            )
+
+                    avatar_cache_path = (
+                        self._cache_channel_avatar(cid, res.observed_avatar_url)
+                        if res.verified and res.observed_avatar_url
+                        else None
+                    )
+                    has_meta = any(
+                        x is not None
+                        for x in (
+                            avatar_cache_path,
+                            res.observed_subscriber_count,
+                            res.observed_video_count,
+                            res.observed_total_views,
+                            res.observed_channel_description,
+                        )
+                    )
+                    metadata_synced_at = (
+                        datetime.now(timezone.utc).isoformat() if (res.verified and has_meta) else None
+                    )
                     self._core.call(
                         "UPDATE_BROWSER_PROFILE_AUTH",
                         {
@@ -715,8 +883,24 @@ class WorkerManager:
                             "auth_message": res.message,
                             "browser_version": sess.browser_version or None,
                             "playwright_version": sess.playwright_version or None,
+                            "avatar_cache_path": avatar_cache_path,
+                            "subscriber_count": res.observed_subscriber_count,
+                            "video_count": res.observed_video_count,
+                            "total_views": res.observed_total_views,
+                            "channel_description": res.observed_channel_description,
+                            "metadata_synced_at": metadata_synced_at,
                         },
                     )
+                    if res.verified:
+                        parts = []
+                        if res.observed_subscriber_count is not None:
+                            parts.append(f"{res.observed_subscriber_count:,} subs")
+                        if res.observed_video_count is not None:
+                            parts.append(f"{res.observed_video_count:,} videos")
+                        if res.observed_total_views is not None:
+                            parts.append(f"{res.observed_total_views:,} views")
+                        if parts:
+                            res = res.model_copy(update={"message": f"{res.message} · {', '.join(parts)}"})
                     return res
                 finally:
                     await bm.close_all()

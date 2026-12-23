@@ -88,13 +88,12 @@ def test_phase5_desktop_ui_all_14_pages_recovery_watch_history_reports_settings(
         qtbot.addWidget(win)
         win.show()
 
-        # 1. Verify all 9 active navigation pages open cleanly
+        # 1. Verify all 8 active navigation pages open cleanly
         for key in (
             "dashboard",
             "quick_upload",
             "channels",
             "descriptions",
-            "video_library",
             "upload_queue",
             "publishing_calendar",
             "history",
@@ -103,20 +102,15 @@ def test_phase5_desktop_ui_all_14_pages_recovery_watch_history_reports_settings(
             win.switch_page(key)
             qtbot.wait(20)
 
-        # 2. Channels page displays multi-channel overview (15 columns incl. Account Group)
+        # 2. Channels page displays redesigned KPI cards, visual channel card list, and 3-tab Inspector
         win.switch_page("channels")
         ch_page = win.pages["channels"]
-        qtbot.waitUntil(lambda: ch_page._table.rowCount() == 1, timeout=5000)
-        assert ch_page._table.columnCount() == 15
+        qtbot.waitUntil(lambda: len(ch_page._channel_cards) == 1, timeout=5000)
+        assert ch_page._kpi_total._value_lbl.text() == "1"
+        assert len(ch_page._tab_btns) == 3
+        assert ch_page._insp_stack.count() == 3
 
-        # 3. Video Library Watch Folders mode displays configured watch folder
-        win.switch_page("video_library")
-        vl_page = win.pages["video_library"]
-        vl_page.set_view_mode("watch_folders")
-        qtbot.waitUntil(lambda: vl_page._watch_table.rowCount() == 1, timeout=5000)
-        vl_page.set_view_mode("library")
-
-        # 4. Upload Queue lists interrupted task, runs merged diagnostic, and executes safe retry
+        # 3. Upload Queue lists interrupted task, runs merged diagnostic, and executes safe retry
         win.switch_page("upload_queue")
         uq_page = win.pages["upload_queue"]
         qtbot.waitUntil(lambda: uq_page._table.rowCount() == 1, timeout=5000)
@@ -170,7 +164,6 @@ def test_phase5_desktop_ui_all_14_pages_recovery_watch_history_reports_settings(
             "quick_upload",
             "channels",
             "descriptions",
-            "video_library",
             "upload_queue",
             "publishing_calendar",
             "history",
@@ -298,7 +291,6 @@ def test_video_tables_extended_selection_and_history_stretch(qtbot, tmp_path: Pa
 
         tables = [
             win.pages["quick_upload"].preview_table,
-            win.pages["video_library"]._table,
             win.pages["upload_queue"]._table,
             win.pages["history"]._table,
         ]
@@ -341,9 +333,11 @@ def test_video_tables_extended_selection_and_history_stretch(qtbot, tmp_path: Pa
         core.stop()
 
 
-def test_upload_queue_upload_selected_and_remove_selected(qtbot, tmp_path: Path) -> None:
+def test_upload_queue_upload_selected_and_remove_selected(qtbot, tmp_path: Path, monkeypatch) -> None:
     """Verify Upload Selected (same-channel batch upload) and Remove Selected (multi-task delete) in Upload Queue."""
     from PySide6.QtCore import Qt
+
+    from ui.components.channel_widgets import DangerConfirmDialog
 
     data_dir = tmp_path / "appdata_uq_actions"
     reports_dir = data_dir / "reports"
@@ -405,10 +399,13 @@ def test_upload_queue_upload_selected_and_remove_selected(qtbot, tmp_path: Path)
         uq.refresh()
         qtbot.waitUntil(lambda: uq._table.rowCount() == 3, timeout=5000)
 
-        # Verify header button order: Remove Selected < Dispatch Due ... Create Upload Task < Upload Selected
+        # Verify header button order: Remove Selected | Dispatch Due | Refresh | Upload Selected
         hdr_btns = [b.text() for b in uq.findChildren(type(uq._hdr_remove_selected_btn)) if b.parent() is uq._hdr_remove_selected_btn.parent()]
         assert hdr_btns.index("Remove Selected") == hdr_btns.index("Dispatch Due") - 1
-        assert hdr_btns.index("Upload Selected") == hdr_btns.index("Create Upload Task") + 1
+        assert hdr_btns.index("Dispatch Due") == hdr_btns.index("Refresh") - 1
+        assert hdr_btns[-1] == "Upload Selected"
+        assert "Simulated Task" not in hdr_btns
+        assert "Create Upload Task" not in hdr_btns
         assert not uq._hdr_upload_selected_btn.icon().isNull()
 
         # Spy on batch upload + notifications
@@ -446,7 +443,8 @@ def test_upload_queue_upload_selected_and_remove_selected(qtbot, tmp_path: Path)
         assert len(batch_calls) == 1
         assert set(batch_calls[0]) == {t1["id"], t2["id"]}
 
-        # 3. Click Remove Selected -> removes both selected tasks (leaving only t3)
+        # 3. Click Remove Selected -> confirms via DangerConfirmDialog and removes both selected tasks (leaving only t3)
+        monkeypatch.setattr(DangerConfirmDialog, "exec", lambda _self: DangerConfirmDialog.DialogCode.Accepted)
         uq._hdr_remove_selected_btn.click()
         qtbot.waitUntil(lambda: uq._table.rowCount() == 1, timeout=5000)
         assert uq._filtered_tasks[0]["id"] == t3["id"]

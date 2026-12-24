@@ -120,7 +120,7 @@ def test_phase4_desktop_ui_channels_queue_history_and_reports(
         assert idx_comp >= 0
         uq_page._state_filter.setCurrentIndex(idx_comp)
         qtbot.waitUntil(lambda: uq_page._table.rowCount() >= 1, timeout=5000)
-        assert uq_page._table.item(0, 7).text() == "UI_YT_ID_999"
+        assert uq_page._table.item(0, 6).text() == "UI_YT_ID_999"
 
         # 4. Upload History page displays YouTube Video ID, URL & 5-axis verification evidence
         win.switch_page("history")

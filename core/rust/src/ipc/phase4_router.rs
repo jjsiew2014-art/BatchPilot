@@ -1,7 +1,8 @@
 use crate::services::{AppContext, ServiceError};
 use crate::upload::models::{
     AssignThumbnailInput, CreateUploadTaskV4Input, RecordArtifactInput, RecordVerificationInput,
-    UpdateBrowserProfileAuthInput, UpdateUploadStageInput, UpsertChannelUploadSettingsInput,
+    UpdateBrowserProfileAuthInput, UpdateTasksAutoUploadInput, UpdateUploadStageInput,
+    UpsertChannelUploadSettingsInput,
 };
 use crate::upload::{repo, service};
 use chrono::Utc;
@@ -347,6 +348,32 @@ pub async fn dispatch_phase4(
         "DISPATCH_DUE_SCHEDULED_PUBLICATIONS" => {
             let limit = payload.get("limit").and_then(|v| v.as_i64()).unwrap_or(20);
             service::dispatch_due_scheduled_publications(ctx, limit).await?
+        }
+        "UPDATE_TASKS_AUTO_UPLOAD_SCHEDULE" => {
+            let input: UpdateTasksAutoUploadInput = parse_payload(payload)?;
+            let tasks = service::update_tasks_auto_upload_schedule(ctx, input).await?;
+            json!({ "tasks": tasks })
+        }
+        "CLAIM_DUE_AUTO_UPLOAD_TASKS" => {
+            let grace = payload
+                .get("grace_minutes")
+                .and_then(|v| v.as_i64())
+                .unwrap_or(30);
+            service::claim_due_auto_upload_tasks(ctx, grace).await?
+        }
+        "GET_AUTO_UPLOAD_SUMMARY" => service::get_auto_upload_summary(ctx).await?,
+        "RELEASE_CLAIMED_AUTO_UPLOAD_TASKS" => {
+            let task_ids: Vec<String> = payload
+                .get("task_ids")
+                .and_then(|v| v.as_array())
+                .map(|arr| {
+                    arr.iter()
+                        .filter_map(|v| v.as_str().map(ToString::to_string))
+                        .collect()
+                })
+                .unwrap_or_default();
+            let released = service::release_claimed_auto_upload_tasks(ctx, task_ids).await?;
+            json!({ "released": released })
         }
         "GET_UPLOAD_REPORT_SUMMARY" => {
             let rep = service::get_upload_report_summary(ctx).await?;

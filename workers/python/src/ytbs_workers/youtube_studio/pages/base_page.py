@@ -2,11 +2,75 @@
 
 from __future__ import annotations
 
+import asyncio
 from typing import Any
 
 from ytbs_workers.browser import BrowserError, BrowserManager
 
 from ..selectors import STUDIO_SELECTORS, resolve_first_locator
+
+
+async def ensure_page_active(page: Any, *, force: bool = False) -> bool:
+    """Invoke BrowserManager's attached non-activating minimize guard hook if present."""
+    if page is None:
+        return False
+    hook = getattr(page, "_ytbs_ensure_active", None)
+    if not callable(hook):
+        return False
+    try:
+        return bool(await hook(force=force))
+    except Exception:
+        return False
+
+
+async def wait_for_render_frame(
+    page: Any,
+    *,
+    frames: int = 2,
+    min_ms: int = 0,
+    timeout_ms: int = 1500,
+) -> None:
+    """Wait for at least `min_ms` and `frames` requestAnimationFrame ticks (bounded by `timeout_ms`).
+
+    Ensures YouTube Studio Polymer/Lit `afterNextRender` updates and layout calculations settle
+    before querying `getBoundingClientRect()` or clicking controls, without stalling on slow frames.
+    """
+    if page is None:
+        return
+    if min_ms > 0:
+        try:
+            if hasattr(page, "wait_for_timeout"):
+                await page.wait_for_timeout(min_ms)
+            else:
+                await asyncio.sleep(min_ms / 1000.0)
+        except Exception:
+            pass
+    if not hasattr(page, "evaluate"):
+        return
+    try:
+        await asyncio.wait_for(
+            page.evaluate(
+                """(n) => new Promise((res) => {
+                    if (typeof requestAnimationFrame !== "function") {
+                        res(true);
+                        return;
+                    }
+                    let count = 0;
+                    function step() {
+                        if (++count >= n) {
+                            res(true);
+                        } else {
+                            requestAnimationFrame(step);
+                        }
+                    }
+                    requestAnimationFrame(step);
+                })""",
+                max(1, int(frames)),
+            ),
+            timeout=max(0.2, float(timeout_ms) / 1000.0),
+        )
+    except Exception:
+        pass
 
 
 async def is_locator_disabled(locator: Any) -> bool:
@@ -50,10 +114,24 @@ async def safe_click(locator: Any, *, timeout_ms: int = 8000, allow_disabled: bo
             "STUDIO_CONTROL_DISABLED",
             "Target YouTube Studio control is disabled and cannot be clicked.",
         )
+    page = getattr(locator, "page", None)
+    if page is not None:
+        await ensure_page_active(page)
     try:
-        await locator.scroll_into_view_if_needed(timeout=1500)
+        await locator.scroll_into_view_if_needed(timeout=3000)
     except Exception:
-        pass
+        try:
+            await locator.evaluate(
+                """(el) => {
+                    if (el && el.isConnected && typeof el.scrollIntoView === "function") {
+                        el.scrollIntoView({ block: "center", inline: "nearest", behavior: "instant" });
+                    }
+                }"""
+            )
+            if page is not None:
+                await wait_for_render_frame(page, frames=1, timeout_ms=800)
+        except Exception:
+            pass
     try:
         await locator.click(timeout=timeout_ms)
         return
@@ -68,7 +146,7 @@ async def safe_click(locator: Any, *, timeout_ms: int = 8000, allow_disabled: bo
                 raise first_exc
             clicked = await locator.evaluate(
                 """(el, allowDis) => {
-                    if (!el) return false;
+                    if (!el || el.isConnected === false) return false;
                     const isDis = (n) => n && (
                         n.disabled === true ||
                         n.hasAttribute("disabled") ||
@@ -238,6 +316,20 @@ class BaseStudioPage:
         allow_disabled: bool = False,
     ) -> None:
         await safe_click(locator, timeout_ms=timeout_ms, allow_disabled=allow_disabled)
+
+    async def ensure_page_active(self, *, force: bool = False) -> bool:
+        return await ensure_page_active(self.page, force=force)
+
+    async def wait_for_render_frame(
+        self,
+        *,
+        frames: int = 2,
+        min_ms: int = 0,
+        timeout_ms: int = 1500,
+    ) -> None:
+        await wait_for_render_frame(
+            self.page, frames=frames, min_ms=min_ms, timeout_ms=timeout_ms
+        )
 
     async def read_active_wizard_step(self) -> str:
         """Identify the currently active upload wizard step across Real and Mock YouTube Studio.

@@ -34,7 +34,7 @@ from PySide6.QtWidgets import (
 from services.core_client import CoreClient
 from ui.components import StatusBadge, make_icon, make_page_title_icon, make_vdivider
 from ui.dialogs import ConflictResolutionDialog, CreateScheduleDialog
-from ui.i18n import tr
+from ui.i18n import get_language, tr
 from ui.styles.theme_manager import is_light_theme
 
 MIME_PUB_TYPE = "application/x-ytbs-publication"
@@ -350,7 +350,6 @@ class _DayOverflowDialog(QDialog):
 
 class _CalendarDropCell(QFrame):
     publication_dropped = Signal(str, str, str)  # pub_id, target_ymd, target_hhmm
-    create_requested = Signal(str)  # target_ymd
     overflow_requested = Signal(str, list)  # day_ymd, all_pubs
 
     def __init__(
@@ -400,15 +399,8 @@ class _CalendarDropCell(QFrame):
                 )
                 lbl.setStyleSheet(f"font-size: 11px; font-weight: 600; color: {color};")
 
-            add_btn = QPushButton("+")
-            add_btn.setObjectName("CalDayAddBtn")
-            add_btn.setFixedSize(18, 18)
-            add_btn.setCursor(Qt.CursorShape.PointingHandCursor)
-            add_btn.setToolTip(f"Schedule publication on {day_ymd}")
-            add_btn.clicked.connect(lambda: self.create_requested.emit(self.day_ymd))
             hdr.addWidget(lbl)
             hdr.addStretch(1)
-            hdr.addWidget(add_btn)
             self._layout.addLayout(hdr)
 
         self._chips_layout = QVBoxLayout()
@@ -428,11 +420,6 @@ class _CalendarDropCell(QFrame):
             more_btn.setCursor(Qt.CursorShape.PointingHandCursor)
             more_btn.clicked.connect(lambda: self.overflow_requested.emit(self.day_ymd, self._pubs))
             self._chips_layout.addWidget(more_btn)
-
-    def mouseDoubleClickEvent(self, event) -> None:  # noqa: N802
-        if event.button() == Qt.MouseButton.LeftButton:
-            self.create_requested.emit(self.day_ymd)
-        super().mouseDoubleClickEvent(event)
 
     def _set_drag_over(self, active: bool) -> None:
         self.setProperty("dragOver", active)
@@ -528,17 +515,6 @@ class PublishingCalendarPage(QWidget):
         tbox.addWidget(sub)
         hdr_lay.addLayout(tbox, 1)
 
-        due_btn = QPushButton("Check Due Now")
-        due_btn.setObjectName("SecondaryButton")
-        due_btn.setIcon(make_icon("check_all", "#CBD5E1", 13))
-        due_btn.clicked.connect(self._run_due_tick)
-        hdr_lay.addWidget(due_btn)
-
-        new_btn = QPushButton("Schedule Publication")
-        new_btn.setObjectName("PrimaryButton")
-        new_btn.setIcon(make_icon("plus", "#FFFFFF", 13))
-        new_btn.clicked.connect(lambda: self._open_create_dialog(None))
-        hdr_lay.addWidget(new_btn)
         root.addWidget(hdr_bar)
 
         # 2. Google Calendar-style Navigation Toolbar
@@ -966,7 +942,8 @@ class PublishingCalendarPage(QWidget):
     def refresh(self) -> None:
         self._core.call_async("LIST_CHANNELS", {}, on_success=self._on_channels_loaded)
         self._core.call_async("LIST_CHANNEL_SCHEDULE_PROFILES", {}, on_success=self._on_profiles_loaded)
-        self._core.call_async("LIST_VIDEOS", {"limit": 500, "offset": 0}, on_success=self._on_videos_loaded)
+        if not self._videos:
+            self._core.call_async("LIST_VIDEOS", {"limit": 500, "offset": 0}, on_success=self._on_videos_loaded)
         self._load_publications()
 
     def _on_channels_loaded(self, res: dict[str, Any]) -> None:
@@ -1069,7 +1046,32 @@ class PublishingCalendarPage(QWidget):
                 w.setParent(None)
                 w.deleteLater()
 
-    def _render_current_view(self) -> None:
+    def _render_current_view(self, *, force_rebuild: bool = False) -> None:
+        render_fp = (
+            self._view_mode,
+            self._anchor_date.isoformat(),
+            bool(is_light_theme()),
+            get_language(),
+            str(self._selected_pub["id"]) if self._selected_pub else "",
+            tuple(
+                (
+                    str(p.get("id") or ""),
+                    str(p.get("title") or ""),
+                    str(p.get("status") or ""),
+                    str(p.get("scheduled_at_utc") or ""),
+                    str(p.get("local_datetime") or ""),
+                    str(p.get("channel_id") or ""),
+                    str(p.get("channel_name") or ""),
+                    str(p.get("validation_status") or ""),
+                    int(p.get("conflict_count") or 0),
+                )
+                for p in self._publications
+            ),
+        )
+        if not force_rebuild and render_fp == getattr(self, "_last_cal_render_fp", None):
+            return
+        self._last_cal_render_fp = render_fp
+
         self._chips_by_pub_id.clear()
         if self._view_mode == "month":
             self._render_month_view()
@@ -1111,7 +1113,6 @@ class PublishingCalendarPage(QWidget):
                     )
                     cell.setMinimumHeight(98)
                     cell.publication_dropped.connect(self.move_publication_to_slot)
-                    cell.create_requested.connect(self._open_create_dialog)
                     cell.overflow_requested.connect(self._open_day_overflow)
 
                     day_pubs = grouped.get(ymd, [])
@@ -1155,7 +1156,6 @@ class PublishingCalendarPage(QWidget):
                 )
                 cell.setMinimumHeight(460)
                 cell.publication_dropped.connect(self.move_publication_to_slot)
-                cell.create_requested.connect(self._open_create_dialog)
                 for pub in grouped.get(ymd, []):
                     chip = _DraggableEventChip(
                         pub,
@@ -1204,7 +1204,6 @@ class PublishingCalendarPage(QWidget):
                 )
                 cell.setMinimumHeight(68)
                 cell.publication_dropped.connect(self.move_publication_to_slot)
-                cell.create_requested.connect(self._open_create_dialog)
                 for pub in day_pubs:
                     dt = str(pub.get("intended_local_datetime") or "")
                     try:
@@ -1563,8 +1562,12 @@ class PublishingCalendarPage(QWidget):
         title = str(pub.get("title") or pub.get("video_filename") or pub.get("id") or "")
         ans = QMessageBox.question(
             self,
-            "Delete Scheduled Publication",
-            f"Permanently delete scheduled publication '{title}' from the Publishing Calendar?",
+            tr("Delete Scheduled Publication"),
+            tr(
+                f"Permanently delete scheduled publication '{title}' from the Publishing Calendar?\n\n"
+                "Any linked Upload History record will also be deleted. "
+                "Local video files and already uploaded YouTube videos are not deleted."
+            ),
         )
         if ans != QMessageBox.StandardButton.Yes:
             return
@@ -1572,11 +1575,11 @@ class PublishingCalendarPage(QWidget):
         self._core.call_async(
             "DELETE_SCHEDULED_PUBLICATION",
             {"id": pub_id},
-            on_success=lambda _r: self._on_publication_deleted(pub_id, title),
+            on_success=lambda r: self._on_publication_deleted(pub_id, title, r),
             on_error=lambda err: self._notify(f"Delete failed: {err}", True),
         )
 
-    def _on_publication_deleted(self, pub_id: str, title: str) -> None:
+    def _on_publication_deleted(self, pub_id: str, title: str, res: Any = None) -> None:
         if self._selected_pub and str(self._selected_pub.get("id")) == pub_id:
             self._selected_pub = None
             self.det_title.setText("Select a scheduled item")
@@ -1586,7 +1589,17 @@ class PublishingCalendarPage(QWidget):
             self.det_val_badge.set_status("—", "draft")
             self.btn_mark_completed.setVisible(False)
             self._inspector_drawer.setVisible(False)
-        self._notify(f"Deleted scheduled publication '{title}'.")
+        linked_cnt = (
+            len(res.get("deleted_task_ids") or []) if isinstance(res, dict) else 0
+        )
+        if linked_cnt > 0:
+            self._notify(
+                tr(
+                    f"Deleted scheduled publication '{title}' and {linked_cnt} linked upload history record(s)."
+                )
+            )
+        else:
+            self._notify(f"Deleted scheduled publication '{title}'.")
         self._load_publications()
 
     def _duplicate_selected(self) -> None:

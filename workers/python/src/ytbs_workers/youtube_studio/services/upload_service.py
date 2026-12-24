@@ -13,11 +13,13 @@ from zoneinfo import ZoneInfo, ZoneInfoNotFoundError
 from pydantic import BaseModel
 
 from ytbs_workers.browser import (
+    DEFAULT_UPLOAD_WINDOW_MODE,
     BrowserCrashedError,
     BrowserError,
     BrowserResourceManager,
     SecurityChallengeDetectedError,
     build_target_studio_url,
+    normalize_window_mode,
     redact_sensitive_text,
 )
 
@@ -33,6 +35,7 @@ from ..pages import (
     VideoElementsPage,
     VisibilityPage,
 )
+from ..pages.base_page import ensure_page_active, wait_for_render_frame
 from ..selectors import SelectorChangedError
 from .identity_verifier import ChannelIdentityVerifier
 from .subtitle_validator import validate_subtitle_file
@@ -45,6 +48,7 @@ logger = logging.getLogger(__name__)
 class StudioUploadConfig(BaseModel):
     studio_base_url: str = "https://studio.youtube.com"
     headless: bool = False
+    window_mode: str = DEFAULT_UPLOAD_WINDOW_MODE
     browser_channel: str = "auto"
     executable_path: str | None = None
     keep_browser_open_on_attention: bool = True
@@ -185,6 +189,70 @@ class YouTubeStudioUploadService:
 
         page: Any = None
         close_after = self._config.close_browser_on_complete
+        conf_mode = str(task.get("confirmation_mode") or "manual_confirmation")
+        req_window_mode = normalize_window_mode(self._config.window_mode)
+        if self._config.headless:
+            effective_headless = True
+            effective_window_mode = "background"
+        elif req_window_mode == "background":
+            if conf_mode == "manual_confirmation":
+                logger.info(
+                    "Task %s uses manual_confirmation; overriding background mode to visible_guarded so user can review before publishing.",
+                    task_id,
+                )
+                effective_headless = False
+                effective_window_mode = "visible_guarded"
+            else:
+                effective_headless = True
+                effective_window_mode = "background"
+        else:
+            effective_headless = False
+            effective_window_mode = req_window_mode
+
+        target_studio_url = build_target_studio_url(
+            self._config.studio_base_url,
+            ch_settings.get("expected_youtube_channel_id")
+            or profile_info.get("expected_youtube_channel_id")
+            or profile_info.get("verified_channel_id"),
+            channel_url,
+        )
+
+        async def _surface_visible_browser_for_attention() -> None:
+            """If running silently in background mode, reopen visibly so the user can handle auth/2FA."""
+            nonlocal page, close_after
+            if (
+                not effective_headless
+                or self._config.headless
+                or not self._config.keep_browser_open_on_attention
+            ):
+                return
+            close_after = False
+            try:
+                bm_vis = self._resources.browser_manager
+                await bm_vis.open_channel_context(
+                    channel_id,
+                    profile_dir,
+                    headless=False,
+                    window_mode="visible_guarded",
+                    timezone_id=tz_name,
+                    browser_channel=self._config.browser_channel,
+                    executable_path=self._config.executable_path,
+                    account_group=account_group,
+                )
+                page = await bm_vis.get_or_create_page(channel_id)
+                if hasattr(bm_vis, "ensure_page_timezone"):
+                    await bm_vis.ensure_page_timezone(channel_id, page, tz_name)
+                await page.goto(target_studio_url, wait_until="domcontentloaded", timeout=30000)
+                logger.info(
+                    "Reopened browser visibly for channel %s so user can complete authentication or verification.",
+                    channel_id,
+                )
+            except Exception as exc:
+                logger.warning(
+                    "Could not reopen visible browser for user attention on channel %s: %s",
+                    channel_id,
+                    redact_sensitive_text(str(exc)),
+                )
 
         try:
             async with self._resources.acquire_upload_slot(
@@ -216,7 +284,8 @@ class YouTubeStudioUploadService:
                 sess_info = await bm.open_channel_context(
                     channel_id,
                     profile_dir,
-                    headless=self._config.headless,
+                    headless=effective_headless,
+                    window_mode=effective_window_mode,
                     timezone_id=tz_name,
                     browser_channel=self._config.browser_channel,
                     executable_path=self._config.executable_path,
@@ -267,6 +336,7 @@ class YouTubeStudioUploadService:
                 )
                 if not id_res.verified:
                     close_after = not self._config.keep_browser_open_on_attention
+                    await _surface_visible_browser_for_attention()
                     _stage(
                         "requires_attention",
                         id_res.message,
@@ -368,6 +438,8 @@ class YouTubeStudioUploadService:
 
                 # 6. Populate Video Metadata (Title, approved Description, Audience, Tags, Playlist)
                 _check_cancel()
+                # If the user minimized the browser during a long video upload, silently restore it before DOM edits.
+                await ensure_page_active(page, force=True)
                 _stage(
                     "details_saving",
                     "Populating title, approved channel description, and video metadata",
@@ -528,8 +600,23 @@ class YouTubeStudioUploadService:
                     except Exception:
                         pass
 
+                async def _wait_step_transition(prev_step: str) -> None:
+                    """Wait for Polymer wizard transition after clicking Next to avoid double-clicking."""
+                    await wait_for_render_frame(page, frames=2, min_ms=150, timeout_ms=1200)
+                    if not prev_step or prev_step == "unknown":
+                        return
+                    for _ in range(4):
+                        try:
+                            cur = await details.read_active_wizard_step()
+                            if cur != prev_step:
+                                return
+                        except Exception:
+                            return
+                        await wait_for_render_frame(page, frames=1, min_ms=120, timeout_ms=600)
+
+                prev_before_first_next = await details.read_active_wizard_step()
                 await details.click_next()
-                await page.wait_for_timeout(200)
+                await _wait_step_transition(prev_before_first_next)
 
                 elements_page = VideoElementsPage(page, channel_id)
                 checks_page = ChecksPage(page, channel_id)
@@ -566,17 +653,17 @@ class YouTubeStudioUploadService:
                                 channel_id=channel_id,
                             )
                         await details.click_next()
-                        await page.wait_for_timeout(200)
+                        await _wait_step_transition("details")
                         continue
                     if step_now == "monetization":
                         monetization_outcome = await monetization_page.handle_monetization()
                         await details.click_next()
-                        await page.wait_for_timeout(200)
+                        await _wait_step_transition("monetization")
                         continue
                     if step_now == "ad_suitability":
                         ad_suitability_outcome = await ad_suitability_page.handle_ad_suitability()
                         await details.click_next()
-                        await page.wait_for_timeout(200)
+                        await _wait_step_transition("ad_suitability")
                         continue
                     if step_now == "video_elements":
                         if subtitle_enabled and subtitle_path_raw and not subtitle_attempted:
@@ -595,12 +682,12 @@ class YouTubeStudioUploadService:
                                     "SRT subtitle upload did not produce DOM confirmation in YouTube Studio."
                                 )
                         await elements_page.click_next()
-                        await page.wait_for_timeout(200)
+                        await _wait_step_transition("video_elements")
                         continue
                     if step_now == "checks":
                         checks_summary = await checks_page.read_checks_summary()
                         await checks_page.click_next()
-                        await page.wait_for_timeout(200)
+                        await _wait_step_transition("checks")
                         continue
                     # Unknown step fallback: stop if Visibility/done is visible, else click Next if enabled
                     vis_probe = page.locator(
@@ -613,7 +700,7 @@ class YouTubeStudioUploadService:
                         if await details.is_locator_disabled(nxt_unk):
                             break
                         await details.safe_click(nxt_unk, timeout_ms=5000)
-                        await page.wait_for_timeout(200)
+                        await _wait_step_transition("unknown")
                         continue
                     except Exception:
                         break
@@ -944,6 +1031,8 @@ class YouTubeStudioUploadService:
         except (SecurityChallengeDetectedError, SelectorChangedError) as exc:
             close_after = not self._config.keep_browser_open_on_attention
             await self._save_diagnostic(task_id, session_id, channel_id, page, "requires_attention", str(exc))
+            if isinstance(exc, SecurityChallengeDetectedError):
+                await _surface_visible_browser_for_attention()
             code = (
                 exc.code
                 if isinstance(exc, SecurityChallengeDetectedError)

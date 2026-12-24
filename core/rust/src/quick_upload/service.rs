@@ -205,6 +205,24 @@ pub async fn save_draft(
     } else {
         None
     };
+    let kind = match input.kind.trim().to_ascii_lowercase().as_str() {
+        "preset" => "preset".to_string(),
+        _ => "draft".to_string(),
+    };
+    let status = if kind == "preset" {
+        "draft".to_string()
+    } else {
+        match input.status.as_str() {
+            "submitted" => "submitted".to_string(),
+            "archived" => "archived".to_string(),
+            _ => "draft".to_string(),
+        }
+    };
+    let is_pinned = input
+        .is_pinned
+        .unwrap_or_else(|| existing.as_ref().map(|d| d.is_pinned).unwrap_or(false));
+    let use_count = existing.as_ref().map(|d| d.use_count).unwrap_or(0);
+    let last_used_at = existing.as_ref().and_then(|d| d.last_used_at.clone());
     let rec = QuickUploadDraftRecord {
         id: existing
             .as_ref()
@@ -220,11 +238,13 @@ pub async fn save_draft(
         channel_id: input.channel_id,
         config_json: input.config_json.to_string(),
         items_json: input.items_json.to_string(),
-        status: match input.status.as_str() {
-            "submitted" => "submitted".to_string(),
-            "archived" => "archived".to_string(),
-            _ => "draft".to_string(),
-        },
+        status,
+        kind,
+        category: input.category.trim().to_string(),
+        notes: input.notes.trim().to_string(),
+        is_pinned,
+        use_count,
+        last_used_at,
         created_at: existing.map(|d| d.created_at).unwrap_or_else(|| now.clone()),
         updated_at: now,
     };
@@ -622,6 +642,19 @@ pub async fn submit_quick_upload_batch(
                 subtitle_enabled: item.subtitle_enabled,
                 set_as_premiere: item.visibility == "scheduled" && item.set_as_premiere,
                 altered_content: item.altered_content.clone(),
+                auto_upload_enabled: input.auto_upload_enabled,
+                auto_upload_at_utc: if input.auto_upload_enabled {
+                    input.auto_upload_at_utc.clone()
+                } else {
+                    None
+                },
+                auto_upload_timezone: if input.auto_upload_enabled {
+                    input.auto_upload_timezone.clone()
+                } else {
+                    None
+                },
+                auto_upload_cooldown_min_sec: input.cooldown_min_sec,
+                auto_upload_cooldown_max_sec: input.cooldown_max_sec,
                 quick_batch_id: Some(input.quick_batch_id.trim().to_string()),
                 is_simulated: item.is_simulated,
                 allow_reupload: item.allow_reupload,
@@ -634,11 +667,13 @@ pub async fn submit_quick_upload_batch(
 
     if let Some(ref did) = input.draft_id.as_deref().filter(|s| !s.trim().is_empty()) {
         let now = Utc::now().to_rfc3339();
-        let _ = sqlx::query("UPDATE quick_upload_drafts SET status = 'submitted', updated_at = ? WHERE id = ?")
-            .bind(&now)
-            .bind(did)
-            .execute(ctx.db.pool())
-            .await;
+        let _ = sqlx::query(
+            "UPDATE quick_upload_drafts SET status = 'submitted', updated_at = ? WHERE id = ? AND kind = 'draft'",
+        )
+        .bind(&now)
+        .bind(did)
+        .execute(ctx.db.pool())
+        .await;
     }
 
     if !created_tasks.is_empty() {

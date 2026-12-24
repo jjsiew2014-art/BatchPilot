@@ -321,8 +321,12 @@ async fn dispatch(ctx: &AppContext, command: &str, payload: Value) -> Result<Val
         }
         "DELETE_TASK" => {
             let id = required_str(&payload, "id")?;
-            let deleted = task_service::delete_task(ctx, &id).await?;
-            Ok(json!({ "deleted": deleted, "id": id }))
+            let (deleted, deleted_publication_id) = task_service::delete_task(ctx, &id).await?;
+            Ok(json!({
+                "deleted": deleted,
+                "id": id,
+                "deleted_publication_id": deleted_publication_id,
+            }))
         }
         "LIST_TASK_LOGS" => {
             let task_id = payload.get("task_id").and_then(|v| v.as_str());

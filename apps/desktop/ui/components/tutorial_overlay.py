@@ -44,6 +44,7 @@ class TutorialOverlay(QWidget):
     def __init__(self, parent: QWidget) -> None:
         super().__init__(parent)
         self.setObjectName("TutorialOverlay")
+        self.setProperty("_ytbs_self_themed", True)
         self.setAttribute(Qt.WidgetAttribute.WA_StyledBackground, False)
         self.setFocusPolicy(Qt.FocusPolicy.StrongFocus)
         self._steps: list[TutorialStep] = []
@@ -108,6 +109,7 @@ class TutorialOverlay(QWidget):
         if parent is not None:
             parent.installEventFilter(self)
 
+        self._apply_popover_theme()
         self.hide()
 
     def is_active(self) -> bool:
@@ -357,26 +359,177 @@ class TutorialOverlay(QWidget):
 
     def _apply_popover_theme(self) -> None:
         light = is_light_theme()
+        font_family = (
+            'font-family: "Segoe UI", "Microsoft YaHei UI", "PingFang SC", "Inter", sans-serif;'
+        )
         if light:
             self._popover.setStyleSheet(
-                "QFrame#TutorialPopover { background-color: #FFFFFF; border: 1px solid #C7D2FE; border-radius: 12px; }"
+                f"""
+                QFrame#TutorialPopover {{
+                    background-color: #FFFFFF;
+                    border: 1px solid #C7D2FE;
+                    border-radius: 12px;
+                }}
+                QFrame#TutorialPopover QPushButton {{
+                    {font_family}
+                    font-size: 13px;
+                    border-radius: 7px;
+                    padding: 7px 14px;
+                }}
+                QFrame#TutorialPopover QPushButton#GhostButton {{
+                    background-color: transparent;
+                    border: 1px solid transparent;
+                    color: #475569;
+                    font-weight: 500;
+                    padding: 5px 10px;
+                }}
+                QFrame#TutorialPopover QPushButton#GhostButton:hover {{
+                    background-color: #F1F5F9;
+                    border-color: #CBD5E1;
+                    color: #0F172A;
+                }}
+                QFrame#TutorialPopover QPushButton#GhostButton:pressed {{
+                    background-color: #E2E8F0;
+                    color: #0F172A;
+                }}
+                QFrame#TutorialPopover QPushButton#GhostButton:disabled {{
+                    background-color: transparent;
+                    border-color: transparent;
+                    color: #94A3B8;
+                }}
+                QFrame#TutorialPopover QPushButton#SecondaryButton {{
+                    background-color: #FFFFFF;
+                    border: 1px solid #CBD5E1;
+                    color: #1E293B;
+                    font-weight: 500;
+                }}
+                QFrame#TutorialPopover QPushButton#SecondaryButton:hover {{
+                    background-color: #F1F5F9;
+                    border-color: #94A3B8;
+                    color: #0F172A;
+                }}
+                QFrame#TutorialPopover QPushButton#SecondaryButton:pressed {{
+                    background-color: #E2E8F0;
+                }}
+                QFrame#TutorialPopover QPushButton#SecondaryButton:disabled {{
+                    background-color: #F8FAFC;
+                    border-color: #E2E8F0;
+                    color: #94A3B8;
+                }}
+                QFrame#TutorialPopover QPushButton#PrimaryButton {{
+                    background-color: #4F46E5;
+                    border: 1px solid #4338CA;
+                    color: #FFFFFF;
+                    font-weight: 600;
+                }}
+                QFrame#TutorialPopover QPushButton#PrimaryButton:hover {{
+                    background-color: #4338CA;
+                    border-color: #3730A3;
+                }}
+                QFrame#TutorialPopover QPushButton#PrimaryButton:pressed {{
+                    background-color: #3730A3;
+                }}
+                QFrame#TutorialPopover QPushButton#PrimaryButton:disabled {{
+                    background-color: #E2E8F0;
+                    border-color: #CBD5E1;
+                    color: #94A3B8;
+                }}
+                """
             )
             self._step_pill.setStyleSheet(
-                "background-color: #EEF2FF; border: 1px solid #C7D2FE; color: #4338CA; "
+                f"{font_family} background-color: #EEF2FF; border: 1px solid #C7D2FE; color: #4338CA; "
                 "border-radius: 9px; padding: 2px 9px; font-size: 11px; font-weight: 700;"
             )
-            self._title_lbl.setStyleSheet("font-size: 15px; font-weight: 700; color: #0F172A; background: transparent;")
-            self._body_lbl.setStyleSheet("font-size: 12px; color: #475569; line-height: 1.4; background: transparent;")
+            self._title_lbl.setStyleSheet(
+                f"{font_family} font-size: 15px; font-weight: 700; color: #0F172A; background: transparent;"
+            )
+            self._body_lbl.setStyleSheet(
+                f"{font_family} font-size: 12px; color: #475569; line-height: 1.4; background: transparent;"
+            )
         else:
             self._popover.setStyleSheet(
-                "QFrame#TutorialPopover { background-color: #14192B; border: 1px solid #4950A8; border-radius: 12px; }"
+                f"""
+                QFrame#TutorialPopover {{
+                    background-color: #14192B;
+                    border: 1px solid #4950A8;
+                    border-radius: 12px;
+                }}
+                QFrame#TutorialPopover QPushButton {{
+                    {font_family}
+                    font-size: 13px;
+                    border-radius: 7px;
+                    padding: 7px 14px;
+                }}
+                QFrame#TutorialPopover QPushButton#GhostButton {{
+                    background-color: transparent;
+                    border: 1px solid transparent;
+                    color: #A3B0C2;
+                    font-weight: 500;
+                    padding: 5px 10px;
+                }}
+                QFrame#TutorialPopover QPushButton#GhostButton:hover {{
+                    background-color: #1D2340;
+                    border-color: #2D3752;
+                    color: #F1F5F9;
+                }}
+                QFrame#TutorialPopover QPushButton#GhostButton:pressed {{
+                    background-color: #141928;
+                    color: #FFFFFF;
+                }}
+                QFrame#TutorialPopover QPushButton#GhostButton:disabled {{
+                    background-color: transparent;
+                    border-color: transparent;
+                    color: #4E5869;
+                }}
+                QFrame#TutorialPopover QPushButton#SecondaryButton {{
+                    background-color: #181E30;
+                    border: 1px solid #2A334D;
+                    color: #E6ECF5;
+                    font-weight: 500;
+                }}
+                QFrame#TutorialPopover QPushButton#SecondaryButton:hover {{
+                    background-color: #202840;
+                    border-color: #3D496E;
+                    color: #FFFFFF;
+                }}
+                QFrame#TutorialPopover QPushButton#SecondaryButton:pressed {{
+                    background-color: #141928;
+                }}
+                QFrame#TutorialPopover QPushButton#SecondaryButton:disabled {{
+                    background-color: #121624;
+                    border-color: #1E2438;
+                    color: #596477;
+                }}
+                QFrame#TutorialPopover QPushButton#PrimaryButton {{
+                    background-color: #6366F1;
+                    border: 1px solid #7C83FF;
+                    color: #FFFFFF;
+                    font-weight: 600;
+                }}
+                QFrame#TutorialPopover QPushButton#PrimaryButton:hover {{
+                    background-color: #7C83FF;
+                    border-color: #9DA9FF;
+                }}
+                QFrame#TutorialPopover QPushButton#PrimaryButton:pressed {{
+                    background-color: #4F46E5;
+                }}
+                QFrame#TutorialPopover QPushButton#PrimaryButton:disabled {{
+                    background-color: #1B2032;
+                    border-color: #252D45;
+                    color: #596477;
+                }}
+                """
             )
             self._step_pill.setStyleSheet(
-                "background-color: #1D2342; border: 1px solid #3E4680; color: #A5AAFF; "
+                f"{font_family} background-color: #1D2342; border: 1px solid #3E4680; color: #A5AAFF; "
                 "border-radius: 9px; padding: 2px 9px; font-size: 11px; font-weight: 700;"
             )
-            self._title_lbl.setStyleSheet("font-size: 15px; font-weight: 700; color: #F8FAFC; background: transparent;")
-            self._body_lbl.setStyleSheet("font-size: 12px; color: #CBD5E1; line-height: 1.4; background: transparent;")
+            self._title_lbl.setStyleSheet(
+                f"{font_family} font-size: 15px; font-weight: 700; color: #F8FAFC; background: transparent;"
+            )
+            self._body_lbl.setStyleSheet(
+                f"{font_family} font-size: 12px; color: #CBD5E1; line-height: 1.4; background: transparent;"
+            )
         self._update_dots()
 
     def refresh_theme(self) -> None:

@@ -1,6 +1,6 @@
 use crate::quick_upload::models::{
     CheckChannelDuplicatesInput, CreateTagTemplateInput, PreviewQuickBatchScheduleInput,
-    SaveQuickUploadDraftInput, SubmitQuickBatchInput, UpdateTagTemplateInput,
+    SaveQuickUploadDraftInput, SubmitQuickBatchInput, ToggleDraftPinInput, UpdateTagTemplateInput,
     UpsertChannelPlaylistsInput,
 };
 use crate::quick_upload::{repo, scanner, scheduler_bridge, service};
@@ -104,6 +104,24 @@ pub async fn dispatch_quick_upload(
             let id = required_str(&payload, "id")?;
             let deleted = repo::delete_draft(ctx.db.pool(), &id).await? > 0;
             json!({ "deleted": deleted, "id": id })
+        }
+        "MARK_QUICK_UPLOAD_DRAFT_USED" => {
+            let id = required_str(&payload, "id")?;
+            let now = chrono::Utc::now().to_rfc3339();
+            let rec = repo::mark_draft_used(ctx.db.pool(), &id, &now)
+                .await?
+                .ok_or_else(|| ServiceError::NotFound(format!("Draft/Preset not found: {id}")))?;
+            serde_json::to_value(rec).unwrap()
+        }
+        "TOGGLE_QUICK_UPLOAD_DRAFT_PIN" => {
+            let input: ToggleDraftPinInput = parse_payload(payload)?;
+            let now = chrono::Utc::now().to_rfc3339();
+            let rec = repo::set_draft_pinned(ctx.db.pool(), &input.id, input.is_pinned, &now)
+                .await?
+                .ok_or_else(|| {
+                    ServiceError::NotFound(format!("Draft/Preset not found: {}", input.id))
+                })?;
+            serde_json::to_value(rec).unwrap()
         }
 
         // Schedule Preview & Idempotent Batch Submission

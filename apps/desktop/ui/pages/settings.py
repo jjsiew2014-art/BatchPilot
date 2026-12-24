@@ -233,7 +233,7 @@ class SettingsPage(QWidget):
         ab_title_row.setSpacing(8)
         self._about_title_label = QLabel("BatchPilot")
         self._about_title_label.setObjectName("AboutAppTitle")
-        self._about_version_label = QLabel("v1.1.1")
+        self._about_version_label = QLabel("v1.1.2")
         self._about_version_label.setObjectName("ChipBadge")
         self._about_version_label.setAlignment(Qt.AlignmentFlag.AlignCenter)
         ab_title_row.addWidget(self._about_title_label, 0, Qt.AlignmentFlag.AlignVCenter)
@@ -501,6 +501,21 @@ class SettingsPage(QWidget):
         self._browser_channel.addItem("Playwright Bundled Chromium (channel='chromium')", "chromium")
         b_lay.addWidget(make_field_group(tr("Preferred Browser Engine"), self._browser_channel))
 
+        self._browser_window_mode = QComboBox()
+        self._browser_window_mode.addItem(
+            tr("Visible Window — Anti-Minimize Protection (Recommended)"),
+            "visible_guarded",
+        )
+        self._browser_window_mode.addItem(
+            tr("Silent Background Mode (No popup window; auto-shows on login/manual confirm)"),
+            "background",
+        )
+        self._browser_window_mode.addItem(
+            tr("Standard Visible Window (No auto-restore)"),
+            "visible",
+        )
+        b_lay.addWidget(make_field_group(tr("Upload Browser Window Mode"), self._browser_window_mode))
+
         exe_wrap = QWidget()
         exe_wrap.setObjectName("SettingsTransparentHost")
         exe_row = QHBoxLayout(exe_wrap)
@@ -525,6 +540,73 @@ class SettingsPage(QWidget):
         b_lay.addWidget(self._auto_verify_cb)
         b_lay.addStretch(1)
         grid.addWidget(browser_card, 1, 1)
+
+        # --- Row 2 (Full Width): Auto-Upload Automation ---
+        auto_card = QFrame()
+        auto_card.setObjectName("SettingsCard")
+        au_lay = QVBoxLayout(auto_card)
+        au_lay.setContentsMargins(18, 16, 18, 16)
+        au_lay.setSpacing(10)
+
+        au_hdr, au_ic = self._make_card_header("clock", "Auto-Upload Automation")
+        self._card_icon_labels.append(au_ic)
+        au_hdr.addStretch(1)
+        au_lay.addLayout(au_hdr)
+
+        au_grid = QGridLayout()
+        au_grid.setContentsMargins(0, 0, 0, 0)
+        au_grid.setHorizontalSpacing(18)
+        au_grid.setVerticalSpacing(10)
+
+        self._auto_upload_window_mode = QComboBox()
+        self._auto_upload_window_mode.addItem(
+            tr("Silent Background Mode (Recommended — No popup window)"),
+            "background",
+        )
+        self._auto_upload_window_mode.addItem(
+            tr("Visible Window — Anti-Minimize Protection"),
+            "visible_guarded",
+        )
+        self._auto_upload_window_mode.addItem(
+            tr("Standard Visible Window (No auto-restore)"),
+            "visible",
+        )
+        au_grid.addWidget(
+            make_field_group(tr("Auto-Upload Browser Window Mode"), self._auto_upload_window_mode),
+            0,
+            0,
+        )
+
+        self._auto_upload_misfire_combo = QComboBox()
+        self._auto_upload_misfire_combo.addItem(tr("Auto-run if missed within 15 minutes"), 15)
+        self._auto_upload_misfire_combo.addItem(
+            tr("Auto-run if missed within 30 minutes (Recommended)"), 30
+        )
+        self._auto_upload_misfire_combo.addItem(tr("Auto-run if missed within 60 minutes"), 60)
+        self._auto_upload_misfire_combo.addItem(tr("Always auto-run missed tasks"), -1)
+        self._auto_upload_misfire_combo.addItem(tr("Skip missed tasks & notify"), 0)
+        self._auto_upload_misfire_combo.setCurrentIndex(1)
+        au_grid.addWidget(
+            make_field_group(tr("Missed Auto-Upload Policy"), self._auto_upload_misfire_combo),
+            0,
+            1,
+        )
+
+        self._auto_upload_prevent_sleep_cb = QCheckBox(
+            tr("Keep computer awake while Auto-Upload tasks are pending or running (screen may turn off)")
+        )
+        self._auto_upload_prevent_sleep_cb.setChecked(True)
+        au_grid.addWidget(self._auto_upload_prevent_sleep_cb, 1, 0)
+
+        self._auto_upload_tray_cb = QCheckBox(
+            tr("Minimize to system tray on close when Auto-Upload tasks are pending")
+        )
+        self._auto_upload_tray_cb.setChecked(True)
+        au_grid.addWidget(self._auto_upload_tray_cb, 1, 1)
+        au_grid.setColumnStretch(0, 1)
+        au_grid.setColumnStretch(1, 1)
+        au_lay.addLayout(au_grid)
+        grid.addWidget(auto_card, 2, 0, 1, 2)
 
         outer.addLayout(grid)
         outer.addStretch(1)
@@ -801,6 +883,8 @@ class SettingsPage(QWidget):
             btn.style().unpolish(btn)
             btn.style().polish(btn)
         self._stack.setCurrentIndex(0 if self._section == "general" else 1)
+        if self._section == "diagnostics" and getattr(self, "_diagnostics_dirty", True):
+            self._load_diagnostics_data()
 
     def _browse_browser_executable(self) -> None:
         path, _ = QFileDialog.getOpenFileName(
@@ -828,9 +912,17 @@ class SettingsPage(QWidget):
             {},
             on_success=self._render_notification_preferences,
         )
+        self._diagnostics_dirty = True
+        if self._section == "diagnostics":
+            self._load_diagnostics_data()
+
+    def _load_diagnostics_data(self) -> None:
+        self._diagnostics_dirty = False
         self._core.call_async("LIST_BACKUPS", {"limit": 20}, on_success=self._on_backups)
         self._core.call_async("LIST_RECOVERY_EVENTS", {"limit": 25}, on_success=self._on_recovery)
         self._core.call_async("LIST_NOTIFICATION_HISTORY", {"limit": 25}, on_success=self._on_notifs)
+        if self._logs_dir:
+            self._load_log_tail()
 
     def _render_sys_info(self, info: dict[str, Any]) -> None:
         self._last_sys_info = dict(info)
@@ -859,7 +951,8 @@ class SettingsPage(QWidget):
             f"Profiles: {paths.get('profiles_dir')}  ·  Diagnostics: {paths.get('diagnostics_dir')}"
         )
         self._diag_sys_label.setText(tr(diag_summary))
-        self._load_log_tail()
+        if self._section == "diagnostics":
+            self._load_log_tail()
 
     def _load_log_tail(self) -> None:
         if not self._logs_dir:
@@ -1004,10 +1097,31 @@ class SettingsPage(QWidget):
                 idx = self._browser_channel.findData(str(settings["browser.channel"]))
                 if idx >= 0:
                     self._browser_channel.setCurrentIndex(idx)
+            if "browser.upload_window_mode" in settings:
+                wm = str(settings["browser.upload_window_mode"] or "visible_guarded").strip().lower()
+                idx_wm = self._browser_window_mode.findData(wm)
+                if idx_wm >= 0:
+                    self._browser_window_mode.setCurrentIndex(idx_wm)
             if "browser.executable_path" in settings:
                 self._browser_exe_path.setText(str(settings["browser.executable_path"] or ""))
             if "browser.auto_verify_after_login" in settings:
                 self._auto_verify_cb.setChecked(bool(settings["browser.auto_verify_after_login"]))
+            if "auto_upload.window_mode" in settings:
+                awm = str(settings["auto_upload.window_mode"] or "background").strip().lower()
+                idx_awm = self._auto_upload_window_mode.findData(awm)
+                if idx_awm >= 0:
+                    self._auto_upload_window_mode.setCurrentIndex(idx_awm)
+            if "auto_upload.misfire_grace_minutes" in settings:
+                gm = int(settings["auto_upload.misfire_grace_minutes"])
+                idx_gm = self._auto_upload_misfire_combo.findData(gm)
+                if idx_gm >= 0:
+                    self._auto_upload_misfire_combo.setCurrentIndex(idx_gm)
+            if "auto_upload.prevent_sleep" in settings:
+                self._auto_upload_prevent_sleep_cb.setChecked(bool(settings["auto_upload.prevent_sleep"]))
+            if "auto_upload.minimize_to_tray_on_close" in settings:
+                self._auto_upload_tray_cb.setChecked(
+                    bool(settings["auto_upload.minimize_to_tray_on_close"])
+                )
         finally:
             self._updating_ui = False
 
@@ -1074,8 +1188,13 @@ class SettingsPage(QWidget):
             ("ui.appearance", self._appearance_combo.currentData()),
             ("ui.language", self._language_combo.currentData()),
             ("browser.channel", self._browser_channel.currentData()),
+            ("browser.upload_window_mode", self._browser_window_mode.currentData()),
             ("browser.executable_path", self._browser_exe_path.text().strip()),
             ("browser.auto_verify_after_login", self._auto_verify_cb.isChecked()),
+            ("auto_upload.window_mode", self._auto_upload_window_mode.currentData()),
+            ("auto_upload.misfire_grace_minutes", self._auto_upload_misfire_combo.currentData()),
+            ("auto_upload.prevent_sleep", self._auto_upload_prevent_sleep_cb.isChecked()),
+            ("auto_upload.minimize_to_tray_on_close", self._auto_upload_tray_cb.isChecked()),
         ]
         for key, value in pairs:
             self._core.call_async(

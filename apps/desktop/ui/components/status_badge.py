@@ -126,21 +126,36 @@ class StatusBadge(QLabel):
         super().__init__(text, parent)
         self._raw_text = text
         self._status_key = status_key or text
+        self._last_style_sig: tuple[str, str, str] | None = None
         self.setAlignment(Qt.AlignmentFlag.AlignCenter)
         self.set_status(text, self._status_key)
 
     def set_status(self, text: str, status_key: str | None = None) -> None:
         self._raw_text = text
         self._status_key = status_key or text
-        self.setText(tr(text))
-        bg, border, fg = badge_colors_for_status(self._status_key)
-        self.setStyleSheet(
-            f"background-color: {bg}; border: 1px solid {border}; color: {fg}; "
-            f"border-radius: 10px; padding: 2px 9px; font-size: 11px; font-weight: 600;"
-        )
+        new_txt = tr(text)
+        if new_txt != self.text():
+            self.setText(new_txt)
+        colors = badge_colors_for_status(self._status_key)
+        if colors != self._last_style_sig:
+            bg, border, fg = colors
+            self._last_style_sig = colors
+            self.setStyleSheet(
+                f"background-color: {bg}; border: 1px solid {border}; color: {fg}; "
+                f"border-radius: 10px; padding: 2px 9px; font-size: 11px; font-weight: 600;"
+            )
 
     def refresh_language(self) -> None:
-        self.set_status(self._raw_text, self._status_key)
+        new_txt = tr(self._raw_text)
+        if new_txt != self.text():
+            self.setText(new_txt)
 
     def refresh_theme(self) -> None:
-        self.set_status(self._raw_text, self._status_key)
+        colors = badge_colors_for_status(self._status_key)
+        if colors != self._last_style_sig:
+            bg, border, fg = colors
+            self._last_style_sig = colors
+            self.setStyleSheet(
+                f"background-color: {bg}; border: 1px solid {border}; color: {fg}; "
+                f"border-radius: 10px; padding: 2px 9px; font-size: 11px; font-weight: 600;"
+            )

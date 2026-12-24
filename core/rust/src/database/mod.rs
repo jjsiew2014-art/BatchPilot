@@ -26,6 +26,8 @@ const MIGRATION_016: &str = include_str!("../../../../migrations/016_channel_pla
 const MIGRATION_017: &str = include_str!("../../../../migrations/017_upload_task_multi_playlists.sql");
 const MIGRATION_018: &str = include_str!("../../../../migrations/018_upload_task_altered_content.sql");
 const MIGRATION_019: &str = include_str!("../../../../migrations/019_channel_metadata_cache.sql");
+const MIGRATION_020: &str = include_str!("../../../../migrations/020_auto_upload_start_time.sql");
+const MIGRATION_021: &str = include_str!("../../../../migrations/021_quick_upload_presets.sql");
 
 struct MigrationSpec {
     version: i64,
@@ -128,6 +130,16 @@ const MIGRATIONS: &[MigrationSpec] = &[
         version: 19,
         name: "019_channel_metadata_cache",
         sql: MIGRATION_019,
+    },
+    MigrationSpec {
+        version: 20,
+        name: "020_auto_upload_start_time",
+        sql: MIGRATION_020,
+    },
+    MigrationSpec {
+        version: 21,
+        name: "021_quick_upload_presets",
+        sql: MIGRATION_021,
     },
 ];
 
@@ -620,6 +632,23 @@ impl Database {
                     recovery_completed, report_generated, updated_at
                 ) VALUES ('default', 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, ?)",
             )
+            .bind(&now)
+            .execute(&self.pool)
+            .await?;
+        }
+
+        // 6. Default Auto-Upload Start Time settings (silent background by default)
+        for (key, value_json) in [
+            ("auto_upload.window_mode", r#""background""#),
+            ("auto_upload.prevent_sleep", "true"),
+            ("auto_upload.minimize_to_tray_on_close", "true"),
+            ("auto_upload.misfire_grace_minutes", "30"),
+        ] {
+            sqlx::query(
+                "INSERT OR IGNORE INTO settings (key, value_json, updated_at) VALUES (?, ?, ?)",
+            )
+            .bind(key)
+            .bind(value_json)
             .bind(&now)
             .execute(&self.pool)
             .await?;

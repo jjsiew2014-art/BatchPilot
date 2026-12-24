@@ -76,6 +76,18 @@ pub struct QuickUploadDraftRecord {
     pub config_json: String,
     pub items_json: String,
     pub status: String,
+    #[serde(default = "default_draft_kind")]
+    pub kind: String,
+    #[serde(default)]
+    pub category: String,
+    #[serde(default)]
+    pub notes: String,
+    #[serde(default)]
+    pub is_pinned: bool,
+    #[serde(default)]
+    pub use_count: i64,
+    #[serde(default)]
+    pub last_used_at: Option<String>,
     pub created_at: String,
     pub updated_at: String,
 }
@@ -91,6 +103,20 @@ pub struct SaveQuickUploadDraftInput {
     pub items_json: serde_json::Value,
     #[serde(default = "default_draft_status")]
     pub status: String,
+    #[serde(default = "default_draft_kind")]
+    pub kind: String,
+    #[serde(default)]
+    pub category: String,
+    #[serde(default)]
+    pub notes: String,
+    #[serde(default)]
+    pub is_pinned: Option<bool>,
+}
+
+#[derive(Debug, Clone, Deserialize)]
+pub struct ToggleDraftPinInput {
+    pub id: String,
+    pub is_pinned: bool,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -267,6 +293,16 @@ pub struct SubmitQuickBatchInput {
     pub quick_batch_id: String,
     pub channel_id: String,
     pub draft_id: Option<String>,
+    #[serde(default)]
+    pub auto_upload_enabled: bool,
+    #[serde(default)]
+    pub auto_upload_at_utc: Option<String>,
+    #[serde(default)]
+    pub auto_upload_timezone: Option<String>,
+    #[serde(default)]
+    pub cooldown_min_sec: Option<f64>,
+    #[serde(default)]
+    pub cooldown_max_sec: Option<f64>,
     pub items: Vec<QuickSubmitItemInput>,
 }
 
@@ -309,6 +345,9 @@ fn default_studio_synced() -> String {
     "studio_synced".to_string()
 }
 fn default_draft_status() -> String {
+    "draft".to_string()
+}
+fn default_draft_kind() -> String {
     "draft".to_string()
 }
 fn default_first_time() -> String {

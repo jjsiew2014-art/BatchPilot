@@ -13,6 +13,7 @@ use crate::scheduler::timezone::{
 };
 use crate::scheduler::validation::{evaluate_candidate, CandidateScheduleCheck};
 use crate::services::{AppContext, ServiceError};
+use crate::state_machine::TaskState;
 use chrono::{DateTime, NaiveDateTime, Utc};
 use serde_json::json;
 use std::collections::BTreeMap;
@@ -289,7 +290,7 @@ pub async fn create_publication(
         updated_at: now.clone(),
     };
 
-    let mut tx = ctx.db.pool().begin().await?;
+    let mut tx = ctx.db.pool().begin_with("BEGIN IMMEDIATE").await?;
     repo::insert_publication_tx(&mut tx, &rec).await?;
     repo::replace_validations_tx(&mut tx, &pub_id, &outcome.checks).await?;
     repo::replace_conflicts_tx(&mut tx, &pub_id, &outcome.conflicts).await?;
@@ -444,7 +445,7 @@ pub async fn create_immediate_publication(
         updated_at: now.clone(),
     };
 
-    let mut tx = ctx.db.pool().begin().await?;
+    let mut tx = ctx.db.pool().begin_with("BEGIN IMMEDIATE").await?;
     repo::insert_publication_tx(&mut tx, &rec).await?;
     repo::insert_log_tx(
         &mut tx,
@@ -612,7 +613,7 @@ pub async fn update_or_move_publication(
     }
     updated.updated_at = now.clone();
 
-    let mut tx = ctx.db.pool().begin().await?;
+    let mut tx = ctx.db.pool().begin_with("BEGIN IMMEDIATE").await?;
     repo::update_publication_tx(&mut tx, &updated).await?;
     repo::replace_validations_tx(&mut tx, &updated.id, &outcome.checks).await?;
     repo::replace_conflicts_tx(&mut tx, &updated.id, &outcome.conflicts).await?;
@@ -670,7 +671,7 @@ pub async fn validate_publication(
             checks: vec![],
             conflicts: vec![],
         };
-        let mut tx = ctx.db.pool().begin().await?;
+        let mut tx = ctx.db.pool().begin_with("BEGIN IMMEDIATE").await?;
         repo::update_publication_tx(&mut tx, &updated).await?;
         repo::replace_validations_tx(&mut tx, &updated.id, &outcome.checks).await?;
         repo::replace_conflicts_tx(&mut tx, &updated.id, &outcome.conflicts).await?;
@@ -718,7 +719,7 @@ pub async fn validate_publication(
     }
     updated.updated_at = now.clone();
 
-    let mut tx = ctx.db.pool().begin().await?;
+    let mut tx = ctx.db.pool().begin_with("BEGIN IMMEDIATE").await?;
     repo::update_publication_tx(&mut tx, &updated).await?;
     repo::replace_validations_tx(&mut tx, &updated.id, &outcome.checks).await?;
     repo::replace_conflicts_tx(&mut tx, &updated.id, &outcome.conflicts).await?;
@@ -752,7 +753,7 @@ pub async fn transition_publication_status(
     updated.status = to.as_str().to_string();
     updated.updated_at = now.clone();
 
-    let mut tx = ctx.db.pool().begin().await?;
+    let mut tx = ctx.db.pool().begin_with("BEGIN IMMEDIATE").await?;
     repo::update_publication_tx(&mut tx, &updated).await?;
     repo::insert_log_tx(
         &mut tx,
@@ -837,7 +838,7 @@ pub async fn mark_publication_completed(
         .unwrap_or("Manually confirmed as completed by user in Publishing Calendar.")
         .to_string();
 
-    let mut tx = ctx.db.pool().begin().await?;
+    let mut tx = ctx.db.pool().begin_with("BEGIN IMMEDIATE").await?;
 
     sqlx::query(
         "UPDATE scheduled_publications
@@ -1042,21 +1043,59 @@ pub async fn duplicate_publication(
     .await
 }
 
-pub async fn delete_publication(ctx: &AppContext, id: &str) -> Result<bool, ServiceError> {
-    let _ = sqlx::query(
-        "UPDATE upload_tasks SET scheduled_publication_id = NULL WHERE scheduled_publication_id = ?",
+pub async fn delete_publication(
+    ctx: &AppContext,
+    id: &str,
+) -> Result<(bool, Vec<String>), ServiceError> {
+    let mut tx = ctx.db.pool().begin_with("BEGIN IMMEDIATE").await?;
+    let linked_tasks: Vec<(String, String)> = sqlx::query_as(
+        "SELECT id, state FROM upload_tasks WHERE scheduled_publication_id = ?",
     )
     .bind(id)
-    .execute(ctx.db.pool())
-    .await;
-    let deleted = repo::delete_publication(ctx.db.pool(), id).await? > 0;
+    .fetch_all(&mut *tx)
+    .await?;
+    for (_tid, st) in &linked_tasks {
+        let is_active = TaskState::from_str(st)
+            .map(|s| s.is_active_execution())
+            .unwrap_or(false);
+        if is_active {
+            return Err(ServiceError::Conflict(
+                "Cannot delete a publication while its upload task is actively executing; cancel or pause the upload first".to_string(),
+            ));
+        }
+    }
+    let deleted_task_ids: Vec<String> = linked_tasks.into_iter().map(|(tid, _)| tid).collect();
+    if !deleted_task_ids.is_empty() {
+        sqlx::query("DELETE FROM upload_tasks WHERE scheduled_publication_id = ?")
+            .bind(id)
+            .execute(&mut *tx)
+            .await?;
+    }
+    let sp_res = sqlx::query("DELETE FROM scheduled_publications WHERE id = ?")
+        .bind(id)
+        .execute(&mut *tx)
+        .await?;
+    let deleted = sp_res.rows_affected() > 0;
+    tx.commit().await?;
     if deleted {
         ctx.events.emit(
             "SCHEDULE_DELETED",
-            json!({ "publication_id": id }),
+            json!({
+                "publication_id": id,
+                "deleted_task_ids": deleted_task_ids,
+            }),
         );
+        for tid in &deleted_task_ids {
+            ctx.events.emit(
+                "TASK_DELETED",
+                json!({
+                    "task_id": tid,
+                    "deleted_publication_id": id,
+                }),
+            );
+        }
     }
-    Ok(deleted)
+    Ok((deleted, deleted_task_ids))
 }
 
 // --- Schedule Templates ---

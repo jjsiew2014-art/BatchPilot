@@ -399,11 +399,11 @@ def test_upload_queue_upload_selected_and_remove_selected(qtbot, tmp_path: Path,
         uq.refresh()
         qtbot.waitUntil(lambda: uq._table.rowCount() == 3, timeout=5000)
 
-        # Verify header button order: Remove Selected | Dispatch Due | Refresh | Upload Selected
+        # Verify header button order: Remove Selected | Refresh | Upload Selected (Dispatch Due & Simulated Task removed)
         hdr_btns = [b.text() for b in uq.findChildren(type(uq._hdr_remove_selected_btn)) if b.parent() is uq._hdr_remove_selected_btn.parent()]
-        assert hdr_btns.index("Remove Selected") == hdr_btns.index("Dispatch Due") - 1
-        assert hdr_btns.index("Dispatch Due") == hdr_btns.index("Refresh") - 1
+        assert hdr_btns.index("Remove Selected") == hdr_btns.index("Refresh") - 1
         assert hdr_btns[-1] == "Upload Selected"
+        assert "Dispatch Due" not in hdr_btns
         assert "Simulated Task" not in hdr_btns
         assert "Create Upload Task" not in hdr_btns
         assert not uq._hdr_upload_selected_btn.icon().isNull()
@@ -417,14 +417,14 @@ def test_upload_queue_upload_selected_and_remove_selected(qtbot, tmp_path: Path,
         # 1. Select tasks from different channels (t1 on ch_a, t3 on ch_b) -> must block batch upload
         row_by_id = {t["id"]: idx for idx, t in enumerate(uq._filtered_tasks)}
         vp = uq._table.viewport()
-        qtbot.mouseClick(vp, Qt.MouseButton.LeftButton, pos=uq._table.visualItemRect(uq._table.item(row_by_id[t1["id"]], 1)).center())
+        qtbot.mouseClick(vp, Qt.MouseButton.LeftButton, pos=uq._table.visualItemRect(uq._table.item(row_by_id[t1["id"]], 0)).center())
         assert uq._hdr_upload_selected_btn.isEnabled()
         assert uq._start_btn.isEnabled()
         qtbot.mouseClick(
             vp,
             Qt.MouseButton.LeftButton,
             Qt.KeyboardModifier.ControlModifier,
-            pos=uq._table.visualItemRect(uq._table.item(row_by_id[t3["id"]], 1)).center(),
+            pos=uq._table.visualItemRect(uq._table.item(row_by_id[t3["id"]], 0)).center(),
         )
         uq._hdr_upload_selected_btn.click()
         assert batch_calls == []
@@ -432,12 +432,12 @@ def test_upload_queue_upload_selected_and_remove_selected(qtbot, tmp_path: Path,
 
         # 2. Select tasks from same channel (t1, t2 on ch_a) -> must trigger batch upload for both
         notifs.clear()
-        qtbot.mouseClick(vp, Qt.MouseButton.LeftButton, pos=uq._table.visualItemRect(uq._table.item(row_by_id[t1["id"]], 1)).center())
+        qtbot.mouseClick(vp, Qt.MouseButton.LeftButton, pos=uq._table.visualItemRect(uq._table.item(row_by_id[t1["id"]], 0)).center())
         qtbot.mouseClick(
             vp,
             Qt.MouseButton.LeftButton,
             Qt.KeyboardModifier.ControlModifier,
-            pos=uq._table.visualItemRect(uq._table.item(row_by_id[t2["id"]], 1)).center(),
+            pos=uq._table.visualItemRect(uq._table.item(row_by_id[t2["id"]], 0)).center(),
         )
         uq._hdr_upload_selected_btn.click()
         assert len(batch_calls) == 1
@@ -492,7 +492,7 @@ def test_upload_queue_upload_selected_and_remove_selected(qtbot, tmp_path: Path,
             ),
             timeout=5000,
         )
-        qtbot.mouseClick(vp, Qt.MouseButton.LeftButton, pos=uq._table.visualItemRect(uq._table.item(0, 1)).center())
+        qtbot.mouseClick(vp, Qt.MouseButton.LeftButton, pos=uq._table.visualItemRect(uq._table.item(0, 0)).center())
         assert not uq._hdr_upload_selected_btn.isEnabled()
         assert not uq._start_btn.isEnabled()
     finally:

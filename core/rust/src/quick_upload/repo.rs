@@ -140,7 +140,12 @@ pub async fn upsert_channel_playlist(
 
 pub async fn list_drafts(pool: &SqlitePool) -> Result<Vec<QuickUploadDraftRecord>, sqlx::Error> {
     sqlx::query_as::<_, QuickUploadDraftRecord>(
-        "SELECT * FROM quick_upload_drafts ORDER BY updated_at DESC LIMIT 50",
+        "SELECT * FROM quick_upload_drafts
+         ORDER BY
+             CASE WHEN kind = 'preset' THEN 0 ELSE 1 END,
+             is_pinned DESC,
+             COALESCE(last_used_at, updated_at) DESC
+         LIMIT 200",
     )
     .fetch_all(pool)
     .await
@@ -162,8 +167,10 @@ pub async fn upsert_draft(
 ) -> Result<(), sqlx::Error> {
     sqlx::query(
         "INSERT INTO quick_upload_drafts (
-            id, name, folder_path, channel_id, config_json, items_json, status, created_at, updated_at
-        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)
+            id, name, folder_path, channel_id, config_json, items_json, status,
+            kind, category, notes, is_pinned, use_count, last_used_at,
+            created_at, updated_at
+        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
         ON CONFLICT(id) DO UPDATE SET
             name = excluded.name,
             folder_path = excluded.folder_path,
@@ -171,6 +178,10 @@ pub async fn upsert_draft(
             config_json = excluded.config_json,
             items_json = excluded.items_json,
             status = excluded.status,
+            kind = excluded.kind,
+            category = excluded.category,
+            notes = excluded.notes,
+            is_pinned = excluded.is_pinned,
             updated_at = excluded.updated_at",
     )
     .bind(&rec.id)
@@ -180,11 +191,53 @@ pub async fn upsert_draft(
     .bind(&rec.config_json)
     .bind(&rec.items_json)
     .bind(&rec.status)
+    .bind(&rec.kind)
+    .bind(&rec.category)
+    .bind(&rec.notes)
+    .bind(rec.is_pinned)
+    .bind(rec.use_count)
+    .bind(&rec.last_used_at)
     .bind(&rec.created_at)
     .bind(&rec.updated_at)
     .execute(pool)
     .await?;
     Ok(())
+}
+
+pub async fn mark_draft_used(
+    pool: &SqlitePool,
+    id: &str,
+    now: &str,
+) -> Result<Option<QuickUploadDraftRecord>, sqlx::Error> {
+    sqlx::query(
+        "UPDATE quick_upload_drafts
+         SET use_count = use_count + 1, last_used_at = ?
+         WHERE id = ?",
+    )
+    .bind(now)
+    .bind(id)
+    .execute(pool)
+    .await?;
+    get_draft(pool, id).await
+}
+
+pub async fn set_draft_pinned(
+    pool: &SqlitePool,
+    id: &str,
+    is_pinned: bool,
+    now: &str,
+) -> Result<Option<QuickUploadDraftRecord>, sqlx::Error> {
+    sqlx::query(
+        "UPDATE quick_upload_drafts
+         SET is_pinned = ?, updated_at = ?
+         WHERE id = ?",
+    )
+    .bind(is_pinned)
+    .bind(now)
+    .bind(id)
+    .execute(pool)
+    .await?;
+    get_draft(pool, id).await
 }
 
 pub async fn delete_draft(pool: &SqlitePool, id: &str) -> Result<u64, sqlx::Error> {

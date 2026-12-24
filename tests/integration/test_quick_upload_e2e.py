@@ -720,12 +720,29 @@ def test_e_quick_upload_draft_save_restart_and_reload(qtbot, tmp_path: Path, mon
         q1.manual_sched_time.setTime(QTime(19, 45))
         q1.apply_manual_sched_btn.click()
 
+        from ui.dialogs import SavePresetDialog
+
         monkeypatch.setattr(
-            QInputDialog,
-            "getText",
-            staticmethod(lambda *_a, **_kw: ("Saved Restart Draft", True)),
+            SavePresetDialog,
+            "exec",
+            lambda _self: SavePresetDialog.DialogCode.Accepted,
         )
-        q1.save_draft_btn.click()
+        monkeypatch.setattr(
+            SavePresetDialog,
+            "result_payload",
+            lambda _self: {
+                "id": None,
+                "kind": "draft",
+                "name": "Saved Restart Draft",
+                "category": "General",
+                "notes": "",
+                "is_pinned": False,
+                "schedule_date_strategy": "fixed_dates",
+                "auto_upload_strategy": "off",
+                "auto_upload_local_time": "",
+            },
+        )
+        q1.header_save_draft_btn.click()
         saved_draft_id = q1._active_draft_id
         assert saved_draft_id is not None
     finally:
@@ -735,10 +752,7 @@ def test_e_quick_upload_draft_save_restart_and_reload(qtbot, tmp_path: Path, mon
     core2, _e2, w2, win2 = _boot_styled_stack(data_dir, qtbot)
     try:
         q2 = win2.pages["quick_upload"]
-        idx_d = q2._drafts_combo.findData(saved_draft_id)
-        assert idx_d >= 0
-        q2._drafts_combo.setCurrentIndex(idx_d)
-        q2.load_draft_btn.click()
+        q2.load_draft_by_id(saved_draft_id)
 
         assert q2.folder_path_edit.text() == str(media_dir)
         assert q2.playlist_combo.currentData() == "Draft Playlist"
@@ -2108,8 +2122,8 @@ def test_p_youtube_title_100_char_limit_and_upload_freeze_state(
 
         # Pre-check unfrozen state
         assert quick._splitter.isEnabled() is True
-        assert quick._drafts_combo.isEnabled() is True
-        assert quick.save_draft_btn.isEnabled() is True
+        assert quick.reuse_details_btn.isEnabled() is True
+        assert quick.header_save_draft_btn.isEnabled() is True
         assert quick.stop_batch_btn.isEnabled() is False
 
         started_ev = []
@@ -2133,10 +2147,8 @@ def test_p_youtube_title_100_char_limit_and_upload_freeze_state(
 
         # Frozen state assertions during active upload
         assert quick._splitter.isEnabled() is False
-        assert quick._drafts_combo.isEnabled() is False
-        assert quick.load_draft_btn.isEnabled() is False
-        assert quick.delete_draft_btn.isEnabled() is False
-        assert quick.save_draft_btn.isEnabled() is False
+        assert quick.reuse_details_btn.isEnabled() is False
+        assert quick.header_save_draft_btn.isEnabled() is False
         assert quick.send_to_queue_btn.isEnabled() is False
         assert quick.start_batch_btn.isEnabled() is False
         assert quick.bottom_progress_container.isVisible() is True
@@ -2149,8 +2161,8 @@ def test_p_youtube_title_100_char_limit_and_upload_freeze_state(
         quick.stop_batch_btn.click()
         qtbot.waitUntil(lambda: quick._active_batch_run_id is None, timeout=5000)
         assert quick._splitter.isEnabled() is True
-        assert quick._drafts_combo.isEnabled() is True
-        assert quick.save_draft_btn.isEnabled() is True
+        assert quick.reuse_details_btn.isEnabled() is True
+        assert quick.header_save_draft_btn.isEnabled() is True
         assert quick.stop_batch_btn.isEnabled() is False
     finally:
         _shutdown_stack(win, workers, core)

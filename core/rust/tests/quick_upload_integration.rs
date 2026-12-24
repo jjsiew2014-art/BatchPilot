@@ -412,6 +412,10 @@ async fn quick_upload_templates_playlists_drafts_and_idempotent_submission() {
             config_json: json!({"audience": "not_made_for_kids"}),
             items_json: json!([{"title": "Track 01"}]),
             status: "draft".to_string(),
+            kind: "draft".to_string(),
+            category: String::new(),
+            notes: String::new(),
+            is_pinned: None,
         },
     )
     .await
@@ -432,6 +436,11 @@ async fn quick_upload_templates_playlists_drafts_and_idempotent_submission() {
         quick_batch_id: "batch-idemp-001".to_string(),
         channel_id: ch.id.clone(),
         draft_id: Some(draft.id.clone()),
+        auto_upload_enabled: false,
+        auto_upload_at_utc: None,
+        auto_upload_timezone: None,
+        cooldown_min_sec: None,
+        cooldown_max_sec: None,
         items: vec![QuickSubmitItemInput {
             item_key: vid.to_string_lossy().to_string(),
             video_path: vid.to_string_lossy().to_string(),
@@ -500,6 +509,11 @@ async fn quick_upload_templates_playlists_drafts_and_idempotent_submission() {
         quick_batch_id: "batch-none-desc-002".to_string(),
         channel_id: ch.id.clone(),
         draft_id: None,
+        auto_upload_enabled: false,
+        auto_upload_at_utc: None,
+        auto_upload_timezone: None,
+        cooldown_min_sec: None,
+        cooldown_max_sec: None,
         items: vec![QuickSubmitItemInput {
             item_key: bare_vid.to_string_lossy().to_string(),
             video_path: bare_vid.to_string_lossy().to_string(),
@@ -669,6 +683,11 @@ async fn channel_scoped_duplicate_detection_and_recovery_semantics() {
             quick_batch_id: "dup-batch-1".to_string(),
             channel_id: ch_a.id.clone(),
             draft_id: None,
+            auto_upload_enabled: false,
+            auto_upload_at_utc: None,
+            auto_upload_timezone: None,
+            cooldown_min_sec: None,
+            cooldown_max_sec: None,
             items: vec![QuickSubmitItemInput {
                 item_key: v1.to_string_lossy().to_string(),
                 video_path: v1.to_string_lossy().to_string(),
@@ -798,6 +817,11 @@ async fn channel_scoped_duplicate_detection_and_recovery_semantics() {
             quick_batch_id: "dup-batch-retry".to_string(),
             channel_id: ch_a.id.clone(),
             draft_id: None,
+            auto_upload_enabled: false,
+            auto_upload_at_utc: None,
+            auto_upload_timezone: None,
+            cooldown_min_sec: None,
+            cooldown_max_sec: None,
             items: vec![QuickSubmitItemInput {
                 item_key: v1.to_string_lossy().to_string(),
                 video_path: v1.to_string_lossy().to_string(),

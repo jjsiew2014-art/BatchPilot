@@ -42,6 +42,102 @@ _SENSITIVE_SCREENSHOT_HOSTS = (
 _CHANNEL_ID_FROM_URL_RE = re.compile(r"/channel/(UC[a-zA-Z0-9_-]{10,})")
 _RAW_UC_ID_RE = re.compile(r"^(UC[a-zA-Z0-9_-]{10,})$")
 
+VALID_WINDOW_MODES: tuple[str, ...] = ("visible_guarded", "background", "visible")
+DEFAULT_UPLOAD_WINDOW_MODE = "visible_guarded"
+_MINIMIZE_GUARD_DEBOUNCE_SEC = 1.2
+
+
+def normalize_window_mode(mode: str | None) -> str:
+    """Normalize upload browser window mode to one of `visible_guarded | background | visible`."""
+    clean = str(mode or "").strip().lower()
+    if clean in VALID_WINDOW_MODES:
+        return clean
+    return DEFAULT_UPLOAD_WINDOW_MODE
+
+
+def _desktop_user_agent() -> str:
+    """Return a standard desktop Chrome User-Agent without `HeadlessChrome`."""
+    if sys.platform == "darwin":
+        return (
+            "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) "
+            "AppleWebKit/537.36 (KHTML, like Gecko) Chrome/135.0.0.0 Safari/537.36"
+        )
+    return (
+        "Mozilla/5.0 (Windows NT 10.0; Win64; x64) "
+        "AppleWebKit/537.36 (KHTML, like Gecko) Chrome/135.0.0.0 Safari/537.36"
+    )
+
+
+def _find_minimized_chromium_hwnds(title_hint: str = "") -> list[int]:
+    """Find minimized top-level Chromium (`Chrome_WidgetWin_1`) HWNDs matching `title_hint` on Windows."""
+    if not sys.platform.startswith("win"):
+        return []
+    hint = (title_hint or "").strip().lower()
+    if len(hint) < 3:
+        return []
+    try:
+        import ctypes
+
+        user32 = ctypes.windll.user32
+        matches: list[int] = []
+
+        @ctypes.WINFUNCTYPE(ctypes.c_bool, ctypes.c_void_p, ctypes.c_void_p)
+        def _enum_cb(hwnd: int, _lparam: int) -> bool:
+            if not hwnd or not user32.IsIconic(hwnd):
+                return True
+            cls_buf = ctypes.create_unicode_buffer(64)
+            user32.GetClassNameW(hwnd, cls_buf, 64)
+            if cls_buf.value != "Chrome_WidgetWin_1":
+                return True
+            title_buf = ctypes.create_unicode_buffer(512)
+            user32.GetWindowTextW(hwnd, title_buf, 512)
+            if hint in (title_buf.value or "").lower():
+                matches.append(int(hwnd))
+            return True
+
+        user32.EnumWindows(_enum_cb, 0)
+        return matches
+    except Exception:
+        return []
+
+
+def _restore_hwnd_bottom_no_activate(hwnd: int) -> bool:
+    """Restore a minimized Win32 window behind other windows without stealing foreground focus."""
+    if not sys.platform.startswith("win") or not hwnd:
+        return False
+    try:
+        import ctypes
+
+        user32 = ctypes.windll.user32
+        if not user32.IsIconic(hwnd):
+            return False
+        sw_show_no_activate = 4
+        hwnd_bottom = 1
+        swp_no_activate = 0x0010
+        swp_no_size = 0x0001
+        swp_no_move = 0x0002
+        user32.ShowWindow(hwnd, sw_show_no_activate)
+        user32.SetWindowPos(
+            hwnd,
+            hwnd_bottom,
+            0,
+            0,
+            0,
+            0,
+            swp_no_activate | swp_no_size | swp_no_move,
+        )
+        return not bool(user32.IsIconic(hwnd))
+    except Exception:
+        return False
+
+
+def _restore_minimized_chromium_window_no_activate(title_hint: str = "") -> bool:
+    """Restore a matching minimized Chromium HWND silently to the bottom of the Z-order."""
+    hwnds = _find_minimized_chromium_hwnds(title_hint)
+    if len(hwnds) != 1:
+        return False
+    return _restore_hwnd_bottom_no_activate(hwnds[0])
+
 # Injected before any page script runs so Chromium & YouTube Studio stay strictly in Light Mode.
 _FORCE_LIGHT_MODE_INIT_SCRIPT = r"""
 (() => {
@@ -272,8 +368,20 @@ def get_playwright_version() -> str:
         return "unknown"
 
 
-def detect_system_browsers() -> dict[str, str]:
+_DETECTED_BROWSERS_CACHE: tuple[float, dict[str, str]] | None = None
+_DETECTED_BROWSERS_TTL_SEC = 60.0
+
+
+def detect_system_browsers(*, force_refresh: bool = False) -> dict[str, str]:
     """Detect installed official Google Chrome and Microsoft Edge executables on Windows, macOS, and Linux."""
+    global _DETECTED_BROWSERS_CACHE
+    now = time.monotonic()
+    if (
+        not force_refresh
+        and _DETECTED_BROWSERS_CACHE is not None
+        and (now - _DETECTED_BROWSERS_CACHE[0]) < _DETECTED_BROWSERS_TTL_SEC
+    ):
+        return dict(_DETECTED_BROWSERS_CACHE[1])
     found: dict[str, str] = {}
 
     if sys.platform.startswith("win"):
@@ -322,6 +430,7 @@ def detect_system_browsers() -> dict[str, str]:
             found["msedge"] = str(Path(e).resolve())
             break
 
+    _DETECTED_BROWSERS_CACHE = (now, dict(found))
     return found
 
 
@@ -559,31 +668,39 @@ class BrowserManager:
         *,
         preferred_channel: str = "auto",
         custom_executable_path: str | None = None,
+        window_mode: str = DEFAULT_UPLOAD_WINDOW_MODE,
         on_crash: Callable[[str], None] | None = None,
     ) -> None:
         self._profile_manager = profile_manager
         self._preferred_channel = preferred_channel
         self._custom_executable_path = custom_executable_path
+        self._window_mode = normalize_window_mode(window_mode)
         self._on_crash = on_crash
         self._playwright: Any = None
         self._contexts: dict[str, Any] = {}
         self._sessions: dict[str, BrowserSessionInfo] = {}
+        self._context_window_modes: dict[str, str] = {}
         self._closing: set[str] = set()
         self._channel_locks: dict[str, asyncio.Lock] = {}
         self._native_login_procs: dict[str, subprocess.Popen[Any]] = {}
-        self._tz_cdp_sessions: dict[str, dict[int, Any]] = {}
+        self._page_cdp_sessions: dict[str, dict[int, Any]] = {}
+        self._tz_cdp_sessions = self._page_cdp_sessions
         self._tz_page_close_hooked: set[int] = set()
+        self._minimize_guard_last_check: dict[int, float] = {}
 
     def configure_engine(
         self,
         *,
         preferred_channel: str | None = None,
         custom_executable_path: str | None = None,
+        window_mode: str | None = None,
     ) -> None:
         if preferred_channel is not None:
             self._preferred_channel = preferred_channel
         if custom_executable_path is not None:
             self._custom_executable_path = custom_executable_path or None
+        if window_mode is not None:
+            self._window_mode = normalize_window_mode(window_mode)
 
     def active_sessions(self) -> list[BrowserSessionInfo]:
         return list(self._sessions.values())
@@ -706,6 +823,7 @@ class BrowserManager:
         profile_dir: Path | str,
         *,
         headless: bool = False,
+        window_mode: str | None = None,
         locale: str | None = None,
         timezone_id: str | None = None,
         viewport: dict[str, int] | None = None,
@@ -719,16 +837,31 @@ class BrowserManager:
         )
         resolved.mkdir(parents=True, exist_ok=True)
 
+        resolved_window_mode = normalize_window_mode(window_mode or self._window_mode)
+        effective_headless = bool(headless) or (resolved_window_mode == "background")
+        if effective_headless:
+            resolved_window_mode = "background"
+
         req_tz = (timezone_id or "").strip()
         async with self._lock_for_channel(channel_id):
             if channel_id in self._contexts:
                 existing_sess = self._sessions.get(channel_id)
-                if req_tz and existing_sess is not None and (existing_sess.timezone_id or "").strip() != req_tz:
+                tz_changed = bool(
+                    req_tz
+                    and existing_sess is not None
+                    and (existing_sess.timezone_id or "").strip() != req_tz
+                )
+                vis_changed = bool(
+                    existing_sess is not None
+                    and bool(existing_sess.headless) != effective_headless
+                )
+                if tz_changed or vis_changed:
                     logger.info(
-                        "Reopening browser context for channel %s due to timezone change (%s -> %s)",
+                        "Reopening browser context for channel %s (tz_change=%s, headless=%s->%s)",
                         channel_id,
-                        existing_sess.timezone_id,
-                        req_tz,
+                        tz_changed,
+                        existing_sess.headless if existing_sess else None,
+                        effective_headless,
                     )
                     ctx_to_close = self._contexts[channel_id]
                     shared_cids = [
@@ -737,6 +870,7 @@ class BrowserManager:
                     for cid in shared_cids:
                         await self.close_channel_context(cid)
                 else:
+                    self._context_window_modes[channel_id] = resolved_window_mode
                     return self._sessions[channel_id]
 
             # If another channel in the same shared Google account group already has this exact profile open,
@@ -749,12 +883,17 @@ class BrowserManager:
                     and (account_group or "").strip()
                 ):
                     shared_ctx = self._contexts[other_cid]
-                    if req_tz and (other_sess.timezone_id or "").strip() != req_tz:
+                    shared_tz_changed = bool(
+                        req_tz and (other_sess.timezone_id or "").strip() != req_tz
+                    )
+                    shared_vis_changed = bool(other_sess.headless) != effective_headless
+                    if shared_tz_changed or shared_vis_changed:
                         logger.info(
-                            "Reopening shared browser context for channel %s due to timezone change (%s -> %s)",
+                            "Reopening shared browser context for channel %s (tz_change=%s, headless=%s->%s)",
                             channel_id,
-                            other_sess.timezone_id,
-                            req_tz,
+                            shared_tz_changed,
+                            other_sess.headless,
+                            effective_headless,
                         )
                         shared_cids = [
                             cid for cid, c in list(self._contexts.items()) if c is shared_ctx
@@ -775,6 +914,7 @@ class BrowserManager:
                     )
                     self._contexts[channel_id] = shared_ctx
                     self._sessions[channel_id] = info
+                    self._context_window_modes[channel_id] = resolved_window_mode
                     logger.info(
                         "Reusing shared Google account browser context for channel %s (group=%s)",
                         channel_id,
@@ -808,31 +948,31 @@ class BrowserManager:
             )
             _ensure_light_mode_profile_preferences(resolved)
 
+            # Do NOT pass `--disable-features=...` here: Chromium only honors the last
+            # `--disable-features` switch, which would overwrite Playwright's built-in
+            # stability flags (PaintHolding, AvoidUnnecessaryBeforeUnloadCheckSync, etc.).
+            base_args = [
+                "--blink-settings=forceDarkModeEnabled=false",
+            ]
+            use_new_headless_flag = False
+            if effective_headless and engine_channel in ("chrome", "msedge", "custom"):
+                # Keep real system chrome.exe/msedge.exe for Windows App-Bound Encryption cookie compatibility.
+                base_args.append("--headless=new")
+                use_new_headless_flag = True
+
             launch_kwargs: dict[str, Any] = {
                 "user_data_dir": str(resolved),
-                "headless": headless,
+                "headless": False if use_new_headless_flag else effective_headless,
                 "viewport": viewport or {"width": 1366, "height": 860},
                 # Lock a single consistent appearance so YouTube Studio ('Use device theme')
                 # never flashes or flips between Light and Dark mode across navigations.
                 "color_scheme": "light",
-                "args": [
-                    "--disable-features=WebContentsForceDark,AutoDarkModeForWebContents,WebUIDarkMode",
-                    "--blink-settings=forceDarkModeEnabled=false",
-                ],
+                "args": base_args,
             }
-            if headless:
+            if effective_headless:
                 # Standard desktop Chrome User-Agent prevents YouTube Studio from blocking 'HeadlessChrome'
-                # with the 'Improve your experience / You are using an unsupported browser' splash page.
-                if sys.platform == "darwin":
-                    launch_kwargs["user_agent"] = (
-                        "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) "
-                        "AppleWebKit/537.36 (KHTML, like Gecko) Chrome/135.0.0.0 Safari/537.36"
-                    )
-                else:
-                    launch_kwargs["user_agent"] = (
-                        "Mozilla/5.0 (Windows NT 10.0; Win64; x64) "
-                        "AppleWebKit/537.36 (KHTML, like Gecko) Chrome/135.0.0.0 Safari/537.36"
-                    )
+                # (including Edge `--headless=new`, which still emits `HeadlessChrome` by default).
+                launch_kwargs["user_agent"] = _desktop_user_agent()
             if locale:
                 launch_kwargs["locale"] = locale
             if timezone_id:
@@ -872,6 +1012,35 @@ class BrowserManager:
                         context = await self._playwright.chromium.launch_persistent_context(
                             **launch_kwargs
                         )
+                    elif use_new_headless_flag:
+                        logger.warning(
+                            "System browser '%s' failed with --headless=new (%s); retrying with headless=True",
+                            engine_channel,
+                            first_err,
+                        )
+                        launch_kwargs["headless"] = True
+                        launch_kwargs["args"] = [
+                            a for a in launch_kwargs.get("args", []) if a != "--headless=new"
+                        ]
+                        try:
+                            context = await self._playwright.chromium.launch_persistent_context(
+                                **launch_kwargs
+                            )
+                        except Exception as second_err:
+                            if "channel" in launch_kwargs or "executable_path" in launch_kwargs:
+                                logger.warning(
+                                    "System browser channel '%s' launch failed (%s); falling back to bundled Chromium",
+                                    engine_channel,
+                                    second_err,
+                                )
+                                launch_kwargs.pop("channel", None)
+                                launch_kwargs.pop("executable_path", None)
+                                engine_channel = "chromium"
+                                context = await self._playwright.chromium.launch_persistent_context(
+                                    **launch_kwargs
+                                )
+                            else:
+                                raise
                     elif "channel" in launch_kwargs or "executable_path" in launch_kwargs:
                         logger.warning(
                             "System browser channel '%s' launch failed (%s); falling back to bundled Chromium",
@@ -904,6 +1073,7 @@ class BrowserManager:
                 if channel_id in self._closing:
                     return
                 self._contexts.pop(channel_id, None)
+                self._context_window_modes.pop(channel_id, None)
                 sess = self._sessions.pop(channel_id, None)
                 if sess is not None:
                     sess.is_open = False
@@ -924,7 +1094,7 @@ class BrowserManager:
             info = BrowserSessionInfo(
                 channel_id=channel_id,
                 profile_dir=str(resolved),
-                headless=headless,
+                headless=effective_headless,
                 started_at=datetime.now(timezone.utc).isoformat(),
                 is_open=True,
                 browser_version=browser_ver or engine_channel,
@@ -934,10 +1104,13 @@ class BrowserManager:
             )
             self._contexts[channel_id] = context
             self._sessions[channel_id] = info
+            self._context_window_modes[channel_id] = resolved_window_mode
             logger.info(
-                "Opened isolated browser context for channel %s (channel=%s, Playwright=%s, version=%s)",
+                "Opened isolated browser context for channel %s (channel=%s, window_mode=%s, headless=%s, Playwright=%s, version=%s)",
                 channel_id,
                 info.browser_channel,
+                resolved_window_mode,
+                effective_headless,
                 info.playwright_version,
                 info.browser_version,
             )
@@ -1026,6 +1199,142 @@ class BrowserManager:
         except Exception:
             pass
 
+    async def _get_or_create_page_cdp(self, channel_id: str, page: Any) -> Any | None:
+        """Return a persistent CDP session keyed by `(channel_id, id(page))`, recreating if detached."""
+        context = self._contexts.get(channel_id)
+        if context is None or not hasattr(context, "new_cdp_session"):
+            return None
+        chan_cdp = self._page_cdp_sessions.setdefault(channel_id, {})
+        page_key = id(page)
+        cdp = chan_cdp.get(page_key)
+        if cdp is not None:
+            return cdp
+        try:
+            cdp = await context.new_cdp_session(page)
+            chan_cdp[page_key] = cdp
+            if page_key not in self._tz_page_close_hooked and hasattr(page, "on"):
+                self._tz_page_close_hooked.add(page_key)
+
+                def _cleanup_page_cdp(
+                    *_args: Any, cid: str = channel_id, pk: int = page_key
+                ) -> None:
+                    self._tz_page_close_hooked.discard(pk)
+                    self._minimize_guard_last_check.pop(pk, None)
+                    cmap = self._page_cdp_sessions.get(cid)
+                    if cmap is not None:
+                        cmap.pop(pk, None)
+
+                try:
+                    page.on("close", _cleanup_page_cdp)
+                except Exception:
+                    pass
+            return cdp
+        except Exception as exc:
+            logger.debug(
+                "Could not create persistent CDP session for channel %s: %s",
+                channel_id,
+                exc,
+            )
+            return None
+
+    async def _apply_page_keep_alive(self, channel_id: str, page: Any) -> None:
+        """Enable persistent CDP focus emulation + active lifecycle state and attach minimize guard."""
+        cdp = await self._get_or_create_page_cdp(channel_id, page)
+        if cdp is not None:
+            for method, params in (
+                ("Emulation.setFocusEmulationEnabled", {"enabled": True}),
+                ("Page.setWebLifecycleState", {"state": "active"}),
+            ):
+                try:
+                    await cdp.send(method, params)
+                except Exception as exc:
+                    logger.debug(
+                        "Skipping CDP keep-alive command %s for channel %s: %s",
+                        method,
+                        channel_id,
+                        exc,
+                    )
+
+        async def _ensure_active(*, force: bool = False) -> bool:
+            return await self.ensure_window_not_minimized(channel_id, page, force=force)
+
+        try:
+            setattr(page, "_ytbs_ensure_active", _ensure_active)
+        except Exception:
+            pass
+
+    async def ensure_window_not_minimized(
+        self,
+        channel_id: str,
+        page: Any,
+        *,
+        force: bool = False,
+    ) -> bool:
+        """Silently restore a minimized upload browser window in `visible_guarded` mode without stealing focus.
+
+        Returns True when a minimized window was detected and restored, False otherwise.
+        """
+        sess = self._sessions.get(channel_id)
+        if sess is None or sess.headless:
+            return False
+        if self._context_window_modes.get(channel_id) != "visible_guarded":
+            return False
+
+        page_key = id(page)
+        now = time.monotonic()
+        if not force:
+            last = self._minimize_guard_last_check.get(page_key)
+            if last is not None and (now - last) < _MINIMIZE_GUARD_DEBOUNCE_SEC:
+                return False
+        self._minimize_guard_last_check[page_key] = now
+
+        cdp = await self._get_or_create_page_cdp(channel_id, page)
+        if cdp is None:
+            return False
+
+        try:
+            win_info = await cdp.send("Browser.getWindowForTarget")
+            wid = win_info.get("windowId") if isinstance(win_info, dict) else None
+            if wid is None:
+                return False
+            bounds_res = await cdp.send("Browser.getWindowBounds", {"windowId": wid})
+            bounds = bounds_res.get("bounds") if isinstance(bounds_res, dict) else None
+            if not isinstance(bounds, dict) or bounds.get("windowState") != "minimized":
+                return False
+
+            restored = False
+            if sys.platform.startswith("win"):
+                title_hint = ""
+                if hasattr(page, "title"):
+                    try:
+                        title_hint = str(await page.title() or "").strip()
+                    except Exception:
+                        title_hint = ""
+                restored = _restore_minimized_chromium_window_no_activate(title_hint)
+                if restored:
+                    try:
+                        verify_res = await cdp.send("Browser.getWindowBounds", {"windowId": wid})
+                        v_bounds = verify_res.get("bounds") if isinstance(verify_res, dict) else None
+                        if isinstance(v_bounds, dict) and v_bounds.get("windowState") == "minimized":
+                            restored = False
+                    except Exception:
+                        pass
+
+            if not restored:
+                await cdp.send(
+                    "Browser.setWindowBounds",
+                    {"windowId": wid, "bounds": {"windowState": "normal"}},
+                )
+
+            logger.info(
+                "Detected minimized upload browser for channel %s; restored silently in background to prevent Chromium 1Hz throttling.",
+                channel_id,
+            )
+            return True
+        except Exception as exc:
+            logger.debug("Minimize guard skipped for channel %s: %s", channel_id, exc)
+            return False
+
     async def get_or_create_page(self, channel_id: str) -> Any:
         context = self._contexts.get(channel_id)
         if context is None:
@@ -1033,6 +1342,7 @@ class BrowserManager:
         pages = list(context.pages)
         page = pages[0] if pages else await context.new_page()
         await self._enforce_page_light_mode(context, page)
+        await self._apply_page_keep_alive(channel_id, page)
         return page
 
     @staticmethod
@@ -1103,34 +1413,9 @@ class BrowserManager:
         if not self._timezone_matches(observed_tz, target_tz, observed_off):
             context = self._contexts.get(channel_id)
             if context is not None and hasattr(context, "new_cdp_session"):
-                chan_cdp = self._tz_cdp_sessions.setdefault(channel_id, {})
+                chan_cdp = self._page_cdp_sessions.setdefault(channel_id, {})
                 page_key = id(page)
-                cdp = chan_cdp.get(page_key)
-                if cdp is None:
-                    try:
-                        cdp = await context.new_cdp_session(page)
-                        chan_cdp[page_key] = cdp
-                        if page_key not in self._tz_page_close_hooked and hasattr(page, "on"):
-                            self._tz_page_close_hooked.add(page_key)
-
-                            def _cleanup_page_cdp(*_args: Any, cid: str = channel_id, pk: int = page_key) -> None:
-                                self._tz_page_close_hooked.discard(pk)
-                                cmap = self._tz_cdp_sessions.get(cid)
-                                if cmap is not None:
-                                    cmap.pop(pk, None)
-
-                            try:
-                                page.on("close", _cleanup_page_cdp)
-                            except Exception:
-                                pass
-                    except Exception as exc:
-                        logger.warning(
-                            "Could not create CDP session for timezone override '%s' on channel %s: %s",
-                            target_tz,
-                            channel_id,
-                            exc,
-                        )
-                        cdp = None
+                cdp = await self._get_or_create_page_cdp(channel_id, page)
 
                 if cdp is not None:
                     try:
@@ -1220,13 +1505,15 @@ class BrowserManager:
     async def close_channel_context(self, channel_id: str) -> None:
         self._closing.add(channel_id)
         try:
-            cdp_map = self._tz_cdp_sessions.pop(channel_id, {})
+            cdp_map = self._page_cdp_sessions.pop(channel_id, {})
             for pk, cdp in cdp_map.items():
                 self._tz_page_close_hooked.discard(pk)
+                self._minimize_guard_last_check.pop(pk, None)
                 try:
                     await cdp.detach()
                 except Exception:
                     pass
+            self._context_window_modes.pop(channel_id, None)
             context = self._contexts.pop(channel_id, None)
             still_shared = context is not None and any(
                 c is context for c in self._contexts.values()

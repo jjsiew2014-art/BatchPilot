@@ -1,4 +1,6 @@
 from .browser_manager import (
+    DEFAULT_UPLOAD_WINDOW_MODE,
+    VALID_WINDOW_MODES,
     BrowserCrashedError,
     BrowserError,
     BrowserManager,
@@ -11,6 +13,7 @@ from .browser_manager import (
     extract_expected_channel_id,
     get_playwright_version,
     is_profile_locked,
+    normalize_window_mode,
     resolve_browser_engine,
     wait_for_profile_lock_release,
 )
@@ -27,7 +30,9 @@ from .profile_manager import (
 from .resource_manager import BrowserResourceManager, BrowserResourceStatus
 
 __all__ = [
+    "DEFAULT_UPLOAD_WINDOW_MODE",
     "PROFILE_SECURITY_WARNING",
+    "VALID_WINDOW_MODES",
     "BrowserAuthStatus",
     "BrowserCrashedError",
     "BrowserError",
@@ -48,6 +53,7 @@ __all__ = [
     "extract_expected_channel_id",
     "get_playwright_version",
     "is_profile_locked",
+    "normalize_window_mode",
     "redact_sensitive_text",
     "resolve_browser_engine",
     "wait_for_profile_lock_release",

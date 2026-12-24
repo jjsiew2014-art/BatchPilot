@@ -33,12 +33,14 @@ from ytbs_workers.description import (
 )
 from ytbs_workers.description.template_engine import TemplateContext, TemplateValidationResult
 from ytbs_workers.browser import (
+    DEFAULT_UPLOAD_WINDOW_MODE,
     BrowserManager,
     BrowserProfileManager,
     BrowserResourceManager,
     BrowserResourceStatus,
     build_target_studio_url,
     detect_system_browsers,
+    normalize_window_mode,
     resolve_browser_engine,
 )
 from ytbs_workers.reporting import ReportExporter, ReportExportResult
@@ -600,6 +602,57 @@ class WorkerManager:
         except Exception:
             return ("auto", None, True)
 
+    def _read_browser_window_mode(self) -> str:
+        """Read `browser.upload_window_mode` (`visible_guarded | background | visible`) from Rust Core settings."""
+        try:
+            res = self._core.call("GET_SETTINGS", {})
+            settings = res.get("settings") or {}
+            return normalize_window_mode(settings.get("browser.upload_window_mode"))
+        except Exception:
+            return DEFAULT_UPLOAD_WINDOW_MODE
+
+    def read_auto_upload_settings(self) -> dict[str, Any]:
+        """Read Auto-Upload Start Time settings from Rust Core (defaults to silent background mode)."""
+        defaults: dict[str, Any] = {
+            "window_mode": "background",
+            "prevent_sleep": True,
+            "minimize_to_tray_on_close": True,
+            "misfire_grace_minutes": 30,
+        }
+        try:
+            res = self._core.call("GET_SETTINGS", {})
+            settings = res.get("settings") or {}
+            wm = str(settings.get("auto_upload.window_mode") or "background").strip().lower()
+            defaults["window_mode"] = normalize_window_mode(wm)
+            if "auto_upload.prevent_sleep" in settings:
+                defaults["prevent_sleep"] = bool(settings["auto_upload.prevent_sleep"])
+            if "auto_upload.minimize_to_tray_on_close" in settings:
+                defaults["minimize_to_tray_on_close"] = bool(
+                    settings["auto_upload.minimize_to_tray_on_close"]
+                )
+            if "auto_upload.misfire_grace_minutes" in settings:
+                defaults["misfire_grace_minutes"] = int(settings["auto_upload.misfire_grace_minutes"])
+        except Exception:
+            pass
+        return defaults
+
+    def has_active_uploads(self) -> bool:
+        """Return True if any single or batch Playwright upload is currently running."""
+        with self._single_cancel_lock:
+            return bool(
+                self._active_upload_count > 0
+                or self._quick_batch_controls
+                or self._single_cancel_hooks
+            )
+
+    def get_fast_resource_counts(self) -> dict[str, int]:
+        """Pure in-memory resource counts with zero IPC or filesystem probing."""
+        return {
+            "max_concurrent_uploads": self._max_upload_concurrency,
+            "max_active_browsers": self._max_active_browsers,
+            "active_uploads": self._active_upload_count,
+        }
+
     def get_browser_resource_snapshot(self) -> dict[str, Any]:
         pref, exe, _ = self._read_browser_settings()
         engine_ch, resolved_exe = resolve_browser_engine(pref, exe)
@@ -783,10 +836,12 @@ class WorkerManager:
         def _run(_sig: _TaskSignals) -> ChannelIdentityResult:
             async def _coro() -> ChannelIdentityResult:
                 pref_ch, custom_exe, _ = self._read_browser_settings()
+                win_mode = self._read_browser_window_mode()
                 bm = BrowserManager(
                     self._profile_manager,
                     preferred_channel=pref_ch,
                     custom_executable_path=custom_exe,
+                    window_mode=win_mode,
                 )
                 cid = str(channel["id"])
                 pdir = str(channel.get("profile_dir") or "")
@@ -915,6 +970,7 @@ class WorkerManager:
         *,
         studio_url: str = "https://studio.youtube.com",
         headless: bool = False,
+        window_mode_override: str | None = None,
         on_success: Callable[[StudioUploadOutcome], None] | None = None,
         on_error: Callable[[Exception], None] | None = None,
     ) -> None:
@@ -923,6 +979,11 @@ class WorkerManager:
         def _run(_sig: _TaskSignals) -> StudioUploadOutcome:
             async def _coro() -> StudioUploadOutcome:
                 pref_ch, custom_exe, _ = self._read_browser_settings()
+                win_mode = (
+                    normalize_window_mode(window_mode_override)
+                    if window_mode_override
+                    else self._read_browser_window_mode()
+                )
                 loop = asyncio.get_running_loop()
                 cancel_ev = asyncio.Event()
                 confirm_ev = asyncio.Event()
@@ -930,6 +991,7 @@ class WorkerManager:
                     self._profile_manager,
                     preferred_channel=pref_ch,
                     custom_executable_path=custom_exe,
+                    window_mode=win_mode,
                 )
                 rm = BrowserResourceManager(
                     bm,
@@ -943,6 +1005,7 @@ class WorkerManager:
                         config=StudioUploadConfig(
                             studio_base_url=studio_url,
                             headless=headless,
+                            window_mode=win_mode,
                             browser_channel=pref_ch,
                             executable_path=custom_exe,
                             diagnostics_dir=str(self._diagnostics_dir),
@@ -1055,10 +1118,12 @@ class WorkerManager:
         def _run(_sig: _TaskSignals) -> PlaylistSyncResult:
             async def _coro() -> PlaylistSyncResult:
                 pref_ch, custom_exe, _ = self._read_browser_settings()
+                win_mode = self._read_browser_window_mode()
                 bm = BrowserManager(
                     self._profile_manager,
                     preferred_channel=pref_ch,
                     custom_executable_path=custom_exe,
+                    window_mode=win_mode,
                 )
                 try:
                     svc = PlaylistStudioService()
@@ -1097,10 +1162,12 @@ class WorkerManager:
         def _run(_sig: _TaskSignals) -> PlaylistSyncResult:
             async def _coro() -> PlaylistSyncResult:
                 pref_ch, custom_exe, _ = self._read_browser_settings()
+                win_mode = self._read_browser_window_mode()
                 bm = BrowserManager(
                     self._profile_manager,
                     preferred_channel=pref_ch,
                     custom_executable_path=custom_exe,
+                    window_mode=win_mode,
                 )
                 try:
                     svc = PlaylistStudioService()
@@ -1131,6 +1198,7 @@ class WorkerManager:
         *,
         studio_url: str = "https://studio.youtube.com",
         headless: bool = False,
+        window_mode_override: str | None = None,
         min_delay_sec: float = 5.0,
         max_delay_sec: float = 10.0,
         on_task_progress: Callable[[dict[str, Any]], None] | None = None,
@@ -1150,12 +1218,18 @@ class WorkerManager:
         def _run(sig: _TaskSignals) -> dict[str, Any]:
             async def _coro() -> dict[str, Any]:
                 pref_ch, custom_exe, _ = self._read_browser_settings()
+                win_mode = (
+                    normalize_window_mode(window_mode_override)
+                    if window_mode_override
+                    else self._read_browser_window_mode()
+                )
                 loop = asyncio.get_running_loop()
                 outcomes: list[StudioUploadOutcome] = []
                 bm = BrowserManager(
                     self._profile_manager,
                     preferred_channel=pref_ch,
                     custom_executable_path=custom_exe,
+                    window_mode=win_mode,
                 )
                 with self._single_cancel_lock:
                     state["loop"] = loop
@@ -1171,6 +1245,7 @@ class WorkerManager:
                     config=StudioUploadConfig(
                         studio_base_url=studio_url,
                         headless=headless,
+                        window_mode=win_mode,
                         browser_channel=pref_ch,
                         executable_path=custom_exe,
                         close_browser_on_complete=False,

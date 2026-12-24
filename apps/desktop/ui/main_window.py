@@ -9,14 +9,18 @@ from PySide6.QtWidgets import (
     QApplication,
     QHBoxLayout,
     QMainWindow,
+    QMenu,
     QStackedWidget,
+    QSystemTrayIcon,
     QVBoxLayout,
     QWidget,
 )
 
+from services.auto_upload_scheduler import AutoUploadScheduler
 from services.core_client import CoreClient
 from services.event_listener import EventListener
 from services.worker_manager import WorkerManager
+from ytbs_workers.scheduling import detect_system_iana_timezone, format_utc_in_timezone
 from ui.components import Sidebar, apply_windows_taskbar_icon, load_app_icon
 from ui.i18n import (
     apply_language,
@@ -47,6 +51,7 @@ class MainWindow(QMainWindow):
         parent=None,
         *,
         enable_first_run_tutorial: bool | None = None,
+        enable_auto_upload_scheduler: bool | None = None,
     ) -> None:
         super().__init__(parent)
         self._core = core_client
@@ -102,6 +107,7 @@ class MainWindow(QMainWindow):
 
         dashboard_page.open_page_requested.connect(self.switch_page)
         calendar_page.open_page_requested.connect(self.switch_page)
+        upload_queue_page.open_page_requested.connect(self.switch_page)
 
         self.pages: dict[str, QWidget] = {
             "quick_upload": quick_page,
@@ -119,6 +125,48 @@ class MainWindow(QMainWindow):
         self.pages["scheduler"] = calendar_page
 
         self._wire_events()
+        self._force_quit = False
+        self._auto_pending_count = 0
+        self._auto_running = False
+        self._tray_hint_shown = False
+        self._tray_icon: QSystemTrayIcon | None = None
+        self._tray_status_action = None
+        self._auto_upload_scheduler: AutoUploadScheduler | None = None
+
+        is_offscreen = os.environ.get("QT_QPA_PLATFORM", "").strip().lower() == "offscreen"
+        if enable_auto_upload_scheduler is None:
+            disabled_sched = (
+                os.environ.get("BATCHPILOT_DISABLE_AUTO_UPLOAD_SCHEDULER", "").strip() == "1"
+            )
+            sched_enabled = not is_offscreen and not disabled_sched
+        else:
+            sched_enabled = bool(enable_auto_upload_scheduler)
+
+        if sched_enabled:
+            self._init_system_tray()
+            self._auto_upload_scheduler = AutoUploadScheduler(
+                self._core, self._workers, parent=self
+            )
+            self._auto_upload_scheduler.summary_changed.connect(
+                self._on_auto_upload_summary_changed
+            )
+            self._auto_upload_scheduler.auto_batch_started.connect(
+                upload_queue_page.attach_external_batch_run
+            )
+            self._auto_upload_scheduler.auto_batch_progress.connect(
+                upload_queue_page._on_batch_progress
+            )
+            self._auto_upload_scheduler.auto_batch_finished.connect(
+                upload_queue_page._on_batch_finished
+            )
+            self._auto_upload_scheduler.notification_requested.connect(self.notify)
+            self._events.task_changed.connect(
+                lambda _n, _p: self._auto_upload_scheduler.refresh_summary()
+                if self._auto_upload_scheduler is not None
+                else None
+            )
+            self._auto_upload_scheduler.start()
+
         register_language_listener(self._on_language_changed)
         try:
             saved_settings = (self._core.call("GET_SETTINGS", {}) or {}).get("settings") or {}
@@ -178,12 +226,14 @@ class MainWindow(QMainWindow):
             lambda n, p: (
                 self._refresh_current_if({"dashboard", "channels", "upload_queue", "history"}),
                 self.pages["quick_upload"].on_upload_event(n, p),  # type: ignore[attr-defined]
+                self.pages["upload_queue"].on_upload_event(n, p),  # type: ignore[attr-defined]
             )
         )
         self._events.upload_v4_changed.connect(
             lambda n, p: (
                 self._refresh_current_if({"dashboard", "channels", "upload_queue", "history"}),
                 self.pages["quick_upload"].on_upload_event(n, p),  # type: ignore[attr-defined]
+                self.pages["upload_queue"].on_upload_event(n, p),  # type: ignore[attr-defined]
             )
         )
         self._events.recovery_changed.connect(lambda _e, _p: self._refresh_current_if({"dashboard", "upload_queue", "history", "settings"}))
@@ -199,7 +249,9 @@ class MainWindow(QMainWindow):
         self._current_page_key = resolved
         self.stack.setCurrentWidget(page)
         self.sidebar.select_page(resolved, emit=False)
-        if hasattr(page, "refresh"):
+        if hasattr(page, "refresh_on_show"):
+            page.refresh_on_show()  # type: ignore[attr-defined]
+        elif hasattr(page, "refresh"):
             page.refresh()  # type: ignore[attr-defined]
 
     def _refresh_current_if(self, keys: set[str]) -> None:
@@ -236,7 +288,98 @@ class MainWindow(QMainWindow):
                 wh.setIcon(self.windowIcon())
             apply_windows_taskbar_icon(self)
 
+    def _init_system_tray(self) -> None:
+        if not QSystemTrayIcon.isSystemTrayAvailable():
+            return
+        tray = QSystemTrayIcon(self)
+        app_icon = load_app_icon()
+        if not app_icon.isNull():
+            tray.setIcon(app_icon)
+        tray.setToolTip("BatchPilot")
+        menu = QMenu(self)
+        act_open = menu.addAction(tr("Open BatchPilot"))
+        act_open.triggered.connect(self._restore_from_tray)
+        self._tray_status_action = menu.addAction(tr("No pending Auto-Uploads"))
+        self._tray_status_action.setEnabled(False)
+        menu.addSeparator()
+        act_quit = menu.addAction(tr("Quit BatchPilot"))
+        act_quit.triggered.connect(self._quit_from_tray)
+        tray.setContextMenu(menu)
+        tray.activated.connect(self._on_tray_activated)
+        tray.show()
+        self._tray_icon = tray
+
+    def _on_tray_activated(self, reason: QSystemTrayIcon.ActivationReason) -> None:
+        if reason in (
+            QSystemTrayIcon.ActivationReason.DoubleClick,
+            QSystemTrayIcon.ActivationReason.Trigger,
+        ):
+            self._restore_from_tray()
+
+    def _restore_from_tray(self) -> None:
+        self.showNormal()
+        self.raise_()
+        self.activateWindow()
+
+    def _quit_from_tray(self) -> None:
+        self._force_quit = True
+        self.close()
+
+    def _on_auto_upload_summary_changed(
+        self, pending_count: int, next_at_utc: str, is_running: bool
+    ) -> None:
+        self._auto_pending_count = int(pending_count or 0)
+        self._auto_running = bool(is_running)
+        if self._tray_status_action is not None:
+            if is_running:
+                status_txt = tr("Auto-Upload running in background…")
+            elif pending_count > 0 and next_at_utc:
+                try:
+                    local_txt = format_utc_in_timezone(
+                        next_at_utc, detect_system_iana_timezone()
+                    )
+                except Exception:
+                    local_txt = next_at_utc[:16].replace("T", " ")
+                status_txt = tr(f"Next Auto-Upload: {local_txt} ({pending_count} pending)")
+            elif pending_count > 0:
+                status_txt = tr(f"{pending_count} Auto-Upload task(s) pending")
+            else:
+                status_txt = tr("No pending Auto-Uploads")
+            self._tray_status_action.setText(status_txt)
+            if self._tray_icon is not None:
+                self._tray_icon.setToolTip(f"BatchPilot — {status_txt}")
+
     def closeEvent(self, event) -> None:  # noqa: N802
+        should_tray = False
+        if (
+            not self._force_quit
+            and self._tray_icon is not None
+            and (self._auto_pending_count > 0 or self._auto_running)
+        ):
+            try:
+                settings = self._workers.read_auto_upload_settings()
+                should_tray = bool(settings.get("minimize_to_tray_on_close", True))
+            except Exception:
+                should_tray = False
+        if should_tray and self._tray_icon is not None:
+            event.ignore()
+            self.hide()
+            if not self._tray_hint_shown:
+                self._tray_hint_shown = True
+                self._tray_icon.showMessage(
+                    "BatchPilot",
+                    tr(
+                        "BatchPilot is still running in the system tray for scheduled Auto-Uploads."
+                    ),
+                    QSystemTrayIcon.MessageIcon.Information,
+                    4000,
+                )
+            return
+
+        if self._auto_upload_scheduler is not None:
+            self._auto_upload_scheduler.stop()
+        if self._tray_icon is not None:
+            self._tray_icon.hide()
         unregister_language_listener(self._on_language_changed)
         self._workers.shutdown()
         self._core.stop()

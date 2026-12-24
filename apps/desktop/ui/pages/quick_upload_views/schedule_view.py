@@ -82,6 +82,7 @@ def build_schedule_step(page: QuickUploadPage) -> QWidget:
     left_lay.setSpacing(12)
 
     _build_publishing_schedule_card(page, left_lay)
+    _build_auto_upload_start_card(page, left_lay)
     page.schedule_monthly_calendar = QuickMonthlyCalendar()
     page.schedule_monthly_calendar.setVisible(False)
     page.schedule_monthly_calendar.scope_changed.connect(page._refresh_schedule_monthly_calendar)
@@ -359,6 +360,94 @@ def _build_publishing_schedule_card(page: QuickUploadPage, parent_lay: QVBoxLayo
 
     page.schedule_card.setVisible(False)
     lay.addWidget(page.schedule_card)
+    parent_lay.addWidget(card)
+
+
+def _build_auto_upload_start_card(page: QuickUploadPage, parent_lay: QVBoxLayout) -> None:
+    """Standalone card for local Auto-Upload Start Time (works for ALL visibilities)."""
+    from ui.i18n import tr
+
+    card = QFrame()
+    card.setObjectName("QuickSectionCard")
+    page._auto_upload_card = card
+    lay = QVBoxLayout(card)
+    lay.setContentsMargins(14, 12, 14, 12)
+    lay.setSpacing(8)
+
+    hdr = QHBoxLayout()
+    hdr.setSpacing(8)
+    ic = QLabel()
+    ic.setPixmap(make_icon("clock", "#8E95FF", 15).pixmap(15, 15))
+    ttl = QLabel(tr("Auto-Upload Start Time"))
+    ttl.setObjectName("SectionTitle")
+    page.auto_upload_enable_cb = QCheckBox(tr("Enable"))
+    page.auto_upload_enable_cb.setChecked(False)
+    page.auto_upload_enable_cb.setToolTip(
+        tr("Automatically start uploading from this computer at the specified local time (silent background by default).")
+    )
+    page.auto_upload_enable_cb.toggled.connect(page._on_auto_upload_toggled)
+    hdr.addWidget(ic)
+    hdr.addWidget(ttl)
+    hdr.addStretch(1)
+    hdr.addWidget(page.auto_upload_enable_cb)
+    lay.addLayout(hdr)
+
+    sub = QLabel(
+        tr("When this computer is on and BatchPilot is running, Playwright will start uploading silently in the background at this time (changeable in Settings).")
+    )
+    sub.setObjectName("MetaText")
+    sub.setWordWrap(True)
+    lay.addWidget(sub)
+
+    page._auto_upload_body = QWidget()
+    page._auto_upload_body.setObjectName("TransparentHost")
+    body_lay = QVBoxLayout(page._auto_upload_body)
+    body_lay.setContentsMargins(0, 4, 0, 0)
+    body_lay.setSpacing(8)
+    body_lay.addWidget(make_divider())
+
+    dt_grid = QGridLayout()
+    dt_grid.setContentsMargins(0, 0, 0, 0)
+    dt_grid.setSpacing(8)
+    today = QDate.currentDate()
+    page.auto_upload_date = _ScheduleDateEdit(today)
+    page._configure_schedule_date_edit(page.auto_upload_date, today)
+    page.auto_upload_date.dateChanged.connect(page._on_auto_upload_changed)
+    dt_grid.addWidget(make_field_group(tr("Start Date"), page.auto_upload_date), 0, 0)
+
+    default_t = QTime.currentTime().addSecs(3600)
+    page.auto_upload_time = QTimeEdit(QTime(default_t.hour(), (default_t.minute() // 5) * 5))
+    page.auto_upload_time.setDisplayFormat("HH:mm")
+    page._protect_wheel(page.auto_upload_time)
+    page.auto_upload_time.timeChanged.connect(page._on_auto_upload_changed)
+    dt_grid.addWidget(make_field_group(tr("Start Time (Local)"), page.auto_upload_time), 0, 1)
+    body_lay.addLayout(dt_grid)
+
+    preset_row = QHBoxLayout()
+    preset_row.setContentsMargins(0, 0, 0, 0)
+    preset_row.setSpacing(6)
+    for label, key in [
+        ("+30m", "plus_30m"),
+        ("+1h", "plus_1h"),
+        ("Tonight 23:00", "tonight_23"),
+        ("Tomorrow 02:00", "tomorrow_02"),
+    ]:
+        pbtn = QPushButton(tr(label))
+        pbtn.setObjectName("AutoUploadPresetBtn")
+        pbtn.setCursor(Qt.CursorShape.PointingHandCursor)
+        pbtn.setFixedHeight(26)
+        pbtn.clicked.connect(lambda _c=False, k=key: page._apply_auto_upload_preset(k))
+        preset_row.addWidget(pbtn)
+    preset_row.addStretch(1)
+    body_lay.addLayout(preset_row)
+
+    page._auto_upload_status_lbl = QLabel("")
+    page._auto_upload_status_lbl.setWordWrap(True)
+    page._auto_upload_status_lbl.setObjectName("MetaText")
+    body_lay.addWidget(page._auto_upload_status_lbl)
+
+    page._auto_upload_body.setVisible(False)
+    lay.addWidget(page._auto_upload_body)
     parent_lay.addWidget(card)
 
 

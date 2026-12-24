@@ -65,7 +65,7 @@ class Sidebar(QFrame):
         brand_text_col.setSpacing(1)
         brand_title = QLabel("BatchPilot")
         brand_title.setObjectName("BrandTitle")
-        brand_sub = QLabel("v1.1.1")
+        brand_sub = QLabel("v1.1.2")
         brand_sub.setObjectName("BrandSubtitle")
         brand_text_col.addWidget(brand_title)
         brand_text_col.addWidget(brand_sub)

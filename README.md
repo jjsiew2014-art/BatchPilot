@@ -10,7 +10,7 @@
 </p>
 
 <p align="center">
-  <img src="https://img.shields.io/badge/version-v1.1.1-6366F1?style=flat-square" alt="Version v1.1.1" />
+  <img src="https://img.shields.io/badge/version-v1.1.2-6366F1?style=flat-square" alt="Version v1.1.2" />
   <img src="https://img.shields.io/badge/platform-Windows%2010%2F11%20x64%20%7C%20macOS%20ARM64-0EA5E9?style=flat-square" alt="Platforms" />
   <img src="https://img.shields.io/badge/theme-Light%20%2F%20Dark%20%2F%20System-10B981?style=flat-square" alt="Themes" />
 </p>
@@ -35,15 +35,17 @@ Your videos, settings and sign-in sessions stay on your computer. There is no Ba
 
 ---
 
-## What's new in v1.1.1
+## What's new in v1.1.2
 
-- **Redesigned pages across the app.** **Channel Management**, **Dashboard**, **Upload Queue**, **Upload History**, **Description Template**, and **Settings** now all share the same clean design as **Batch Upload**.
-- **Richer previews in Batch Upload.** Videos without a custom thumbnail automatically display a frame from the video (just like YouTube Studio). Schedule and Publish lists now show final YouTube titles, larger thumbnails, channel avatars, and wider date/timezone fields.
-- **Better channel overview & real YouTube stats.** Channel Management now displays avatars, handles, status, subscribers, video counts, and total views clearly, with avatars synced across the app and a tidier 3-tab details panel.
-- **Simpler workspace.** Removed the redundant Video Library, Watch Folders, and legacy Upload Queue creation buttons so every upload flows cleanly from **Batch Upload**.
-- **Smoother & more consistent.** Fixed flashing popup windows when starting or switching pages, unified Light and Dark mode across all screens (including Publishing Calendar), and completed Simplified Chinese translations.
+- **Batch Presets (save & reuse settings).** Save reusable presets for each type of video—including title rules, descriptions, playlists, tags, audience, AI disclosure, visibility, schedule, and auto-upload preferences—and apply them to a new folder of videos without losing your queue. You can also pull settings directly from **Recent Uploads** (and choose whether to reuse the video's Description Template or its exact text).
+- **Auto-Upload Start Time.** Pick a local time for BatchPilot to start uploading silently in the background (keep your computer on and BatchPilot running in the tray). Available in **Batch Upload → Visibility**, **Upload Queue**, **Settings**, and the interactive **Tutorial**.
+- **Live Upload Progress in Upload Queue.** Clicking **Upload Selected** now switches straight to a dedicated progress screen matching **Batch Upload → Publish**, with real-time progress and logs.
+- **Linked Delete between History & Calendar.** Delete one or more records in **Upload History** and their matching entries in **Publishing Calendar** are removed too—and vice versa.
+- **More reliable minimized uploads.** Improved background handling so uploads keep running smoothly even when the browser window is minimized.
+- **Much faster page switching & clearer controls.** Switching between tabs is significantly snappier, checkboxes and radio buttons are redesigned for crystal-clear visibility in both Dark and Light mode, and the Dark Mode tutorial buttons display properly.
+- **Cleaner Upload Queue.** Removed the redundant **Simulated Task** and **Dispatch Due** options for a simpler workflow.
 
-See the full list in the [release notes](release/RELEASE_NOTES_v1.1.1.md).
+See the full list in the [release notes](release/RELEASE_NOTES_v1.1.2.md).
 
 ---
 
@@ -78,7 +80,7 @@ See the full list in the [release notes](release/RELEASE_NOTES_v1.1.1.md).
 ## Install (for most people)
 
 ### Windows 10 / 11 (64-bit)
-1. Download **`BatchPilot_v1.1.1_windows_x64_setup.exe`** from the [Releases](../../releases) page. You do not need to install Python or anything else.
+1. Download **`BatchPilot_v1.1.2_windows_x64_setup.exe`** from the [Releases](../../releases) page. You do not need to install Python or anything else.
 2. Run the installer. BatchPilot is added to your Start Menu.
 3. Your data (channels, settings, history) is kept in `%LOCALAPPDATA%\YTBatchStudio` and is kept when you update.
 4. Make sure **Google Chrome** or **Microsoft Edge** is installed.
@@ -117,7 +119,7 @@ You need **Python 3.12+**, the **Rust toolchain**, and **Chrome** or **Edge**.
 ```powershell
 powershell -ExecutionPolicy Bypass -File packaging\windows\build_windows.ps1
 ```
-This builds the core engine, runs the privacy check, and creates `release/BatchPilot_v1.1.1_windows_x64_setup.exe`.
+This builds the core engine, runs the privacy check, and creates `release/BatchPilot_v1.1.2_windows_x64_setup.exe`.
 
 ### Run the tests
 ```powershell

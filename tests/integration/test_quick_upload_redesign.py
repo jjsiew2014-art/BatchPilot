@@ -462,7 +462,7 @@ def test_redesign_spotlight_tutorial_first_run_persistence_and_replay(qtbot, tmp
     SCREENSHOT_DIR.mkdir(parents=True, exist_ok=True)
     data_dir = tmp_path / "appdata_tutorial"
 
-    # Launch 1: First-run user -> lands on Quick Upload & starts 7-step Spotlight Tutorial
+    # Launch 1: First-run user -> lands on Quick Upload & starts 8-step Spotlight Tutorial
     core1, _ev1, workers1, win1 = _boot_stack(
         data_dir, qtbot, enable_first_run_tutorial=True
     )
@@ -474,7 +474,7 @@ def test_redesign_spotlight_tutorial_first_run_persistence_and_replay(qtbot, tmp
             timeout=5000,
         )
         ov = quick1._tutorial_overlay
-        assert ov.step_count() == 7
+        assert ov.step_count() == 8
         assert ov.current_index() == 0
         qtbot.wait(60)
         win1.grab().save(str(SCREENSHOT_DIR / "redesign_tutorial_step1.png"))
@@ -497,10 +497,20 @@ def test_redesign_spotlight_tutorial_first_run_persistence_and_replay(qtbot, tmp
         assert quick1._current_step == 1
         assert not ov._spotlight_rect.isEmpty()
 
-        # Step 7 (index 6) switches back to Step 0 (Prepare) & targets Tutorial button
+        # Step 7 (index 6) stays on Step 1 (Visibility) & spotlights Auto-Upload Start Time card
+        ov._next_btn.click()
+        qtbot.wait(80)
+        assert ov.current_index() == 6
+        assert quick1._current_step == 1
+        assert not ov._spotlight_rect.isEmpty()
+        pop_geo_au = ov._popover.geometry()
+        assert ov.rect().contains(pop_geo_au), f"Auto-Upload popover clipped: {pop_geo_au} vs {ov.rect()}"
+        assert not pop_geo_au.intersects(ov._spotlight_rect), f"Auto-Upload popover overlaps spotlight"
+
+        # Step 8 (index 7) switches back to Step 0 (Prepare) & targets Tutorial button
         ov._next_btn.click()
         qtbot.wait(30)
-        assert ov.current_index() == 6
+        assert ov.current_index() == 7
         assert quick1._current_step == 0
 
         # Click "Get Started" -> finishes & persists setting in Rust Core

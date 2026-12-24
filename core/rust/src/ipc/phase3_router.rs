@@ -59,8 +59,12 @@ pub async fn dispatch_phase3(
         }
         "DELETE_SCHEDULED_PUBLICATION" => {
             let id = required_str(&payload, "id")?;
-            let deleted = service::delete_publication(ctx, &id).await?;
-            json!({ "deleted": deleted, "id": id })
+            let (deleted, deleted_task_ids) = service::delete_publication(ctx, &id).await?;
+            json!({
+                "deleted": deleted,
+                "id": id,
+                "deleted_task_ids": deleted_task_ids,
+            })
         }
         "DUPLICATE_SCHEDULED_PUBLICATION" => {
             let id = required_str(&payload, "id")?;

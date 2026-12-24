@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 from collections.abc import Callable
+from functools import lru_cache
 
 from PySide6.QtCore import QEvent, QLocale, QObject
 from PySide6.QtGui import QAction
@@ -30,6 +31,8 @@ _LANGUAGE: str = "en"  # "en" | "zh_CN"
 _LISTENERS: list[Callable[[str], None]] = []
 _EVENT_FILTER: _QAppLanguageFilter | None = None
 _REENTRANT_GUARD: bool = False
+_EV_SHOW = QEvent.Type.Show
+_EV_POLISH = QEvent.Type.Polish
 
 
 def normalize_language(lang: str | None) -> str:
@@ -57,6 +60,7 @@ def unregister_language_listener(callback: Callable[[str], None]) -> None:
         _LISTENERS.remove(callback)
 
 
+@lru_cache(maxsize=8192)
 def _translate_to_zh(text: str) -> str:
     if not text:
         return text
@@ -68,6 +72,10 @@ def _translate_to_zh(text: str) -> str:
         hit_u = ZH_CN_EXACT.get(unescaped)
         if hit_u is not None:
             return hit_u
+    # Skip scanning ~110 English regex patterns for strings with no ASCII letters
+    # (numbers, timestamps, placeholders, or already-localized pure CJK text).
+    if not any(("A" <= ch <= "Z") or ("a" <= ch <= "z") for ch in text):
+        return text
     for pattern, formatter in ZH_CN_PATTERNS:
         m = pattern.match(text)
         if m is not None:
@@ -232,6 +240,7 @@ def _translate_widget(w: QWidget, lang: str) -> None:
     for act in w.actions():
         if isinstance(act, QAction) and act.text():
             _apply_text_pair(act, act.text, act.setText, "action", lang)
+    w.setProperty("_bp_i18n_applied_lang", lang)
 
 
 class _QAppLanguageFilter(QObject):
@@ -241,14 +250,27 @@ class _QAppLanguageFilter(QObject):
         if _LANGUAGE != "zh_CN" or _REENTRANT_GUARD:
             return False
         etype = event.type()
-        if etype in (QEvent.Type.Polish, QEvent.Type.Show) and isinstance(watched, QWidget):
-            try:
-                _translate_widget(watched, "zh_CN")
-                if etype == QEvent.Type.Show and isinstance(watched, (QDialog, QMessageBox)):
+        if etype != _EV_SHOW and etype != _EV_POLISH:
+            return False
+        if not isinstance(watched, QWidget):
+            return False
+        try:
+            if etype == _EV_SHOW:
+                if isinstance(watched, (QDialog, QMessageBox)):
+                    if watched.property("_bp_i18n_dialog_lang") == "zh_CN":
+                        return False
+                    _translate_widget(watched, "zh_CN")
                     for child in watched.findChildren(QWidget):
                         _translate_widget(child, "zh_CN")
-            except RuntimeError:
-                pass
+                    watched.setProperty("_bp_i18n_dialog_lang", "zh_CN")
+                    return False
+                if watched.property("_bp_i18n_applied_lang") == "zh_CN":
+                    return False
+            elif watched.property("_bp_i18n_applied_lang") == "zh_CN":
+                return False
+            _translate_widget(watched, "zh_CN")
+        except RuntimeError:
+            pass
         return False
 
 

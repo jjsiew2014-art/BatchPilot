@@ -2,10 +2,11 @@
 
 from __future__ import annotations
 
+from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any
 
-from PySide6.QtCore import Qt, QThreadPool
+from PySide6.QtCore import Qt, QThreadPool, QTimer, Signal
 from PySide6.QtGui import QColor, QImage, QPixmap
 from PySide6.QtWidgets import (
     QApplication,
@@ -20,11 +21,13 @@ from PySide6.QtWidgets import (
     QInputDialog,
     QLabel,
     QLineEdit,
+    QMenu,
     QMessageBox,
     QPushButton,
     QScrollArea,
     QSizePolicy,
     QSplitter,
+    QStackedWidget,
     QTableWidget,
     QTableWidgetItem,
     QVBoxLayout,
@@ -34,6 +37,7 @@ from PySide6.QtWidgets import (
 from services.core_client import CoreClient
 from services.worker_manager import WorkerManager
 from ui.components import StatusBadge
+from ui.components.auto_upload_dialog import AutoUploadScheduleDialog
 from ui.components.channel_widgets import (
     ChannelKpiCard,
     DangerConfirmDialog,
@@ -54,10 +58,10 @@ from ui.components.quick_upload_widgets import (
 )
 from ui.components.diagnostic_dialogs import ScreenshotViewerDialog
 from ui.components.template_widgets import TemplateElidedLabel
-from ui.i18n import tr
+from ui.i18n import get_language, tr
+from ui.pages.upload_queue_views import UploadQueueProgressView
 from ui.styles.theme_manager import is_light_theme
 from ytbs_workers.scheduling import detect_system_iana_timezone, format_utc_in_timezone
-from ytbs_workers.upload import MockUploadMode
 
 
 def _format_task_schedule(t: dict[str, Any]) -> str:
@@ -186,6 +190,7 @@ class _ResolveManualDialog(QDialog):
 
 
 class UploadQueuePage(QWidget):
+    open_page_requested = Signal(str)
     _THUMB_CACHE: dict[str, QPixmap] = {}
     _VIDEO_FRAME_CACHE: dict[str, QPixmap] = {}
 
@@ -205,6 +210,10 @@ class UploadQueuePage(QWidget):
         self._current_artifacts: list[dict[str, Any]] = []
         self._last_diagnostic_text: str = ""
         self._recovery_expanded: bool = False
+        self._section: str = "queue"
+        self._active_batch_run_id: str | None = None
+        self._active_single_task_ids: set[str] = set()
+        self._inflight_status_syncs: set[str] = set()
         self._uq_thumb_gen: int = 0
         self._uq_thumb_labels_by_key: dict[tuple[str, str], list[QLabel]] = {}
         self._active_thumb_runnables: set[_ScheduleThumbBatchRunnable] = set()
@@ -231,9 +240,29 @@ class UploadQueuePage(QWidget):
         self.title_label.setObjectName("PageTitle")
         self._count_badge = QLabel(tr("0 tasks"))
         self._count_badge.setObjectName("ChipBadge")
+
+        seg_host = QFrame()
+        seg_host.setObjectName("UQSegHost")
+        seg_lay = QHBoxLayout(seg_host)
+        seg_lay.setContentsMargins(3, 3, 3, 3)
+        seg_lay.setSpacing(3)
+        self._seg_btns: dict[str, QPushButton] = {}
+        for sec_key, sec_lbl in (
+            ("queue", "Queue Tasks"),
+            ("progress", "Upload Progress"),
+        ):
+            sbtn = QPushButton(tr(sec_lbl))
+            sbtn.setObjectName("ViewSegBtn")
+            sbtn.setProperty("active", "true" if sec_key == "queue" else "false")
+            sbtn.setCursor(Qt.CursorShape.PointingHandCursor)
+            sbtn.clicked.connect(lambda _c=False, s=sec_key: self.set_section(s))
+            seg_lay.addWidget(sbtn)
+            self._seg_btns[sec_key] = sbtn
+
         title_row.addWidget(make_page_title_icon("nav_queue"), 0, Qt.AlignmentFlag.AlignVCenter)
         title_row.addWidget(self.title_label)
         title_row.addWidget(self._count_badge, 0, Qt.AlignmentFlag.AlignVCenter)
+        title_row.addWidget(seg_host, 0, Qt.AlignmentFlag.AlignVCenter)
         title_row.addStretch(1)
 
         self._subtitle_label = QLabel(
@@ -254,11 +283,6 @@ class UploadQueuePage(QWidget):
         self._hdr_remove_selected_btn.setEnabled(False)
         self._hdr_remove_selected_btn.clicked.connect(self._remove_selected)
 
-        self._dispatch_btn = QPushButton(tr("Dispatch Due"))
-        self._dispatch_btn.setObjectName("SecondaryButton")
-        self._dispatch_btn.setFixedHeight(34)
-        self._dispatch_btn.clicked.connect(self._dispatch_due_scheduled)
-
         self._refresh_btn = QPushButton(tr("Refresh"))
         self._refresh_btn.setObjectName("SecondaryButton")
         self._refresh_btn.setFixedHeight(34)
@@ -272,7 +296,6 @@ class UploadQueuePage(QWidget):
         self._hdr_upload_selected_btn.clicked.connect(self._upload_selected_tasks)
 
         hdr_actions.addWidget(self._hdr_remove_selected_btn)
-        hdr_actions.addWidget(self._dispatch_btn)
         hdr_actions.addWidget(self._refresh_btn)
         hdr_actions.addWidget(make_vdivider())
         hdr_actions.addWidget(self._hdr_upload_selected_btn)
@@ -378,6 +401,7 @@ class UploadQueuePage(QWidget):
         for label, val in [
             ("Pending & Active", "pending_active"),
             ("Queued Only", "queued"),
+            ("Auto-Upload Scheduled", "auto_upload"),
             ("Uploading / Active", "active"),
             ("Awaiting Confirmation", "awaiting_confirmation"),
             ("Requires Attention", "requires_attention"),
@@ -395,18 +419,27 @@ class UploadQueuePage(QWidget):
         self._clear_filters_btn.setVisible(False)
         self._clear_filters_btn.clicked.connect(self._reset_filters)
 
+        self._auto_upload_btn = QPushButton(tr("Auto-Upload…"))
+        self._auto_upload_btn.setObjectName("SecondaryButton")
+        self._auto_upload_btn.setFixedHeight(32)
+        self._auto_upload_btn.setToolTip(
+            tr("Set or clear local Auto-Upload Start Time for selected task(s)")
+        )
+        self._auto_upload_btn.setEnabled(False)
+        self._auto_upload_btn.clicked.connect(self._open_auto_upload_dialog_for_selected)
+
         flt_row.addWidget(self._search_edit, 2)
         flt_row.addWidget(self._state_filter)
         flt_row.addWidget(self._clear_filters_btn)
         flt_row.addStretch(1)
+        flt_row.addWidget(self._auto_upload_btn)
         tl.addLayout(flt_row)
 
-        # Strictly preserve cols 0..9 contract, Stretch on cols 1 & 9, stretchLastSection=True
-        self._table = QTableWidget(0, 10)
+        # 9-column table (Mode/REAL/SIM column removed), Stretch on Video (0) & Schedule/Error (8)
+        self._table = QTableWidget(0, 9)
         self._table.setObjectName("UQTable")
         self._table.setHorizontalHeaderLabels(
             [
-                tr("Mode"),
                 tr("Video"),
                 tr("Channel"),
                 tr("Visibility"),
@@ -433,25 +466,26 @@ class UploadQueuePage(QWidget):
         hh.setMinimumSectionSize(48)
         hh.setDefaultAlignment(Qt.AlignmentFlag.AlignLeft | Qt.AlignmentFlag.AlignVCenter)
         col_widths = {
-            0: 68,
-            2: 114,
-            3: 88,
-            4: 92,
-            5: 90,
-            6: 100,
-            7: 84,
-            8: 46,
+            1: 124,
+            2: 88,
+            3: 94,
+            4: 104,
+            5: 104,
+            6: 88,
+            7: 52,
         }
         for col, width in col_widths.items():
             hh.setSectionResizeMode(col, QHeaderView.ResizeMode.Interactive)
             self._table.setColumnWidth(col, width)
-        hh.setSectionResizeMode(1, QHeaderView.ResizeMode.Stretch)
-        hh.setSectionResizeMode(9, QHeaderView.ResizeMode.Stretch)
-        for centered_col in (0, 4, 6, 8):
+        hh.setSectionResizeMode(0, QHeaderView.ResizeMode.Stretch)
+        hh.setSectionResizeMode(8, QHeaderView.ResizeMode.Stretch)
+        for centered_col in (3, 5, 7):
             hi = self._table.horizontalHeaderItem(centered_col)
             if hi is not None:
                 hi.setTextAlignment(Qt.AlignmentFlag.AlignCenter)
 
+        self._table.setContextMenuPolicy(Qt.ContextMenuPolicy.CustomContextMenu)
+        self._table.customContextMenuRequested.connect(self._on_table_context_menu)
         self._table.itemSelectionChanged.connect(self._update_inspector)
         tl.addWidget(self._table, 1)
         splitter.addWidget(table_card)
@@ -512,12 +546,10 @@ class UploadQueuePage(QWidget):
 
         badges_row = QHBoxLayout()
         badges_row.setSpacing(6)
-        self._insp_mode_badge = OverrideBadge("No Selection", "inherited")
         self._insp_stage_badge = OverrideBadge("—", "inherited")
         self._insp_stage_badge.setVisible(False)
         self._insp_ver_badge = OverrideBadge("—", "inherited")
         self._insp_ver_badge.setVisible(False)
-        badges_row.addWidget(self._insp_mode_badge)
         badges_row.addWidget(self._insp_stage_badge)
         badges_row.addWidget(self._insp_ver_badge)
         badges_row.addStretch(1)
@@ -566,6 +598,7 @@ class UploadQueuePage(QWidget):
         self._kv_retries = _make_kv_val()
         self._kv_yt_id = _make_kv_val()
         self._kv_sched = _make_kv_val()
+        self._kv_auto_upload = _make_kv_val()
 
         kv.addWidget(_make_kv_key("Visibility"), 0, 0)
         kv.addWidget(self._kv_vis, 0, 1)
@@ -586,8 +619,30 @@ class UploadQueuePage(QWidget):
         kv.addLayout(yt_row, 2, 1)
         kv.addWidget(_make_kv_key("Schedule"), 3, 0)
         kv.addWidget(self._kv_sched, 3, 1)
+        kv.addWidget(_make_kv_key("Auto-Upload"), 4, 0)
+        au_row = QHBoxLayout()
+        au_row.setContentsMargins(0, 0, 0, 0)
+        au_row.setSpacing(4)
+        au_row.addWidget(self._kv_auto_upload, 1)
+        self._insp_auto_set_btn = QPushButton(tr("Set"))
+        self._insp_auto_set_btn.setObjectName("GhostButton")
+        self._insp_auto_set_btn.setFixedHeight(22)
+        self._insp_auto_set_btn.clicked.connect(self._open_auto_upload_dialog_for_selected)
+        self._insp_auto_clear_btn = QPushButton(tr("Clear"))
+        self._insp_auto_clear_btn.setObjectName("GhostButton")
+        self._insp_auto_clear_btn.setFixedHeight(22)
+        self._insp_auto_clear_btn.clicked.connect(self._clear_auto_upload_for_selected)
+        self._insp_auto_clear_btn.setVisible(False)
+        au_row.addWidget(self._insp_auto_set_btn)
+        au_row.addWidget(self._insp_auto_clear_btn)
+        kv.addLayout(au_row, 4, 1)
         kv.setColumnStretch(1, 1)
         dl.addLayout(kv)
+
+        self._auto_countdown_timer = QTimer(self)
+        self._auto_countdown_timer.setInterval(30_000)
+        self._auto_countdown_timer.timeout.connect(self._refresh_auto_countdown_only)
+        self._auto_countdown_timer.start()
 
         # Compatibility summary label (hidden visual replacement, still updated for diagnostics)
         self._insp_meta_lbl = QLabel(
@@ -630,14 +685,7 @@ class UploadQueuePage(QWidget):
         self._confirm_btn.setFixedHeight(32)
         self._confirm_btn.clicked.connect(self._confirm_selected)
 
-        self._run_sim_btn = QPushButton(tr("Run Simulated"))
-        self._run_sim_btn.setObjectName("SecondaryButton")
-        self._run_sim_btn.setFixedHeight(32)
-        self._run_sim_btn.setVisible(False)
-        self._run_sim_btn.clicked.connect(lambda: self._run_selected(MockUploadMode.SUCCESS))
-
         exec_row.addWidget(self._confirm_btn, 1)
-        exec_row.addWidget(self._run_sim_btn, 1)
         il.addLayout(exec_row)
 
         # Collapsible Recovery & Diagnostics Section (Default Collapsed)
@@ -744,12 +792,34 @@ class UploadQueuePage(QWidget):
         splitter.setStretchFactor(1, 26)
         splitter.setSizes([1080, 330])
         body.addWidget(splitter, 1)
-        root.addLayout(body, 1)
+
+        self._queue_view_widget = QWidget()
+        self._queue_view_widget.setObjectName("TransparentHost")
+        self._queue_view_widget.setLayout(body)
+
+        self._progress_view = UploadQueueProgressView()
+        self._progress_view.back_to_queue_requested.connect(lambda: self.set_section("queue"))
+        self._progress_view.inspect_task_requested.connect(self._inspect_task_in_queue)
+        self._progress_view.open_history_requested.connect(
+            lambda: self.open_page_requested.emit("history")
+        )
+        self._progress_view.confirm_task_requested.connect(self._confirm_task_by_id)
+        self._progress_view.retry_tasks_requested.connect(self._retry_progress_tasks)
+        self._progress_view.open_screenshots_requested.connect(self._open_screenshots_for_task)
+        self._progress_view.pause_requested.connect(self._pause_active_run)
+        self._progress_view.resume_requested.connect(self._resume_active_run)
+        self._progress_view.stop_requested.connect(self._stop_active_run)
+        self._progress_view.run_summary_changed.connect(self._on_progress_run_summary_changed)
+
+        self._view_stack = QStackedWidget()
+        self._view_stack.setObjectName("TransparentHost")
+        self._view_stack.addWidget(self._queue_view_widget)
+        self._view_stack.addWidget(self._progress_view)
+        root.addWidget(self._view_stack, 1)
 
         self._task_buttons = (
             self._start_btn,
             self._confirm_btn,
-            self._run_sim_btn,
             self._diagnose_btn,
             self._safe_retry_btn,
             self._resolve_manual_btn,
@@ -783,15 +853,15 @@ class UploadQueuePage(QWidget):
         danger = "#DC2626" if light else "#F16D75"
 
         self._hdr_remove_selected_btn.setIcon(make_icon("trash", danger, 14))
-        self._dispatch_btn.setIcon(make_icon("calendar", fg, 14))
         self._refresh_btn.setIcon(make_icon("refresh", fg, 14))
         self._hdr_upload_selected_btn.setIcon(make_icon("upload", "#FFFFFF", 14))
+        if hasattr(self, "_auto_upload_btn"):
+            self._auto_upload_btn.setIcon(make_icon("clock", fg, 14))
 
         self._search_action.setIcon(make_icon("search", muted, 13))
         self._copy_yt_id_btn.setIcon(make_icon("copy", muted, 12))
         self._start_btn.setIcon(make_icon("play", "#FFFFFF", 13))
         self._confirm_btn.setIcon(make_icon("check_all", fg, 13))
-        self._run_sim_btn.setIcon(make_icon("play", fg, 13))
         self._diagnose_btn.setIcon(make_icon("info", fg, 13))
         self._safe_retry_btn.setIcon(make_icon("reset", fg, 13))
         self._resolve_manual_btn.setIcon(make_icon("rename", fg, 13))
@@ -805,9 +875,236 @@ class UploadQueuePage(QWidget):
             card.refresh_theme()
 
     def refresh_theme(self) -> None:
+        self._last_table_render_fp = None
         self._sync_icons()
+        if hasattr(self, "_progress_view"):
+            self._progress_view.refresh_theme()
         if self._tasks:
-            self._apply_filter_and_render(preserve_selection=True)
+            self._apply_filter_and_render(preserve_selection=True, force_rebuild=True)
+
+    # ------------------------------------------------------------------
+    # Section Navigation & Live Upload Progress Integration
+    # ------------------------------------------------------------------
+    def set_section(self, section: str) -> None:
+        sec = "progress" if str(section).strip().lower() == "progress" else "queue"
+        self._section = sec
+        self._view_stack.setCurrentIndex(1 if sec == "progress" else 0)
+        for key, btn in self._seg_btns.items():
+            btn.setProperty("active", "true" if key == sec else "false")
+            btn.style().unpolish(btn)
+            btn.style().polish(btn)
+        if sec == "progress":
+            self._progress_view.hydrate_from_queue_tasks(self._tasks, self._channel_avatars)
+
+    def _on_progress_run_summary_changed(self, is_running: bool, suffix: str) -> None:
+        btn = self._seg_btns.get("progress")
+        if btn is not None:
+            base = tr("Upload Progress")
+            btn.setText(f"{base} · {suffix}" if (is_running and suffix) else base)
+
+    def on_upload_event(self, name: str, payload: dict[str, Any]) -> None:
+        """Non-destructively sync live upload telemetry into the Upload Progress view."""
+        if name == "TASK_DELETED":
+            return
+        tid = str((payload or {}).get("task_id") or "")
+        if not tid or not hasattr(self, "_progress_view"):
+            return
+        if not self._progress_view.has_task(tid):
+            return
+        if tid in self._inflight_status_syncs:
+            return
+        self._inflight_status_syncs.add(tid)
+
+        def _on_ok(bundle: dict[str, Any]) -> None:
+            self._inflight_status_syncs.discard(tid)
+            try:
+                _ = self.isVisible()
+            except RuntimeError:
+                return
+            task = (bundle or {}).get("task")
+            if isinstance(task, dict):
+                self._progress_view.on_task_snapshot_updated(task)
+
+        def _on_err(_exc: Exception) -> None:
+            self._inflight_status_syncs.discard(tid)
+
+        self._core.call_async(
+            "GET_UPLOAD_STATUS",
+            {"task_id": tid},
+            on_success=_on_ok,
+            on_error=_on_err,
+        )
+
+    def attach_external_batch_run(self, run_id: str, tasks: list[dict[str, Any]]) -> None:
+        """Silently attach a scheduler-triggered Auto-Upload batch into Upload Progress without switching pages."""
+        if not tasks:
+            return
+        self._active_batch_run_id = run_id
+        self._active_single_task_ids.clear()
+        self._progress_view.start_run(
+            tasks,
+            run_id=run_id,
+            channel_avatars=self._channel_avatars,
+            pausable=True,
+        )
+        self.refresh()
+
+    def _on_batch_progress(self, ev: dict[str, Any]) -> None:
+        try:
+            _ = self.isVisible()
+        except RuntimeError:
+            return
+        self._progress_view.on_worker_progress(ev)
+        if ev.get("completed_item"):
+            self.refresh()
+
+    def _on_batch_finished(self, summary: dict[str, Any], total: int) -> None:
+        try:
+            _ = self.isVisible()
+        except RuntimeError:
+            return
+        self._active_batch_run_id = None
+        self._active_single_task_ids.clear()
+        self._progress_view.on_worker_finished(summary or {})
+        cancelled = bool((summary or {}).get("cancelled"))
+        if cancelled:
+            self._notify("Batch upload stopped by user.")
+        else:
+            self._notify(
+                f"Batch upload finished: {(summary or {}).get('completed', 0)}/{total} completed."
+            )
+        self.refresh()
+
+    def _on_batch_error(self, exc: Exception) -> None:
+        try:
+            _ = self.isVisible()
+        except RuntimeError:
+            return
+        self._active_batch_run_id = None
+        self._active_single_task_ids.clear()
+        self._progress_view.on_worker_error(exc)
+        self._notify(f"Batch upload failed: {exc}", True)
+        self.refresh()
+
+    def _launch_real_batch_run(self, tasks: list[dict[str, Any]]) -> None:
+        task_ids = [str(t["id"]) for t in tasks if t.get("id")]
+        if not task_ids:
+            return
+        ch_name = str(tasks[0].get("channel_name") or "selected channel")
+        self._active_single_task_ids = set(task_ids)
+        self._progress_view.start_run(
+            tasks,
+            run_id=None,
+            channel_avatars=self._channel_avatars,
+            pausable=True,
+        )
+        self.set_section("progress")
+        if len(task_ids) == 1:
+            self._notify(
+                f"Starting Playwright YouTube Studio upload for '{tasks[0].get('video_filename', '')}'…"
+            )
+        else:
+            self._notify(
+                f"Starting batch Playwright upload for {len(task_ids)} task(s) on {ch_name}…"
+            )
+        run_id = self._workers.run_quick_upload_batch_async(
+            task_ids,
+            min_delay_sec=0.0 if len(task_ids) == 1 else 5.0,
+            max_delay_sec=0.0 if len(task_ids) == 1 else 10.0,
+            on_task_progress=self._on_batch_progress,
+            on_success=lambda res, tot=len(task_ids): self._on_batch_finished(res, tot),
+            on_error=self._on_batch_error,
+        )
+        self._active_batch_run_id = run_id
+        self._progress_view.set_run_id(run_id)
+
+    def _pause_active_run(self) -> None:
+        if self._active_batch_run_id and hasattr(self._workers, "pause_quick_batch"):
+            if self._workers.pause_quick_batch(self._active_batch_run_id):
+                self._progress_view.set_paused(True)
+
+    def _resume_active_run(self) -> None:
+        if self._active_batch_run_id and hasattr(self._workers, "resume_quick_batch"):
+            if self._workers.resume_quick_batch(self._active_batch_run_id):
+                self._progress_view.set_paused(False)
+
+    def _stop_active_run(self) -> None:
+        stopped = False
+        if self._active_batch_run_id and hasattr(self._workers, "cancel_quick_batch"):
+            stopped = bool(self._workers.cancel_quick_batch(self._active_batch_run_id)) or stopped
+        if hasattr(self._workers, "cancel_playwright_upload"):
+            for tid in list(self._active_single_task_ids):
+                stopped = bool(self._workers.cancel_playwright_upload(tid)) or stopped
+        if stopped:
+            self._progress_view.add_activity_event(tr("Stop requested by user…"), "warning")
+            self._notify("Stopping active upload run…")
+
+    def _inspect_task_in_queue(self, task_id: str) -> None:
+        self.set_section("queue")
+        row_idx = next(
+            (i for i, t in enumerate(self._filtered_tasks) if str(t.get("id") or "") == task_id),
+            -1,
+        )
+        if row_idx >= 0:
+            self._table.selectRow(row_idx)
+            self._table.scrollToItem(self._table.item(row_idx, 0))
+            self._update_inspector()
+            return
+        self._selected_task_id = task_id
+        self._search_edit.blockSignals(True)
+        self._search_edit.clear()
+        self._search_edit.blockSignals(False)
+        all_idx = self._state_filter.findData("all")
+        if all_idx >= 0 and self._state_filter.currentIndex() != all_idx:
+            self._state_filter.setCurrentIndex(all_idx)
+        else:
+            self.refresh()
+
+    def _confirm_task_by_id(self, task_id: str) -> None:
+        if hasattr(self._workers, "confirm_playwright_upload") and self._workers.confirm_playwright_upload(task_id):
+            self._progress_view.add_activity_event(
+                tr("Confirmed final publication settings — continuing to verification."), "info"
+            )
+            self._notify("Confirmed final publication settings — continuing to verification.")
+            return
+        self._core.call_async(
+            "CONFIRM_UPLOAD_PUBLICATION",
+            {"task_id": task_id},
+            on_success=lambda _r: (
+                self._progress_view.add_activity_event(tr("Publication confirmed."), "info"),
+                self._notify("Publication confirmed."),
+                self.refresh(),
+            ),
+            on_error=lambda err: self._notify(f"Confirm failed: {err}", True),
+        )
+
+    def _retry_progress_tasks(self, tasks: list[dict[str, Any]]) -> None:
+        if not tasks:
+            return
+        channel_ids = {str(t.get("channel_id") or "") for t in tasks}
+        if len(channel_ids) > 1:
+            self._notify(
+                "Selected tasks belong to different channels. Please retry tasks from the same channel.",
+                True,
+            )
+            return
+        self._launch_real_batch_run(tasks)
+
+    def _open_screenshots_for_task(self, task_id: str) -> None:
+        def _on_ok(bundle: dict[str, Any]) -> None:
+            arts = list((bundle or {}).get("artifacts") or [])
+            if not arts:
+                self._notify("No diagnostic screenshots recorded for the selected task.", True)
+                return
+            dlg = ScreenshotViewerDialog(arts, parent=self)
+            dlg.exec()
+
+        self._core.call_async(
+            "GET_UPLOAD_STATUS",
+            {"task_id": task_id},
+            on_success=_on_ok,
+            on_error=lambda err: self._notify(f"Failed loading screenshots: {err}", True),
+        )
 
     # ------------------------------------------------------------------
     # Cell Builders & Async Thumbnails
@@ -815,7 +1112,7 @@ class UploadQueuePage(QWidget):
     @staticmethod
     def _wrap_badge(text: str, status_key: str, tooltip: str = "") -> QWidget:
         host = QWidget()
-        host.setStyleSheet("background: transparent;")
+        host.setObjectName("UQCellHost")
         lay = QHBoxLayout(host)
         lay.setContentsMargins(2, 2, 2, 2)
         lay.setAlignment(Qt.AlignmentFlag.AlignCenter)
@@ -828,7 +1125,7 @@ class UploadQueuePage(QWidget):
     @staticmethod
     def _wrap_progress(pct: int, indeterminate: bool, stage: str) -> QWidget:
         host = QWidget()
-        host.setStyleSheet("background: transparent;")
+        host.setObjectName("UQCellHost")
         lay = QHBoxLayout(host)
         lay.setContentsMargins(6, 2, 6, 2)
         lay.setSpacing(6)
@@ -841,7 +1138,8 @@ class UploadQueuePage(QWidget):
         pbar.set_progress(100 if stage == "completed" else (55 if indeterminate else pct), tone)
 
         lbl = QLabel("…" if indeterminate else f"{pct}%")
-        lbl.setStyleSheet("background: transparent; font-size: 11px; font-weight: 600; min-width: 34px;")
+        lbl.setObjectName("UQCellPctLabel")
+        lbl.setFixedWidth(36)
         lbl.setAlignment(Qt.AlignmentFlag.AlignRight | Qt.AlignmentFlag.AlignVCenter)
         lay.addWidget(pbar, 1)
         lay.addWidget(lbl)
@@ -859,7 +1157,7 @@ class UploadQueuePage(QWidget):
         pending_tasks: list[tuple[str, str, str, float | int | None]],
     ) -> QWidget:
         wrap = QWidget()
-        wrap.setStyleSheet("background: transparent;")
+        wrap.setObjectName("UQCellHost")
         lay = QHBoxLayout(wrap)
         lay.setContentsMargins(4, 4, 6, 4)
         lay.setSpacing(7)
@@ -869,7 +1167,6 @@ class UploadQueuePage(QWidget):
         img_lbl.setObjectName("UQThumbLabel")
         img_lbl.setFixedSize(tw, th)
         img_lbl.setAlignment(Qt.AlignmentFlag.AlignCenter)
-        img_lbl.setStyleSheet("background: transparent; border: none;")
 
         tp, vp, dur = self._lookup_task_thumb_and_video(t)
         loaded_pm = QPixmap()
@@ -918,7 +1215,7 @@ class UploadQueuePage(QWidget):
 
     def _make_channel_cell(self, ch_name: str, ch_id: str) -> QWidget:
         wrap = QWidget()
-        wrap.setStyleSheet("background: transparent;")
+        wrap.setObjectName("UQCellHost")
         lay = QHBoxLayout(wrap)
         lay.setContentsMargins(4, 4, 6, 4)
         lay.setSpacing(6)
@@ -926,7 +1223,6 @@ class UploadQueuePage(QWidget):
         av_lbl = QLabel()
         av_lbl.setObjectName("UQChannelAvatarLabel")
         av_lbl.setFixedSize(22, 22)
-        av_lbl.setStyleSheet("background: transparent; border: none;")
         av_lbl.setPixmap(
             render_channel_avatar_pixmap(
                 ch_name or "?",
@@ -1029,7 +1325,10 @@ class UploadQueuePage(QWidget):
             card.set_active(card._filter_key == cur_stage)
 
     def refresh(self) -> None:
-        snap = self._workers.get_browser_resource_snapshot()
+        if hasattr(self._workers, "get_fast_resource_counts"):
+            snap = self._workers.get_fast_resource_counts()
+        else:
+            snap = self._workers.get_browser_resource_snapshot()
         self.resource_lbl.setText(
             tr(
                 f"Active Uploads {snap['active_uploads']}/{snap['max_concurrent_uploads']} · "
@@ -1060,6 +1359,8 @@ class UploadQueuePage(QWidget):
             ap = str(p.get("avatar_cache_path") or "").strip()
             if cid and ap:
                 avatars[cid] = ap
+        if avatars == self._channel_avatars:
+            return
         self._channel_avatars = avatars
         if self._tasks:
             self._apply_filter_and_render(preserve_selection=True)
@@ -1077,7 +1378,7 @@ class UploadQueuePage(QWidget):
         self._state_filter.blockSignals(False)
         self.refresh()
 
-    def _apply_filter_and_render(self, *, preserve_selection: bool = False) -> None:
+    def _apply_filter_and_render(self, *, preserve_selection: bool = False, force_rebuild: bool = False) -> None:
         cur = self._raw_selected_task() if preserve_selection else None
         target_id = str(cur["id"]) if cur else self._selected_task_id
 
@@ -1132,92 +1433,148 @@ class UploadQueuePage(QWidget):
         self._filtered_tasks = filtered
         self._table_count_badge.setText(str(len(filtered)))
 
+        render_fp = (
+            bool(is_light_theme()),
+            get_language(),
+            str(stage_val),
+            query,
+            tuple(
+                (
+                    str(t.get("id") or ""),
+                    str(t.get("title") or ""),
+                    str(t.get("video_filename") or ""),
+                    str(t.get("channel_id") or ""),
+                    str(t.get("channel_name") or ""),
+                    self._channel_avatars.get(str(t.get("channel_id") or ""), ""),
+                    str(t.get("thumbnail_file_path") or t.get("thumbnail_path") or ""),
+                    str(t.get("visibility") or ""),
+                    str(t.get("upload_stage") or t.get("state") or ""),
+                    int(t.get("progress_percent") or 0),
+                    bool(t.get("progress_indeterminate")),
+                    str(t.get("verification_status") or ""),
+                    str(t.get("youtube_video_id") or ""),
+                    int(t.get("retry_count") or 0),
+                    int(t.get("max_retries") or 3),
+                    str(t.get("scheduled_publish_utc") or t.get("scheduled_at") or ""),
+                    bool(t.get("auto_upload_enabled")),
+                    str(t.get("auto_upload_at_utc") or ""),
+                    str(t.get("auto_upload_misfired_at_utc") or ""),
+                    str(t.get("error_message") or ""),
+                )
+                for t in filtered
+            ),
+        )
+        if not force_rebuild and render_fp == getattr(self, "_last_table_render_fp", None):
+            self._update_inspector()
+            return
+        self._last_table_render_fp = render_fp
+
         self._uq_thumb_gen += 1
         self._uq_thumb_labels_by_key.clear()
         pending_thumbs: list[tuple[str, str, str, float | int | None]] = []
 
+        self._table.setUpdatesEnabled(False)
         self._table.blockSignals(True)
-        self._table.setRowCount(0)
-        self._table.setRowCount(len(filtered))
-        restore_row = 0 if filtered else -1
+        try:
+            self._table.setRowCount(0)
+            self._table.setRowCount(len(filtered))
+            restore_row = 0 if filtered else -1
 
-        for r, t in enumerate(filtered):
-            tid = str(t.get("id") or "")
-            if target_id and tid == target_id:
-                restore_row = r
-            is_sim = bool(t.get("is_simulated", False))
-            self._table.setCellWidget(
-                r,
-                0,
-                self._wrap_badge(
-                    "SIM" if is_sim else "REAL",
-                    "simulated" if is_sim else "real",
-                    tooltip="Simulated" if is_sim else "Real YouTube Upload",
-                ),
-            )
+            for r, t in enumerate(filtered):
+                tid = str(t.get("id") or "")
+                if target_id and tid == target_id:
+                    restore_row = r
 
-            # Col 1: Keep QTableWidgetItem for visualItemRect click contracts + mount cellWidget
-            vid_it = QTableWidgetItem("")
-            vid_it.setData(Qt.ItemDataRole.UserRole, tid)
-            vid_it.setToolTip(str(t.get("title") or t.get("video_filename") or ""))
-            self._table.setItem(r, 1, vid_it)
-            self._table.setCellWidget(r, 1, self._make_video_cell(t, pending_thumbs))
+                # Col 0: Keep QTableWidgetItem for visualItemRect click contracts + mount cellWidget
+                vid_it = QTableWidgetItem("")
+                vid_it.setData(Qt.ItemDataRole.UserRole, tid)
+                vid_it.setToolTip(str(t.get("title") or t.get("video_filename") or ""))
+                self._table.setItem(r, 0, vid_it)
+                self._table.setCellWidget(r, 0, self._make_video_cell(t, pending_thumbs))
 
-            ch_id = str(t.get("channel_id") or "")
-            ch_name = str(t.get("channel_name") or "")
-            ch_it = QTableWidgetItem("")
-            ch_it.setData(Qt.ItemDataRole.UserRole, ch_name)
-            self._table.setItem(r, 2, ch_it)
-            self._table.setCellWidget(r, 2, self._make_channel_cell(ch_name, ch_id))
+                ch_id = str(t.get("channel_id") or "")
+                ch_name = str(t.get("channel_name") or "")
+                ch_it = QTableWidgetItem("")
+                ch_it.setData(Qt.ItemDataRole.UserRole, ch_name)
+                self._table.setItem(r, 1, ch_it)
+                self._table.setCellWidget(r, 1, self._make_channel_cell(ch_name, ch_id))
 
-            vis_txt = str(t.get("visibility", "private")).capitalize()
-            vis_it = QTableWidgetItem(tr(vis_txt))
-            vis_it.setForeground(QColor("#CBD5E1" if not is_light_theme() else "#334155"))
-            self._table.setItem(r, 3, vis_it)
+                vis_txt = str(t.get("visibility", "private")).capitalize()
+                vis_it = QTableWidgetItem(tr(vis_txt))
+                vis_it.setForeground(QColor("#CBD5E1" if not is_light_theme() else "#334155"))
+                self._table.setItem(r, 2, vis_it)
 
-            stage = str(t.get("upload_stage") or t.get("state") or "queued")
-            self._table.setCellWidget(
-                r,
-                4,
-                self._wrap_badge(_short_stage_label(stage), stage, tooltip=stage.replace("_", " ").title()),
-            )
+                stage = str(t.get("upload_stage") or t.get("state") or "queued")
+                self._table.setCellWidget(
+                    r,
+                    3,
+                    self._wrap_badge(_short_stage_label(stage), stage, tooltip=stage.replace("_", " ").title()),
+                )
 
-            is_indet = bool(
-                t.get("progress_indeterminate") and stage in ("uploading", "processing", "verifying")
-            )
-            pct = int(t.get("progress_percent") or 0)
-            self._table.setCellWidget(r, 5, self._wrap_progress(pct, is_indet, stage))
+                is_indet = bool(
+                    t.get("progress_indeterminate") and stage in ("uploading", "processing", "verifying")
+                )
+                pct = int(t.get("progress_percent") or 0)
+                self._table.setCellWidget(r, 4, self._wrap_progress(pct, is_indet, stage))
 
-            ver = str(t.get("verification_status") or "not_verified")
-            ver_label, ver_key = _short_verification_label(ver)
-            self._table.setCellWidget(
-                r,
-                6,
-                self._wrap_badge(ver_label, ver_key, tooltip=ver.replace("_", " ").title()),
-            )
+                ver = str(t.get("verification_status") or "not_verified")
+                ver_label, ver_key = _short_verification_label(ver)
+                self._table.setCellWidget(
+                    r,
+                    5,
+                    self._wrap_badge(ver_label, ver_key, tooltip=ver.replace("_", " ").title()),
+                )
 
-            # Col 7: Plain QTableWidgetItem YouTube ID (test_phase4_ui_qt.py contract)
-            yt_it = QTableWidgetItem(str(t.get("youtube_video_id") or "—"))
-            yt_it.setToolTip(str(t.get("youtube_video_id") or ""))
-            self._table.setItem(r, 7, yt_it)
+                # Col 6: Plain QTableWidgetItem YouTube ID
+                yt_it = QTableWidgetItem(str(t.get("youtube_video_id") or "—"))
+                yt_it.setToolTip(str(t.get("youtube_video_id") or ""))
+                self._table.setItem(r, 6, yt_it)
 
-            ret_it = QTableWidgetItem(f"{t.get('retry_count', 0)}/{t.get('max_retries', 3)}")
-            ret_it.setTextAlignment(Qt.AlignmentFlag.AlignCenter)
-            self._table.setItem(r, 8, ret_it)
+                ret_it = QTableWidgetItem(f"{t.get('retry_count', 0)}/{t.get('max_retries', 3)}")
+                ret_it.setTextAlignment(Qt.AlignmentFlag.AlignCenter)
+                self._table.setItem(r, 7, ret_it)
 
-            detail = str(t.get("error_message") or _format_task_schedule(t) or "")
-            det_it = QTableWidgetItem(detail)
-            det_it.setToolTip(detail)
-            if t.get("error_message"):
-                det_it.setForeground(QColor("#F16D75" if not is_light_theme() else "#DC2626"))
-            self._table.setItem(r, 9, det_it)
+                sched_txt = _format_task_schedule(t) or ""
+                auto_enabled = bool(t.get("auto_upload_enabled"))
+                auto_raw = str(t.get("auto_upload_at_utc") or "").strip()
+                auto_misfired = bool(t.get("auto_upload_misfired_at_utc"))
+                auto_short = self._format_auto_upload_short(auto_raw) if (auto_enabled and auto_raw) else ""
+
+                if t.get("error_message") and not auto_misfired:
+                    detail = str(t.get("error_message"))
+                    det_it = QTableWidgetItem(detail)
+                    det_it.setToolTip(detail)
+                    det_it.setForeground(QColor("#F16D75" if not is_light_theme() else "#DC2626"))
+                elif auto_misfired:
+                    detail = tr("Missed Auto-Upload")
+                    det_it = QTableWidgetItem(detail)
+                    tip_parts = [str(t.get("error_message") or detail)]
+                    if sched_txt:
+                        tip_parts.append(f"YouTube Publish: {sched_txt}")
+                    det_it.setToolTip("\n".join(tip_parts))
+                    det_it.setForeground(QColor("#D97706" if is_light_theme() else "#F0AD55"))
+                elif auto_short:
+                    detail = tr(f"⏱ Auto: {auto_short}")
+                    det_it = QTableWidgetItem(detail)
+                    tip_parts = [f"Auto-Upload Start: {auto_short}"]
+                    if sched_txt:
+                        tip_parts.append(f"YouTube Publish: {sched_txt}")
+                    det_it.setToolTip("\n".join(tip_parts))
+                    det_it.setForeground(QColor("#4F46E5" if is_light_theme() else "#A5AAFF"))
+                else:
+                    detail = sched_txt
+                    det_it = QTableWidgetItem(detail)
+                    det_it.setToolTip(detail)
+                self._table.setItem(r, 8, det_it)
+
+            if restore_row >= 0:
+                self._table.selectRow(restore_row)
+        finally:
+            self._table.blockSignals(False)
+            self._table.setUpdatesEnabled(True)
 
         if pending_thumbs:
             self._schedule_async_thumbs(pending_thumbs)
-
-        if restore_row >= 0:
-            self._table.selectRow(restore_row)
-        self._table.blockSignals(False)
         self._update_inspector()
 
     def _raw_selected_task(self) -> dict[str, Any] | None:
@@ -1233,12 +1590,136 @@ class UploadQueuePage(QWidget):
         ver = str(task.get("verification_status") or "").strip().lower()
         return stage == "completed" or state == "completed" or ver == "verified"
 
+    @staticmethod
+    def _format_auto_upload_short(raw_utc: str) -> str:
+        try:
+            dt = datetime.fromisoformat(str(raw_utc).replace("Z", "+00:00"))
+            if dt.tzinfo is None:
+                dt = dt.replace(tzinfo=timezone.utc)
+            return dt.astimezone().strftime("%b %d %H:%M")
+        except Exception:
+            return str(raw_utc)[:16].replace("T", " ")
+
+    @staticmethod
+    def _format_auto_upload_inspector(task: dict[str, Any]) -> str:
+        if task.get("auto_upload_misfired_at_utc"):
+            return tr("Missed Auto-Upload")
+        if not task.get("auto_upload_enabled"):
+            return tr("Not scheduled")
+        raw = str(task.get("auto_upload_at_utc") or "").strip()
+        if not raw:
+            return tr("Not scheduled")
+        try:
+            dt = datetime.fromisoformat(raw.replace("Z", "+00:00"))
+            if dt.tzinfo is None:
+                dt = dt.replace(tzinfo=timezone.utc)
+            local_txt = dt.astimezone().strftime("%Y-%m-%d %H:%M")
+            mins = int((dt - datetime.now(timezone.utc)).total_seconds() // 60)
+            if mins <= 0:
+                return tr(f"{local_txt} · due now")
+            hrs, rem = divmod(mins, 60)
+            days, hrs = divmod(hrs, 24)
+            cd = f"{days}d {hrs}h" if days > 0 else (f"{hrs}h {rem}m" if hrs > 0 else f"{rem}m")
+            return tr(f"{local_txt} · in {cd}")
+        except Exception:
+            return raw[:16].replace("T", " ")
+
+    def _refresh_auto_countdown_only(self) -> None:
+        if not self.isVisible():
+            return
+        t = self._raw_selected_task()
+        if t is not None:
+            self._kv_auto_upload.setText(self._format_auto_upload_inspector(t))
+
+    def _on_table_context_menu(self, pos) -> None:
+        item = self._table.itemAt(pos)
+        row = item.row() if item is not None else self._table.rowAt(pos.y())
+        if row < 0 or row >= len(self._filtered_tasks):
+            return
+        sm = self._table.selectionModel()
+        sel_rows = {idx.row() for idx in sm.selectedRows()} if sm is not None else set()
+        if row not in sel_rows:
+            self._table.selectRow(row)
+        tasks = self._selected_tasks()
+        if not tasks:
+            return
+        can_auto = not any(self._is_task_already_uploaded(t) for t in tasks)
+        has_any_auto = any(bool(t.get("auto_upload_enabled")) for t in tasks)
+        fg = "#475569" if is_light_theme() else "#CBD5E1"
+        danger = "#DC2626" if is_light_theme() else "#F16D75"
+        menu = QMenu(self)
+        act_auto = menu.addAction(make_icon("clock", fg, 13), tr("Set Auto-Upload Time…"))
+        act_auto.setEnabled(can_auto)
+        act_clear_auto = None
+        if has_any_auto:
+            act_clear_auto = menu.addAction(tr("Clear Auto-Upload Time"))
+        menu.addSeparator()
+        act_start = menu.addAction(make_icon("play", fg, 13), tr("Start Playwright Upload"))
+        act_start.setEnabled(can_auto)
+        menu.addSeparator()
+        act_remove = menu.addAction(make_icon("trash", danger, 13), tr("Remove Selected"))
+        chosen = menu.exec(self._table.viewport().mapToGlobal(pos))
+        if chosen is None:
+            return
+        if chosen == act_auto:
+            self._open_auto_upload_dialog_for_selected()
+        elif act_clear_auto is not None and chosen == act_clear_auto:
+            self._clear_auto_upload_for_selected()
+        elif chosen == act_start:
+            self._upload_selected_tasks()
+        elif chosen == act_remove:
+            self._remove_selected()
+
+    def _open_auto_upload_dialog_for_selected(self) -> None:
+        tasks = self._selected_tasks()
+        if not tasks:
+            self._notify(tr("Please select one or more upload tasks first."), True)
+            return
+        if any(self._is_task_already_uploaded(t) for t in tasks):
+            self._notify(tr("Completed uploads cannot be scheduled for Auto-Upload."), True)
+            return
+        dlg = AutoUploadScheduleDialog(tasks, parent=self)
+        if dlg.exec() != AutoUploadScheduleDialog.DialogCode.Accepted:
+            return
+        payload = dlg.payload()
+        is_clear = not bool(payload.get("enabled"))
+        self._core.call_async(
+            "UPDATE_TASKS_AUTO_UPLOAD_SCHEDULE",
+            payload,
+            on_success=lambda res: (
+                self._notify(
+                    tr("Cleared Auto-Upload Start Time.")
+                    if is_clear
+                    else tr(f"Saved Auto-Upload Start Time for {len((res or {}).get('tasks') or [])} task(s).")
+                ),
+                self.refresh(),
+            ),
+            on_error=lambda err: self._notify(f"Auto-Upload update failed: {err}", True),
+        )
+
+    def _clear_auto_upload_for_selected(self) -> None:
+        tasks = self._selected_tasks()
+        task_ids = [str(t["id"]) for t in tasks if t.get("id")]
+        if not task_ids:
+            return
+        self._core.call_async(
+            "UPDATE_TASKS_AUTO_UPLOAD_SCHEDULE",
+            {"task_ids": task_ids, "enabled": False},
+            on_success=lambda _r: (
+                self._notify(tr("Cleared Auto-Upload Start Time.")),
+                self.refresh(),
+            ),
+            on_error=lambda err: self._notify(f"Clear Auto-Upload failed: {err}", True),
+        )
+
     def _update_inspector(self) -> None:
         selected_tasks = self._selected_tasks()
         has_any_sel = len(selected_tasks) > 0
         has_already_uploaded = any(self._is_task_already_uploaded(st) for st in selected_tasks)
         self._hdr_remove_selected_btn.setEnabled(has_any_sel)
         self._hdr_upload_selected_btn.setEnabled(has_any_sel and not has_already_uploaded)
+        if hasattr(self, "_auto_upload_btn"):
+            self._auto_upload_btn.setEnabled(has_any_sel and not has_already_uploaded)
 
         t = self._raw_selected_task()
         self._current_artifacts = []
@@ -1248,11 +1729,9 @@ class UploadQueuePage(QWidget):
         if t is None:
             self._selected_task_id = None
             self._set_actions_enabled(False)
-            self._run_sim_btn.setVisible(False)
             self._insp_thumb.setPixmap(make_video_thumb_placeholder_pixmap(96, 54))
             self._insp_title_lbl.setText(tr("Select an upload task"))
             self._insp_channel_row.setVisible(False)
-            self._insp_mode_badge.set_state("No Selection", "inherited")
             self._insp_stage_badge.setVisible(False)
             self._insp_ver_badge.setVisible(False)
             self._insp_pct_lbl.setText("0%")
@@ -1262,6 +1741,9 @@ class UploadQueuePage(QWidget):
             self._kv_yt_id.setText("—")
             self._copy_yt_id_btn.setVisible(False)
             self._kv_sched.setText("—")
+            self._kv_auto_upload.setText("—")
+            self._insp_auto_set_btn.setEnabled(False)
+            self._insp_auto_clear_btn.setVisible(False)
             self._insp_error_box.setVisible(False)
             self._insp_meta_lbl.setVisible(True)
             self._insp_meta_lbl.setText(
@@ -1304,12 +1786,6 @@ class UploadQueuePage(QWidget):
         self._insp_ch_name.setText(ch_name)
         self._insp_channel_row.setVisible(True)
 
-        is_sim = bool(t.get("is_simulated", False))
-        self._run_sim_btn.setVisible(is_sim)
-        self._insp_mode_badge.set_state(
-            "SIMULATED" if is_sim else "REAL", "warning" if is_sim else "ready"
-        )
-
         stage = str(t.get("upload_stage") or t.get("state") or "queued")
         st_tone = (
             "ready"
@@ -1349,6 +1825,11 @@ class UploadQueuePage(QWidget):
         self._kv_yt_id.setText(yt_id)
         self._copy_yt_id_btn.setVisible(bool(yt_id and yt_id != "—"))
         self._kv_sched.setText(sched)
+        self._kv_auto_upload.setText(self._format_auto_upload_inspector(t))
+        self._insp_auto_set_btn.setEnabled(not self._is_task_already_uploaded(t))
+        self._insp_auto_clear_btn.setVisible(
+            bool(t.get("auto_upload_enabled") or t.get("auto_upload_misfired_at_utc"))
+        )
         self._insp_meta_lbl.setVisible(False)
 
         if err:
@@ -1389,37 +1870,15 @@ class UploadQueuePage(QWidget):
     # ------------------------------------------------------------------
     # Actions (Execution, Recovery & Danger Zone)
     # ------------------------------------------------------------------
-    def _dispatch_due_scheduled(self) -> None:
-        self._core.call_async(
-            "DISPATCH_DUE_SCHEDULED_PUBLICATIONS",
-            {"limit": 20},
-            on_success=lambda res: (
-                self._notify(
-                    f"Dispatched {len(res.get('dispatched') or [])} due scheduled publication(s) to Upload Queue "
-                    f"({len(res.get('blocked') or [])} blocked)."
-                ),
-                self.refresh(),
-            ),
-            on_error=lambda err: self._notify(f"Dispatch failed: {err}", True),
-        )
-
     def _start_selected_real(self) -> None:
         task = self._selected_task()
         if not task:
-            return
-        if task.get("is_simulated"):
-            self._run_selected(MockUploadMode.SUCCESS)
             return
         stage = str(task.get("upload_stage") or "queued")
         if stage not in ("queued", "failed", "requires_attention"):
             self._notify(f"Task in stage '{stage}' cannot be started directly.", True)
             return
-        self._notify(f"Starting Playwright YouTube Studio upload for '{task['video_filename']}'…")
-        self._workers.run_playwright_upload_async(
-            task["id"],
-            on_success=lambda out: (self._notify(out.summary, out.final_stage != "completed"), self.refresh()),
-            on_error=lambda err: (self._notify(f"Upload failed: {err}", True), self.refresh()),
-        )
+        self._launch_real_batch_run([task])
 
     def _confirm_selected(self) -> None:
         task = self._selected_task()
@@ -1553,27 +2012,6 @@ class UploadQueuePage(QWidget):
             on_error=lambda err: self._notify(f"Resolution failed: {err}", True),
         )
 
-    def _run_selected(self, mode: MockUploadMode) -> None:
-        task = self._selected_task()
-        if not task:
-            return
-        if task.get("state") not in ("pending", "ready", "paused"):
-            self._notify(
-                f"Task in state '{task.get('state')}' cannot start directly.",
-                True,
-            )
-            return
-        ch = self._channels_by_id.get(task["channel_id"], {})
-        profile_dir = str(ch.get("profile_dir") or "")
-        self._notify(f"[SIMULATED] Running MockUploadAdapter for '{task['video_filename']}'…")
-        self._workers.run_simulated_upload_async(
-            task,
-            profile_dir,
-            mode=mode,
-            on_success=lambda res: (self._notify(res.summary), self.refresh()),
-            on_error=lambda err: (self._notify(f"Mock run failed: {err}", True), self.refresh()),
-        )
-
     def _cancel_selected(self) -> None:
         task = self._selected_task()
         if not task:
@@ -1600,31 +2038,8 @@ class UploadQueuePage(QWidget):
             )
             return
 
-        sim_flags = {bool(t.get("is_simulated")) for t in tasks}
-        if len(sim_flags) > 1:
-            self._notify("Cannot batch upload real and simulated tasks together.", True)
-            return
-
         if len(tasks) == 1:
             self._start_selected_real()
-            return
-
-        if all(bool(t.get("is_simulated")) for t in tasks):
-            eligible_sim = [t for t in tasks if t.get("state") in ("pending", "ready", "paused")]
-            if len(eligible_sim) != len(tasks):
-                self._notify("Some selected simulated tasks are not in a startable state.", True)
-                return
-            for t in eligible_sim:
-                ch = self._channels_by_id.get(t["channel_id"], {})
-                profile_dir = str(ch.get("profile_dir") or "")
-                self._workers.run_simulated_upload_async(
-                    t,
-                    profile_dir,
-                    mode=MockUploadMode.SUCCESS,
-                    on_success=lambda _res: self.refresh(),
-                    on_error=lambda err: (self._notify(f"Mock run failed: {err}", True), self.refresh()),
-                )
-            self._notify(f"[SIMULATED] Started batch mock upload for {len(eligible_sim)} task(s).")
             return
 
         startable_stages = ("queued", "failed", "requires_attention")
@@ -1638,20 +2053,7 @@ class UploadQueuePage(QWidget):
             )
             return
 
-        task_ids = [str(t["id"]) for t in tasks]
-        ch_name = str(tasks[0].get("channel_name") or "selected channel")
-        self._notify(f"Starting batch Playwright upload for {len(task_ids)} task(s) on {ch_name}…")
-        self._workers.run_quick_upload_batch_async(
-            task_ids,
-            on_task_progress=lambda _p: self.refresh(),
-            on_success=lambda res: (
-                self._notify(
-                    f"Batch upload finished: {res.get('completed', 0)}/{len(task_ids)} completed."
-                ),
-                self.refresh(),
-            ),
-            on_error=lambda err: (self._notify(f"Batch upload failed: {err}", True), self.refresh()),
-        )
+        self._launch_real_batch_run(tasks)
 
     def _remove_selected(self) -> None:
         tasks = self._selected_tasks()

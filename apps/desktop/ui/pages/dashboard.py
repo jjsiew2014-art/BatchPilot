@@ -390,20 +390,26 @@ class DashboardPage(QWidget):
 
     def _on_channel_overview_meta(self, res: dict[str, Any]) -> None:
         rows = res.get("channels") or res.get("items") or []
-        self._overview_by_id = {
+        new_ov = {
             str(r.get("channel_id") or r.get("id") or ""): r
             for r in rows
             if (r.get("channel_id") or r.get("id"))
         }
+        if new_ov == self._overview_by_id:
+            return
+        self._overview_by_id = new_ov
         if self._channels:
             self._render_channel_cards()
 
     def _on_profiles_v4(self, res: dict[str, Any]) -> None:
-        self._profiles_v4 = {
+        new_pv = {
             str(p.get("channel_id") or ""): p
             for p in (res.get("profiles") or [])
             if p.get("channel_id")
         }
+        if new_pv == self._profiles_v4:
+            return
+        self._profiles_v4 = new_pv
         if self._channels:
             self._render_channel_cards()
 

@@ -7,6 +7,7 @@ and halt safely to REQUIRES_ATTENTION rather than clicking blindly.
 
 from __future__ import annotations
 
+import time
 from dataclasses import dataclass
 from typing import Any
 
@@ -55,6 +56,14 @@ async def resolve_first_locator(
             pass
         return None
 
+    # Invoke debounced anti-minimize guard hook if attached by BrowserManager (avoids circular import)
+    ensure_active = getattr(page, "_ytbs_ensure_active", None)
+    if callable(ensure_active):
+        try:
+            await ensure_active(force=False)
+        except Exception:
+            pass
+
     # Pass 1: fast non-blocking check so a visible element at index >= 1 isn't stalled by hidden index 0
     for spec in specs:
         picked = await _pick_ready(_build_locator(page, spec))
@@ -70,17 +79,29 @@ async def resolve_first_locator(
     if css_parts:
         try:
             combined = page.locator(", ".join(css_parts)).first
-            await combined.wait_for(state=state, timeout=min(timeout_ms, 2500))
+            await combined.wait_for(state=state, timeout=min(timeout_ms, 3500))
         except Exception:
             pass
+        # Short-circuit immediately after Pass 2 wait so a mounted candidate returns without entering Pass 3
+        for spec in specs:
+            picked = await _pick_ready(_build_locator(page, spec))
+            if picked is not None:
+                return picked
 
-    per_try = max(450, timeout_ms // max(1, len(specs)))
-    for spec in specs:
+    # Pass 3: wall-clock-budgeted scan with >=800ms per candidate (avoiding 450ms starvation on long catalogs)
+    deadline = time.monotonic() + max(timeout_ms, 1000) / 1000.0
+    total_specs = len(specs)
+    for idx, spec in enumerate(specs):
         tried.append(f"{spec.kind}:{spec.value}" + (f"[{spec.name}]" if spec.name else ""))
         loc = _build_locator(page, spec)
         picked = await _pick_ready(loc)
         if picked is not None:
             return picked
+        remaining_ms = int((deadline - time.monotonic()) * 1000)
+        if remaining_ms <= 0:
+            continue
+        remaining_specs = max(1, total_specs - idx)
+        per_try = min(remaining_ms, max(800, remaining_ms // remaining_specs))
         try:
             first = loc.first
             await first.wait_for(state=state, timeout=per_try)

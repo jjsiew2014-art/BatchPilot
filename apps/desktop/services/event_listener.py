@@ -80,6 +80,7 @@ class EventListener(QObject):
             "TASK_UPDATED",
             "TASK_COMPLETED",
             "TASK_FAILED",
+            "TASK_DELETED",
         ):
             self.task_changed.emit(name, payload)
         elif name in (
@@ -101,10 +102,11 @@ class EventListener(QObject):
             "AUTHENTICATION_REQUIRED",
             "UPLOAD_RECOVERY_STARTED",
             "UPLOAD_RECOVERY_COMPLETED",
+            "AUTO_UPLOAD_MISFIRED",
         ):
             self.upload_v4_changed.emit(name, payload)
             self.task_changed.emit(name, payload)
-            if name in ("UPLOAD_RECOVERY_STARTED", "UPLOAD_RECOVERY_COMPLETED", "UPLOAD_REQUIRES_ATTENTION", "UPLOAD_FAILED"):
+            if name in ("UPLOAD_RECOVERY_STARTED", "UPLOAD_RECOVERY_COMPLETED", "UPLOAD_REQUIRES_ATTENTION", "UPLOAD_FAILED", "AUTO_UPLOAD_MISFIRED"):
                 self.recovery_changed.emit(name, payload)
         elif name in ("WATCH_FOLDER_UPDATED", "WATCH_EVENT_RECORDED", "WATCH_FILE_IMPORTED"):
             self.watch_folder_changed.emit(name, payload)

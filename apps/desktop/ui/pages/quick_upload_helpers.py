@@ -102,6 +102,9 @@ class QuickBatchConfig:
     timezone: str = "UTC"
     set_as_premiere: bool = False
     altered_content: str = "unset"  # "unset" | "no" | "yes"
+    auto_upload_enabled: bool = False
+    auto_upload_at_utc: str | None = None
+    auto_upload_timezone: str = ""
     cooldown_min_sec: int = 5
     cooldown_max_sec: int = 10
 
@@ -567,6 +570,45 @@ def validate_quick_batch(
             for w in schedule_preview.get("warnings") or []:
                 warnings.append(f"Schedule: {w}")
 
+    if cfg.auto_upload_enabled:
+        from datetime import datetime, timedelta, timezone
+
+        raw_auto = str(cfg.auto_upload_at_utc or "").strip()
+        auto_dt = None
+        if not raw_auto:
+            blocking.append("Auto-Upload Start Time is enabled but no date/time is set.")
+        else:
+            try:
+                auto_dt = datetime.fromisoformat(raw_auto.replace("Z", "+00:00"))
+                if auto_dt.tzinfo is None:
+                    auto_dt = auto_dt.replace(tzinfo=timezone.utc)
+                auto_dt = auto_dt.astimezone(timezone.utc)
+                if auto_dt < datetime.now(timezone.utc) + timedelta(minutes=1):
+                    blocking.append(
+                        "Auto-Upload Start Time must be at least 1 minute in the future."
+                    )
+            except Exception:
+                blocking.append("Auto-Upload Start Time is invalid.")
+        if auto_dt is not None and cfg.visibility == "scheduled" and schedule_preview:
+            earliest_pub = None
+            for srow in schedule_preview.get("rows") or []:
+                pub_raw = str(srow.get("utc_rfc3339") or "").strip()
+                if not pub_raw:
+                    continue
+                try:
+                    pdt = datetime.fromisoformat(pub_raw.replace("Z", "+00:00"))
+                    if pdt.tzinfo is None:
+                        pdt = pdt.replace(tzinfo=timezone.utc)
+                    pdt = pdt.astimezone(timezone.utc)
+                    if earliest_pub is None or pdt < earliest_pub:
+                        earliest_pub = pdt
+                except Exception:
+                    continue
+            if earliest_pub is not None and auto_dt > earliest_pub - timedelta(minutes=15):
+                blocking.append(
+                    "Auto-Upload Start Time must be at least 15 minutes before the earliest YouTube Publish Time."
+                )
+
     _, safety_warnings = analyze_batch_safety_warnings(selected, cfg, schedule_preview)
     warnings.extend(safety_warnings)
 
@@ -583,3 +625,275 @@ def validate_quick_batch(
     blocking = _dedup(blocking)
     warnings = _dedup(warnings)
     return (len(blocking) == 0, blocking, warnings)
+
+
+# --- Batch Presets & Reuse Details Helpers ---
+
+PRESET_CATEGORIES: list[str] = [
+    "General",
+    "Music",
+    "Shorts",
+    "Tutorial",
+    "Vlog",
+    "Commentary",
+    "Gaming",
+    "Podcast",
+]
+
+REUSE_SECTION_KEYS: tuple[str, ...] = (
+    "channel",
+    "title_rules",
+    "description",
+    "playlists",
+    "tags",
+    "audience_subtitles_ai",
+    "visibility_schedule",
+    "auto_upload_cooldown",
+    "folder_items",
+)
+
+
+def parse_json_list_field(raw: Any) -> list[str]:
+    """Parse a JSON list string or Python list into stripped non-empty strings."""
+    import json
+
+    if isinstance(raw, list):
+        return [str(x).strip() for x in raw if str(x).strip()]
+    txt = str(raw or "").strip()
+    if not txt:
+        return []
+    try:
+        parsed = json.loads(txt)
+        if isinstance(parsed, list):
+            return [str(x).strip() for x in parsed if str(x).strip()]
+    except Exception:
+        pass
+    return []
+
+
+def resolve_relative_schedule_dates(
+    cfg_data: dict[str, Any],
+    today: Any,
+) -> tuple[Any, Any]:
+    """Resolve (start_date, end_date) as datetime.date using relative preset strategy or clamped fixed dates."""
+    from datetime import date, timedelta
+
+    base_today: date = today if isinstance(today, date) else date.today()
+    strategy = str(cfg_data.get("schedule_date_strategy") or "").strip().lower()
+    span_raw = cfg_data.get("schedule_span_days")
+    try:
+        span_days = max(0, int(span_raw)) if span_raw is not None else None
+    except Exception:
+        span_days = None
+
+    def _parse_iso_date(val: Any) -> date | None:
+        s = str(val or "").strip()
+        if not s:
+            return None
+        try:
+            return date.fromisoformat(s[:10])
+        except Exception:
+            return None
+
+    orig_sd = _parse_iso_date(cfg_data.get("start_date"))
+    orig_ed = _parse_iso_date(cfg_data.get("end_date"))
+    if span_days is None:
+        if orig_sd is not None and orig_ed is not None and orig_ed >= orig_sd:
+            span_days = (orig_ed - orig_sd).days
+        else:
+            span_days = 2
+
+    if strategy == "relative_today":
+        sd = base_today
+        ed = sd + timedelta(days=span_days)
+        return (sd, ed)
+    if strategy == "relative_tomorrow":
+        sd = base_today + timedelta(days=1)
+        ed = sd + timedelta(days=span_days)
+        return (sd, ed)
+    if strategy == "relative_offset":
+        try:
+            offset_days = max(0, int(cfg_data.get("schedule_start_offset_days") or 0))
+        except Exception:
+            offset_days = 1
+        sd = base_today + timedelta(days=offset_days)
+        ed = sd + timedelta(days=span_days)
+        return (sd, ed)
+
+    # Legacy fixed dates (clamp cleanly to >= today so stale drafts stay usable)
+    sd = orig_sd if orig_sd is not None else base_today
+    if sd < base_today:
+        sd = base_today
+    ed = orig_ed if orig_ed is not None else (sd + timedelta(days=span_days))
+    if ed < sd:
+        ed = sd
+    return (sd, ed)
+
+
+def resolve_preset_auto_upload_local(
+    cfg_data: dict[str, Any],
+    now_local: Any,
+) -> tuple[bool, Any | None]:
+    """Resolve (enabled, local_datetime) for Auto-Upload Start Time from a preset/draft config dict."""
+    from datetime import datetime, time as dtime, timedelta, timezone
+
+    cur_local: datetime = now_local if isinstance(now_local, datetime) else datetime.now().astimezone()
+    if cur_local.tzinfo is None:
+        cur_local = cur_local.astimezone()
+
+    preset_spec = cfg_data.get("auto_upload_preset")
+    if isinstance(preset_spec, dict):
+        mode = str(preset_spec.get("mode") or "off").strip().lower()
+        t_str = str(preset_spec.get("local_time") or "").strip()
+
+        def _parse_hhmm(s: str) -> dtime | None:
+            if not s or ":" not in s:
+                return None
+            try:
+                hh, mm = s.split(":", 1)
+                return dtime(hour=max(0, min(23, int(hh))), minute=max(0, min(59, int(mm))))
+            except Exception:
+                return None
+
+        if mode == "off":
+            return (False, None)
+        if mode == "daily_time":
+            tm = _parse_hhmm(t_str)
+            if tm is None:
+                return (False, None)
+            cand = datetime.combine(cur_local.date(), tm, tzinfo=cur_local.tzinfo)
+            if cand < cur_local + timedelta(minutes=2):
+                cand = cand + timedelta(days=1)
+            return (True, cand)
+        if mode == "next_day_time":
+            tm = _parse_hhmm(t_str)
+            if tm is None:
+                return (False, None)
+            cand = datetime.combine(cur_local.date() + timedelta(days=1), tm, tzinfo=cur_local.tzinfo)
+            return (True, cand)
+
+    if not bool(cfg_data.get("auto_upload_enabled", False)):
+        return (False, None)
+
+    raw_utc = str(cfg_data.get("auto_upload_at_utc") or "").strip()
+    if not raw_utc:
+        return (False, None)
+    try:
+        dt = datetime.fromisoformat(raw_utc.replace("Z", "+00:00"))
+        if dt.tzinfo is None:
+            dt = dt.replace(tzinfo=timezone.utc)
+        local_dt = dt.astimezone(cur_local.tzinfo)
+        if local_dt < cur_local + timedelta(minutes=2):
+            # Shift past timestamp to next future occurrence at the same local wall-clock time
+            cand = datetime.combine(cur_local.date(), local_dt.timetz())
+            if cand < cur_local + timedelta(minutes=2):
+                cand = cand + timedelta(days=1)
+            local_dt = cand
+        return (True, local_dt)
+    except Exception:
+        return (False, None)
+
+
+def has_meaningful_rename_rule(rule: Any) -> bool:
+    """Return True if a batch_rename_rule dict contains any active rename transformation."""
+    if not isinstance(rule, dict):
+        return False
+    return bool(
+        str(rule.get("fixed_prefix_01") or "")
+        or str(rule.get("fixed_prefix_02") or "")
+        or str(rule.get("prefix") or "")
+        or str(rule.get("suffix") or "")
+        or str(rule.get("remove_text") or "")
+        or str(rule.get("replace_with") or "")
+        or bool(rule.get("strip_leading_numbers", False))
+    )
+
+
+def format_rename_rule_summary(rule: Any) -> str:
+    """Human-readable one-line summary of a batch rename rule."""
+    if not has_meaningful_rename_rule(rule):
+        return ""
+    parts: list[str] = []
+    p1 = str(rule.get("fixed_prefix_01") or rule.get("prefix") or "")
+    p2 = str(rule.get("fixed_prefix_02") or "")
+    if p1 or p2:
+        parts.append(f"+Prefix '{p1}{p2}'")
+    suf = str(rule.get("suffix") or "")
+    if suf:
+        parts.append(f"+Suffix '{suf}'")
+    rem = str(rule.get("remove_text") or "")
+    rep = str(rule.get("replace_with") or "")
+    if rem:
+        parts.append(f"'{rem}'→'{rep}'" if rep else f"Remove '{rem}'")
+    if rule.get("strip_leading_numbers"):
+        parts.append("Strip #")
+    if rule.get("use_regex"):
+        parts.append("Regex")
+    return " · ".join(parts)
+
+
+def build_history_reuse_config(task: dict[str, Any]) -> dict[str, Any]:
+    """Convert an UploadTaskV4View history record into a ReuseDetails config dict."""
+    tags = parse_json_list_field(task.get("tags_json"))
+    pl_names = parse_json_list_field(task.get("playlist_names_json"))
+    if not pl_names:
+        single_pl = str(task.get("playlist_name") or "").strip()
+        if single_pl:
+            pl_names = [single_pl]
+
+    desc_text = str(task.get("description") or "").strip()
+    tpl_id = str(task.get("description_template_id") or "").strip() or None
+    tpl_name = str(task.get("description_template_name") or "").strip()
+    if tpl_id:
+        desc_mode = "template"
+    elif desc_text:
+        desc_mode = "txt"
+    else:
+        desc_mode = "none"
+
+    vis = str(task.get("visibility") or "private").strip().lower()
+    if vis not in ("private", "unlisted", "public", "scheduled"):
+        vis = "private"
+
+    aud = str(task.get("audience_setting") or "not_made_for_kids").strip().lower()
+    if aud not in ("made_for_kids", "not_made_for_kids"):
+        aud = "not_made_for_kids"
+
+    ac = str(task.get("altered_content") or "unset").strip().lower()
+    if ac not in ("yes", "no"):
+        ac = "unset"
+
+    cfg: dict[str, Any] = {
+        "source_type": "history",
+        "channel_id": str(task.get("channel_id") or "").strip(),
+        "description_mode": desc_mode,
+        "history_description_text": desc_text,
+        "template_id": tpl_id,
+        "template_name": tpl_name,
+        "playlist_name": pl_names[0] if pl_names else "",
+        "playlist_names": pl_names,
+        "audience": aud,
+        "tags": tags,
+        "subtitle_enabled": bool(task.get("subtitle_enabled", False)),
+        "subtitle_required": False,
+        "default_subtitle_language": str(task.get("subtitle_language") or "").strip(),
+        "visibility": vis,
+        "set_as_premiere": bool(task.get("set_as_premiere", False)),
+        "altered_content": ac,
+        "timezone": str(task.get("scheduled_timezone") or "").strip(),
+        "schedule_date_strategy": "relative_tomorrow",
+        "schedule_span_days": 2,
+    }
+    cmin = task.get("auto_upload_cooldown_min_sec")
+    cmax = task.get("auto_upload_cooldown_max_sec")
+    if cmin is not None:
+        try:
+            cfg["cooldown_min_sec"] = max(0, int(round(float(cmin))))
+        except Exception:
+            pass
+    if cmax is not None:
+        try:
+            cfg["cooldown_max_sec"] = max(0, int(round(float(cmax))))
+        except Exception:
+            pass
+    return cfg

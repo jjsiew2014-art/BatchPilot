@@ -300,7 +300,7 @@ pub async fn update_task_progress(
     Ok(updated)
 }
 
-pub async fn delete_task(ctx: &AppContext, id: &str) -> Result<bool, ServiceError> {
+pub async fn delete_task(ctx: &AppContext, id: &str) -> Result<(bool, Option<String>), ServiceError> {
     let existing = get_task(ctx, id).await?;
     let state = TaskState::from_str(&existing.state)?;
     if state.is_active_execution() {
@@ -308,28 +308,52 @@ pub async fn delete_task(ctx: &AppContext, id: &str) -> Result<bool, ServiceErro
             "Cannot delete an actively executing task; cancel or pause it first".to_string(),
         ));
     }
-    let linked: Option<(Option<String>, String)> = sqlx::query_as(
-        "SELECT scheduled_publication_id, upload_stage FROM upload_tasks WHERE id = ?",
-    )
-    .bind(id)
-    .fetch_optional(ctx.db.pool())
-    .await?;
-    if let Some((Some(spid), stage)) = linked {
-        if !spid.trim().is_empty() && stage != "completed" && existing.state != "completed" {
-            let now = Utc::now().to_rfc3339();
-            let _ = sqlx::query(
-                "UPDATE scheduled_publications
-                 SET status = 'cancelled', updated_at = ?
-                 WHERE id = ? AND status NOT IN ('cancelled')",
-            )
-            .bind(&now)
-            .bind(&spid)
-            .execute(ctx.db.pool())
+    let mut tx = ctx.db.pool().begin_with("BEGIN IMMEDIATE").await?;
+    let linked: Option<(Option<String>,)> =
+        sqlx::query_as("SELECT scheduled_publication_id FROM upload_tasks WHERE id = ?")
+            .bind(id)
+            .fetch_optional(&mut *tx)
             .await?;
+    let task_res = sqlx::query("DELETE FROM upload_tasks WHERE id = ?")
+        .bind(id)
+        .execute(&mut *tx)
+        .await?;
+    let affected = task_res.rows_affected();
+    let mut deleted_publication_id: Option<String> = None;
+    if affected > 0 {
+        if let Some((Some(spid),)) = linked {
+            let clean = spid.trim().to_string();
+            if !clean.is_empty() {
+                let sp_res = sqlx::query("DELETE FROM scheduled_publications WHERE id = ?")
+                    .bind(&clean)
+                    .execute(&mut *tx)
+                    .await?;
+                if sp_res.rows_affected() > 0 {
+                    deleted_publication_id = Some(clean);
+                }
+            }
         }
     }
-    let affected = task_repo::delete_by_id(ctx.db.pool(), id).await?;
-    Ok(affected > 0)
+    tx.commit().await?;
+    if affected > 0 {
+        ctx.events.emit(
+            "TASK_DELETED",
+            json!({
+                "task_id": id,
+                "deleted_publication_id": deleted_publication_id,
+            }),
+        );
+        if let Some(ref spid) = deleted_publication_id {
+            ctx.events.emit(
+                "SCHEDULE_DELETED",
+                json!({
+                    "publication_id": spid,
+                    "deleted_task_ids": [id],
+                }),
+            );
+        }
+    }
+    Ok((affected > 0, deleted_publication_id))
 }
 
 pub async fn list_task_logs(

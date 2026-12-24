@@ -1084,16 +1084,18 @@ class ChannelsPage(QWidget):
             self._update_inspector()
 
     def _on_overview(self, res: dict[str, Any]) -> None:
-        self._overview_by_id = {
-            str(row["channel_id"]): row for row in (res.get("channels") or [])
-        }
+        new_ov = {str(row["channel_id"]): row for row in (res.get("channels") or [])}
+        if new_ov == self._overview_by_id:
+            return
+        self._overview_by_id = new_ov
         if self._channels:
             self._apply_filter_and_render(preserve_selection=True)
 
     def _on_profiles_v4(self, res: dict[str, Any]) -> None:
-        self._profiles_v4 = {
-            str(p["channel_id"]): p for p in (res.get("profiles") or [])
-        }
+        new_pv = {str(p["channel_id"]): p for p in (res.get("profiles") or [])}
+        if new_pv == self._profiles_v4:
+            return
+        self._profiles_v4 = new_pv
         if self._channels:
             self._apply_filter_and_render(preserve_selection=True)
 

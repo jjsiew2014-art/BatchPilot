@@ -75,8 +75,15 @@ def format_duration(seconds: float | int | None) -> str:
     return f"{mins:02d}:{secs:02d}"
 
 
+_ICON_CACHE: dict[tuple[str, str, int], QIcon] = {}
+
+
 def make_icon(name: str, color: str = "#CBD5E1", size: int = 15) -> QIcon:
     """Render a crisp HiDPI anti-aliased vector QIcon without external asset files."""
+    cache_key = (str(name), str(color), int(size))
+    cached = _ICON_CACHE.get(cache_key)
+    if cached is not None and not cached.isNull():
+        return cached
     scale = 2
     px = QPixmap(size * scale, size * scale)
     px.fill(Qt.GlobalColor.transparent)
@@ -634,7 +641,11 @@ def make_icon(name: str, color: str = "#CBD5E1", size: int = 15) -> QIcon:
         painter.drawEllipse(QRectF(7.2 * p, 10.4 * p, 1.6 * p, 1.6 * p))
 
     painter.end()
-    return QIcon(px)
+    icon = QIcon(px)
+    if len(_ICON_CACHE) > 512:
+        _ICON_CACHE.clear()
+    _ICON_CACHE[cache_key] = icon
+    return icon
 
 
 def make_rounded_pixmap(
@@ -840,14 +851,12 @@ class OverrideBadge(QLabel):
         super().__init__(text, parent)
         self._raw_text = text
         self._tone = tone
+        self._last_style_sig: tuple[str, str, str] | None = None
         self.setAlignment(Qt.AlignmentFlag.AlignCenter)
         self.setSizePolicy(QSizePolicy.Policy.Fixed, QSizePolicy.Policy.Fixed)
         self.set_state(text, tone)
 
-    def set_state(self, text: str, tone: str = "inherited") -> None:
-        self._raw_text = text
-        self._tone = tone
-        self.setText(tr(text))
+    def _apply_tone_style(self) -> None:
         if is_light_theme():
             palette = {
                 "inherited": ("#F1F5F9", "#CBD5E1", "#64748B"),
@@ -870,17 +879,30 @@ class OverrideBadge(QLabel):
                 "unavailable": ("#1C212A", "#2C3544", "#758398"),
                 "disabled": ("#1C212A", "#2C3544", "#758398"),
             }
-        bg, border, fg = palette.get(tone, palette["inherited"])
-        self.setStyleSheet(
-            f"background-color: {bg}; border: 1px solid {border}; color: {fg}; "
-            "border-radius: 9px; padding: 2px 8px; font-size: 11px; font-weight: 600;"
-        )
+        colors = palette.get(self._tone, palette["inherited"])
+        if colors != self._last_style_sig:
+            bg, border, fg = colors
+            self._last_style_sig = colors
+            self.setStyleSheet(
+                f"background-color: {bg}; border: 1px solid {border}; color: {fg}; "
+                "border-radius: 9px; padding: 2px 8px; font-size: 11px; font-weight: 600;"
+            )
+
+    def set_state(self, text: str, tone: str = "inherited") -> None:
+        self._raw_text = text
+        self._tone = tone
+        new_txt = tr(text)
+        if new_txt != self.text():
+            self.setText(new_txt)
+        self._apply_tone_style()
 
     def refresh_language(self) -> None:
-        self.set_state(self._raw_text, self._tone)
+        new_txt = tr(self._raw_text)
+        if new_txt != self.text():
+            self.setText(new_txt)
 
     def refresh_theme(self) -> None:
-        self.set_state(self._raw_text, self._tone)
+        self._apply_tone_style()
 
 
 class EmptyStateWidget(QFrame):

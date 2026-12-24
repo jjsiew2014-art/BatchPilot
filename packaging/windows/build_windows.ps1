@@ -1,8 +1,8 @@
-# End-to-End Windows x86_64 Release Build Script for YT Batch Studio v1.1.1
+# End-to-End Windows x86_64 Release Build Script for YT Batch Studio v1.1.2
 param(
     [string]$BuildOutput = "build\windows",
     [string]$DistOutput = "dist\windows",
-    [string]$ReleaseFileName = "BatchPilot_v1.1.1_windows_x64_setup.exe"
+    [string]$ReleaseFileName = "BatchPilot_v1.1.2_windows_x64_setup.exe"
 )
 $ErrorActionPreference = "Stop"
 
@@ -94,7 +94,7 @@ $SetupIcon = Join-Path $RepoRoot "apps\desktop\ui\assets\batchpilot_icon.ico"
     --onefile `
     --windowed `
     --icon $SetupIcon `
-    --name "YTBatchStudio-1.1.1-win64-setup-UNSIGNED" `
+    --name "YTBatchStudio-1.1.2-win64-setup-UNSIGNED" `
     --distpath $DistDir `
     --workpath (Join-Path $BuildDir "pyinstaller_setup") `
     --specpath $BuildDir `
@@ -103,7 +103,7 @@ $SetupIcon = Join-Path $RepoRoot "apps\desktop\ui\assets\batchpilot_icon.ico"
     $InstallerEntry
 if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
 
-$SetupExe = Join-Path $DistDir "YTBatchStudio-1.1.1-win64-setup-UNSIGNED.exe"
+$SetupExe = Join-Path $DistDir "YTBatchStudio-1.1.2-win64-setup-UNSIGNED.exe"
 if (-not (Test-Path $SetupExe)) {
     throw "Setup EXE missing at $SetupExe"
 }
@@ -122,9 +122,9 @@ $HashReleaseSetup = (Get-FileHash -Path $ReleaseSetupExe -Algorithm SHA256).Hash
 @(
     "$HashApp *YTBatchStudio\YTBatchStudio.exe",
     "$HashCore *YTBatchStudio\_internal\bin\ytbs-core.exe",
-    "$HashSetup *YTBatchStudio-1.1.1-win64-setup-UNSIGNED.exe"
+    "$HashSetup *YTBatchStudio-1.1.2-win64-setup-UNSIGNED.exe"
 ) | Set-Content -Path (Join-Path $DistDir "SHA256SUMS-UNSIGNED.txt") -Encoding UTF8
-$ReleaseChecksumFile = if ($ReleaseFileName -eq "BatchPilot_v1.1.1_windows_x64_setup.exe") { "SHA256SUMS.txt" } else { $ReleaseFileName + ".sha256" }
+$ReleaseChecksumFile = if ($ReleaseFileName -eq "BatchPilot_v1.1.2_windows_x64_setup.exe") { "SHA256SUMS.txt" } else { $ReleaseFileName + ".sha256" }
 @(
     "$HashReleaseSetup *$ReleaseFileName"
 ) | Set-Content -Path (Join-Path $ReleaseDir $ReleaseChecksumFile) -Encoding UTF8

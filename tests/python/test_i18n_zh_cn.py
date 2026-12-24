@@ -260,7 +260,8 @@ def test_upload_queue_table_fills_fullscreen_width(qtbot, tmp_path) -> None:
     tbl = page._table
     hh = tbl.horizontalHeader()
     assert hh.stretchLastSection() is True
-    assert hh.sectionResizeMode(1) == QHeaderView.ResizeMode.Stretch
-    assert hh.sectionResizeMode(9) == QHeaderView.ResizeMode.Stretch
+    assert tbl.columnCount() == 9
+    assert hh.sectionResizeMode(0) == QHeaderView.ResizeMode.Stretch
+    assert hh.sectionResizeMode(8) == QHeaderView.ResizeMode.Stretch
     total_col_w = sum(tbl.columnWidth(c) for c in range(tbl.columnCount()))
     assert abs(total_col_w - tbl.viewport().width()) <= 4

@@ -167,6 +167,9 @@ def _channel_gradient_pair(seed: str) -> tuple[str, str]:
     return _AVATAR_GRADIENTS[digest[0] % len(_AVATAR_GRADIENTS)]
 
 
+_AVATAR_PIXMAP_CACHE: dict[tuple[str, str, int, str, int, float, bool], QPixmap] = {}
+
+
 def render_channel_avatar_pixmap(
     name: str,
     seed: str = "",
@@ -177,6 +180,19 @@ def render_channel_avatar_pixmap(
 ) -> QPixmap:
     """Render a HiDPI anti-aliased circular channel avatar (cached image or deterministic monogram)."""
     scale = max(1.0, float(device_pixel_ratio))
+    light = is_light_theme()
+    ap_str = str(avatar_path or "").strip()
+    mtime_ns = 0
+    if ap_str:
+        try:
+            st = Path(ap_str).stat()
+            mtime_ns = int(st.st_mtime_ns)
+        except OSError:
+            ap_str = ""
+    cache_key = (str(name or ""), str(seed or ""), int(size), ap_str, mtime_ns, round(scale, 2), light)
+    cached = _AVATAR_PIXMAP_CACHE.get(cache_key)
+    if cached is not None and not cached.isNull():
+        return cached
     px_size = max(16, int(round(size * scale)))
     out = QPixmap(px_size, px_size)
     out.fill(Qt.GlobalColor.transparent)
@@ -228,11 +244,14 @@ def render_channel_avatar_pixmap(
         painter.drawText(rect, Qt.AlignmentFlag.AlignCenter, initials)
 
     painter.setClipping(False)
-    ring_color = QColor("#CBD5E1") if is_light_theme() else QColor(255, 255, 255, 38)
+    ring_color = QColor("#CBD5E1") if light else QColor(255, 255, 255, 38)
     painter.setPen(QPen(ring_color, 1.0))
     painter.setBrush(Qt.BrushStyle.NoBrush)
     painter.drawEllipse(rect)
     painter.end()
+    if len(_AVATAR_PIXMAP_CACHE) > 256:
+        _AVATAR_PIXMAP_CACHE.clear()
+    _AVATAR_PIXMAP_CACHE[cache_key] = out
     return out
 
 

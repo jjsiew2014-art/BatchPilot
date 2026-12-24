@@ -139,6 +139,10 @@ pub struct UploadTaskV4View {
     pub profile_auth_status: Option<String>,
     pub scheduled_publication_id: Option<String>,
     pub description_version_id: Option<String>,
+    #[serde(default)]
+    pub description_template_id: Option<String>,
+    #[serde(default)]
+    pub description_template_name: Option<String>,
     pub browser_profile_id: Option<String>,
     pub thumbnail_asset_id: Option<String>,
     pub thumbnail_file_path: Option<String>,
@@ -183,6 +187,20 @@ pub struct UploadTaskV4View {
     pub set_as_premiere: bool,
     #[serde(default = "default_altered_content")]
     pub altered_content: String,
+    #[serde(default)]
+    pub auto_upload_enabled: bool,
+    #[serde(default)]
+    pub auto_upload_at_utc: Option<String>,
+    #[serde(default)]
+    pub auto_upload_timezone: String,
+    #[serde(default)]
+    pub auto_upload_triggered_at_utc: Option<String>,
+    #[serde(default)]
+    pub auto_upload_misfired_at_utc: Option<String>,
+    #[serde(default)]
+    pub auto_upload_cooldown_min_sec: Option<f64>,
+    #[serde(default)]
+    pub auto_upload_cooldown_max_sec: Option<f64>,
     pub quick_batch_id: Option<String>,
     pub created_at: String,
     pub updated_at: String,
@@ -217,6 +235,16 @@ pub struct CreateUploadTaskV4Input {
     #[serde(default = "default_altered_content")]
     pub altered_content: String,
     #[serde(default)]
+    pub auto_upload_enabled: bool,
+    #[serde(default)]
+    pub auto_upload_at_utc: Option<String>,
+    #[serde(default)]
+    pub auto_upload_timezone: Option<String>,
+    #[serde(default)]
+    pub auto_upload_cooldown_min_sec: Option<f64>,
+    #[serde(default)]
+    pub auto_upload_cooldown_max_sec: Option<f64>,
+    #[serde(default)]
     pub quick_batch_id: Option<String>,
     #[serde(default)]
     pub is_simulated: bool,
@@ -224,6 +252,22 @@ pub struct CreateUploadTaskV4Input {
     pub allow_reupload: bool,
     #[serde(default = "default_three")]
     pub max_retries: i64,
+}
+
+#[derive(Debug, Clone, Deserialize)]
+pub struct UpdateTasksAutoUploadInput {
+    pub task_ids: Vec<String>,
+    pub enabled: bool,
+    #[serde(default)]
+    pub auto_upload_at_utc: Option<String>,
+    #[serde(default)]
+    pub auto_upload_timezone: Option<String>,
+    #[serde(default)]
+    pub stagger_minutes: i64,
+    #[serde(default)]
+    pub switch_to_automatic_confirmation: bool,
+    #[serde(default)]
+    pub reset_failed_to_queued: bool,
 }
 
 #[derive(Debug, Clone, Deserialize)]

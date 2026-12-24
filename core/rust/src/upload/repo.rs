@@ -12,7 +12,10 @@ SELECT
     t.channel_id, c.name AS channel_name,
     c.url AS channel_url, c.account_group,
     COALESCE(sap.profile_dir, bp.profile_dir) AS profile_dir, bp.auth_status AS profile_auth_status,
-    t.scheduled_publication_id, t.description_version_id, t.browser_profile_id,
+    t.scheduled_publication_id, t.description_version_id,
+    dv.template_id AS description_template_id,
+    dt.name AS description_template_name,
+    t.browser_profile_id,
     t.thumbnail_asset_id, ta.file_path AS thumbnail_file_path,
     t.state, t.upload_stage, t.verification_status,
     t.recovery_status, t.next_retry_at, t.last_recovery_decision,
@@ -24,7 +27,9 @@ SELECT
     t.retry_count, t.max_retries, t.lock_owner, t.locked_at,
     t.scheduled_at, t.started_at, t.completed_at, t.verified_at,
     t.last_session_id, t.error_code, t.error_message,
-    t.subtitle_file_path, t.subtitle_language, t.subtitle_enabled, t.subtitle_verified, t.set_as_premiere, t.altered_content, t.quick_batch_id,
+    t.subtitle_file_path, t.subtitle_language, t.subtitle_enabled, t.subtitle_verified, t.set_as_premiere, t.altered_content,
+    t.auto_upload_enabled, t.auto_upload_at_utc, t.auto_upload_timezone, t.auto_upload_triggered_at_utc, t.auto_upload_misfired_at_utc, t.auto_upload_cooldown_min_sec, t.auto_upload_cooldown_max_sec,
+    t.quick_batch_id,
     t.created_at, t.updated_at
 FROM upload_tasks t
 INNER JOIN videos v ON v.id = t.video_id
@@ -32,6 +37,8 @@ INNER JOIN channels c ON c.id = t.channel_id
 LEFT JOIN browser_profiles bp ON bp.channel_id = t.channel_id
 LEFT JOIN shared_account_profiles sap ON sap.account_group = c.account_group AND c.account_group != ''
 LEFT JOIN thumbnail_assets ta ON ta.id = t.thumbnail_asset_id
+LEFT JOIN description_versions dv ON dv.id = t.description_version_id
+LEFT JOIN description_templates dt ON dt.id = dv.template_id
 ";
 
 pub async fn get_task_v4_view(
@@ -108,6 +115,11 @@ pub async fn list_tasks_v4(
                 " AND t.upload_stage IN ('preparing','browser_starting','authenticating','uploading','processing','details_saving','thumbnail_saving','visibility_configuring','verifying')",
             );
         }
+        Some("auto_upload") => {
+            where_clause.push_str(
+                " AND t.auto_upload_enabled = 1 AND t.upload_stage IN ('queued','failed','requires_attention')",
+            );
+        }
         Some(_) => {
             where_clause.push_str(" AND t.upload_stage = ?");
         }
@@ -146,9 +158,9 @@ pub async fn list_tasks_v4(
         cq = cq.bind(c);
         dq = dq.bind(c);
     }
-    if let Some(s) =
-        stage.filter(|s| !s.is_empty() && *s != "all" && *s != "pending_active" && *s != "active")
-    {
+    if let Some(s) = stage.filter(|s| {
+        !s.is_empty() && *s != "all" && *s != "pending_active" && *s != "active" && *s != "auto_upload"
+    }) {
         cq = cq.bind(s);
         dq = dq.bind(s);
     }

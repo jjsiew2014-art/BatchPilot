@@ -7,15 +7,15 @@ use crate::services::{AppContext, ServiceError};
 use crate::upload::models::{
     AssignThumbnailInput, BrowserProfileV4Record, ChannelUploadSettingsRecord,
     CreateUploadTaskV4Input, RecordArtifactInput, RecordVerificationInput, RecoveryAssessment,
-    ThumbnailAssetRecord, UpdateBrowserProfileAuthInput, UpdateUploadStageInput,
-    UploadArtifactRecord, UploadAttemptRecord, UploadReportSummary, UploadTaskV4View,
-    UploadVerificationRecord, UpsertChannelUploadSettingsInput,
+    ThumbnailAssetRecord, UpdateBrowserProfileAuthInput, UpdateTasksAutoUploadInput,
+    UpdateUploadStageInput, UploadArtifactRecord, UploadAttemptRecord, UploadReportSummary,
+    UploadTaskV4View, UploadVerificationRecord, UpsertChannelUploadSettingsInput,
 };
 use crate::upload::repo;
 use crate::upload::state_machine::{
     validate_stage_transition, BrowserAuthStatus, UploadStage, VerificationStatus,
 };
-use chrono::Utc;
+use chrono::{DateTime, Duration, Utc};
 use serde_json::json;
 use std::path::Path;
 use std::str::FromStr;
@@ -762,6 +762,36 @@ pub async fn create_upload_task_v4(
         .map(|s| s.trim().to_string())
         .filter(|s| !s.is_empty());
 
+    let (auto_enabled, auto_at_utc, auto_tz) = if input.auto_upload_enabled {
+        let raw = input
+            .auto_upload_at_utc
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .ok_or_else(|| {
+                ServiceError::Validation(
+                    "auto_upload_at_utc is required when auto_upload_enabled is true".to_string(),
+                )
+            })?;
+        let parsed = DateTime::parse_from_rfc3339(raw).map_err(|e| {
+            ServiceError::Validation(format!("Invalid auto_upload_at_utc RFC3339 timestamp: {e}"))
+        })?;
+        let tz_str = input
+            .auto_upload_timezone
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .unwrap_or(&tz)
+            .to_string();
+        (true, Some(parsed.with_timezone(&Utc).to_rfc3339()), tz_str)
+    } else {
+        (false, None, String::new())
+    };
+    let auto_cd_min = input.auto_upload_cooldown_min_sec.map(|v| v.max(0.0));
+    let auto_cd_max = input
+        .auto_upload_cooldown_max_sec
+        .map(|v| v.max(auto_cd_min.unwrap_or(0.0)));
+
     sqlx::query(
         "INSERT INTO upload_tasks (
             id, video_id, channel_id, batch_id, state, title, description, description_history_id,
@@ -771,7 +801,9 @@ pub async fn create_upload_task_v4(
             upload_stage, verification_status, visibility, scheduled_publish_utc, scheduled_timezone,
             audience_setting, tags_json, playlist_name, playlist_names_json, confirmation_mode,
             retry_count, max_retries, progress_indeterminate,
-            subtitle_file_path, subtitle_language, subtitle_enabled, subtitle_verified, set_as_premiere, altered_content, quick_batch_id
+            subtitle_file_path, subtitle_language, subtitle_enabled, subtitle_verified, set_as_premiere, altered_content,
+            auto_upload_enabled, auto_upload_at_utc, auto_upload_timezone, auto_upload_triggered_at_utc, auto_upload_misfired_at_utc, auto_upload_cooldown_min_sec, auto_upload_cooldown_max_sec,
+            quick_batch_id
         ) VALUES (
             ?, ?, ?, NULL, 'pending', ?, ?, NULL,
             ?, ?, ?, 0,
@@ -780,7 +812,9 @@ pub async fn create_upload_task_v4(
             'queued', 'not_verified', ?, ?, ?,
             ?, ?, ?, ?, ?,
             0, ?, 0,
-            ?, ?, ?, 0, ?, ?, ?
+            ?, ?, ?, 0, ?, ?,
+            ?, ?, ?, NULL, NULL, ?, ?,
+            ?
         )",
     )
     .bind(&task_id)
@@ -812,6 +846,11 @@ pub async fn create_upload_task_v4(
     .bind(if sub_enabled { 1 } else { 0 })
     .bind(if set_as_premiere { 1 } else { 0 })
     .bind(&altered_content)
+    .bind(if auto_enabled { 1 } else { 0 })
+    .bind(&auto_at_utc)
+    .bind(&auto_tz)
+    .bind(auto_cd_min)
+    .bind(auto_cd_max)
     .bind(&qb_id)
     .execute(ctx.db.pool())
     .await?;
@@ -1028,6 +1067,10 @@ pub async fn update_upload_stage(
     };
 
     let release_lock = !to.is_active();
+    let clear_auto_upload = matches!(
+        to,
+        UploadStage::Preparing | UploadStage::Completed | UploadStage::Cancelled
+    );
     sqlx::query(
         "UPDATE upload_tasks
          SET state = ?,
@@ -1039,6 +1082,7 @@ pub async fn update_upload_stage(
              error_code = COALESCE(?, error_code),
              error_message = COALESCE(?, error_message),
              completed_at = COALESCE(?, completed_at),
+             auto_upload_enabled = CASE WHEN ? = 1 THEN 0 ELSE auto_upload_enabled END,
              lock_owner = CASE WHEN ? = 1 THEN NULL ELSE lock_owner END,
              locked_at = CASE WHEN ? = 1 THEN NULL ELSE locked_at END,
              updated_at = ?
@@ -1053,6 +1097,7 @@ pub async fn update_upload_stage(
     .bind(&input.error_code)
     .bind(&input.error_message)
     .bind(&completed_at)
+    .bind(if clear_auto_upload { 1 } else { 0 })
     .bind(if release_lock { 1 } else { 0 })
     .bind(if release_lock { 1 } else { 0 })
     .bind(&now)
@@ -1832,4 +1877,323 @@ pub async fn get_upload_report_summary(
         by_day,
         recent_uploads: all_tasks.into_iter().take(100).collect(),
     })
+}
+
+/// Bulk set, update, or clear local Auto-Upload Start Time on one or more tasks atomically.
+pub async fn update_tasks_auto_upload_schedule(
+    ctx: &AppContext,
+    input: UpdateTasksAutoUploadInput,
+) -> Result<Vec<UploadTaskV4View>, ServiceError> {
+    if input.task_ids.is_empty() {
+        return Err(ServiceError::Validation("task_ids cannot be empty".to_string()));
+    }
+
+    let base_dt = if input.enabled {
+        let raw = input
+            .auto_upload_at_utc
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .ok_or_else(|| {
+                ServiceError::Validation(
+                    "auto_upload_at_utc is required when enabled is true".to_string(),
+                )
+            })?;
+        let parsed = DateTime::parse_from_rfc3339(raw).map_err(|e| {
+            ServiceError::Validation(format!("Invalid auto_upload_at_utc RFC3339 timestamp: {e}"))
+        })?;
+        Some(parsed.with_timezone(&Utc))
+    } else {
+        None
+    };
+
+    let now = Utc::now().to_rfc3339();
+    let stagger = input.stagger_minutes.max(0);
+    let mut tx = ctx.db.pool().begin_with("BEGIN IMMEDIATE").await?;
+    let mut updated_ids: Vec<String> = Vec::new();
+
+    for (idx, raw_id) in input.task_ids.iter().enumerate() {
+        let tid = raw_id.trim();
+        if tid.is_empty() {
+            continue;
+        }
+        let row: Option<(String, String)> = sqlx::query_as(
+            "SELECT upload_stage, scheduled_timezone FROM upload_tasks WHERE id = ?",
+        )
+        .bind(tid)
+        .fetch_optional(&mut *tx)
+        .await?;
+        let Some((cur_stage, task_tz)) = row else {
+            return Err(ServiceError::NotFound(format!("Upload task not found: {tid}")));
+        };
+        let stage_enum = UploadStage::from_str(&cur_stage).map_err(ServiceError::Validation)?;
+        if stage_enum.is_active() || stage_enum == UploadStage::Completed {
+            return Err(ServiceError::Conflict(format!(
+                "Cannot modify Auto-Upload Start Time for task '{tid}' in stage '{cur_stage}'."
+            )));
+        }
+
+        if input.enabled {
+            let eff_dt = base_dt.unwrap() + Duration::minutes(stagger * idx as i64);
+            let eff_utc = eff_dt.to_rfc3339();
+            let tz_val = input
+                .auto_upload_timezone
+                .as_deref()
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .unwrap_or(&task_tz)
+                .to_string();
+            let should_reset = input.reset_failed_to_queued
+                && matches!(
+                    stage_enum,
+                    UploadStage::Failed | UploadStage::RequiresAttention | UploadStage::Cancelled
+                );
+            sqlx::query(
+                "UPDATE upload_tasks
+                 SET auto_upload_enabled = 1,
+                     auto_upload_at_utc = ?,
+                     auto_upload_timezone = ?,
+                     auto_upload_triggered_at_utc = NULL,
+                     auto_upload_misfired_at_utc = NULL,
+                     confirmation_mode = CASE WHEN ? = 1 THEN 'automated_after_explicit_opt_in' ELSE confirmation_mode END,
+                     upload_stage = CASE WHEN ? = 1 THEN 'queued' ELSE upload_stage END,
+                     state = CASE WHEN ? = 1 THEN 'pending' ELSE state END,
+                     error_code = CASE WHEN ? = 1 THEN NULL ELSE error_code END,
+                     error_message = CASE WHEN ? = 1 THEN NULL ELSE error_message END,
+                     updated_at = ?
+                 WHERE id = ?",
+            )
+            .bind(&eff_utc)
+            .bind(&tz_val)
+            .bind(if input.switch_to_automatic_confirmation { 1 } else { 0 })
+            .bind(if should_reset { 1 } else { 0 })
+            .bind(if should_reset { 1 } else { 0 })
+            .bind(if should_reset { 1 } else { 0 })
+            .bind(if should_reset { 1 } else { 0 })
+            .bind(&now)
+            .bind(tid)
+            .execute(&mut *tx)
+            .await?;
+        } else {
+            sqlx::query(
+                "UPDATE upload_tasks
+                 SET auto_upload_enabled = 0,
+                     auto_upload_at_utc = NULL,
+                     auto_upload_triggered_at_utc = NULL,
+                     auto_upload_misfired_at_utc = NULL,
+                     error_code = CASE WHEN error_code = 'AUTO_UPLOAD_MISFIRED' THEN NULL ELSE error_code END,
+                     error_message = CASE WHEN error_code = 'AUTO_UPLOAD_MISFIRED' THEN NULL ELSE error_message END,
+                     updated_at = ?
+                 WHERE id = ?",
+            )
+            .bind(&now)
+            .bind(tid)
+            .execute(&mut *tx)
+            .await?;
+        }
+        updated_ids.push(tid.to_string());
+    }
+    tx.commit().await?;
+
+    let mut views: Vec<UploadTaskV4View> = Vec::with_capacity(updated_ids.len());
+    for tid in &updated_ids {
+        if let Some(v) = repo::get_task_v4_view(ctx.db.pool(), tid).await? {
+            ctx.events.emit(
+                "TASK_UPDATED",
+                json!({
+                    "task_id": v.id,
+                    "channel_id": v.channel_id,
+                    "auto_upload_enabled": v.auto_upload_enabled,
+                    "auto_upload_at_utc": v.auto_upload_at_utc,
+                }),
+            );
+            views.push(v);
+        }
+    }
+    Ok(views)
+}
+
+/// Atomically claims due Auto-Upload tasks and marks overdue tasks past `grace_minutes` as misfired.
+/// `grace_minutes`: >0 = grace window, 0 = skip any task overdue >= 1m, <0 = always auto-run missed tasks.
+pub async fn claim_due_auto_upload_tasks(
+    ctx: &AppContext,
+    grace_minutes: i64,
+) -> Result<serde_json::Value, ServiceError> {
+    let now = Utc::now();
+    let now_rfc = now.to_rfc3339();
+    let mut tx = ctx.db.pool().begin_with("BEGIN IMMEDIATE").await?;
+
+    let due_rows: Vec<(String, String)> = sqlx::query_as(
+        "SELECT id, auto_upload_at_utc
+         FROM upload_tasks
+         WHERE auto_upload_enabled = 1
+           AND upload_stage = 'queued'
+           AND auto_upload_triggered_at_utc IS NULL
+           AND auto_upload_misfired_at_utc IS NULL
+           AND auto_upload_at_utc IS NOT NULL
+         ORDER BY auto_upload_at_utc ASC, created_at ASC",
+    )
+    .fetch_all(&mut *tx)
+    .await?;
+
+    let mut claimed_ids: Vec<String> = Vec::new();
+    let mut misfired_ids: Vec<String> = Vec::new();
+
+    for (tid, at_raw) in due_rows {
+        let Ok(parsed) = DateTime::parse_from_rfc3339(&at_raw) else {
+            continue;
+        };
+        let sched_dt = parsed.with_timezone(&Utc);
+        if sched_dt > now {
+            continue;
+        }
+        let overdue_mins = (now - sched_dt).num_minutes();
+        let is_misfired = (grace_minutes == 0 && overdue_mins >= 1)
+            || (grace_minutes > 0 && overdue_mins > grace_minutes);
+        if is_misfired {
+            sqlx::query(
+                "UPDATE upload_tasks
+                 SET auto_upload_misfired_at_utc = ?,
+                     auto_upload_enabled = 0,
+                     error_code = 'AUTO_UPLOAD_MISFIRED',
+                     error_message = 'Missed scheduled Auto-Upload Start Time while offline or app closed.',
+                     updated_at = ?
+                 WHERE id = ?",
+            )
+            .bind(&now_rfc)
+            .bind(&now_rfc)
+            .bind(&tid)
+            .execute(&mut *tx)
+            .await?;
+            misfired_ids.push(tid);
+        } else {
+            sqlx::query(
+                "UPDATE upload_tasks
+                 SET auto_upload_triggered_at_utc = ?,
+                     updated_at = ?
+                 WHERE id = ? AND auto_upload_triggered_at_utc IS NULL",
+            )
+            .bind(&now_rfc)
+            .bind(&now_rfc)
+            .bind(&tid)
+            .execute(&mut *tx)
+            .await?;
+            claimed_ids.push(tid);
+        }
+    }
+
+    let (pending_count, next_at): (i64, Option<String>) = sqlx::query_as(
+        "SELECT COUNT(*), MIN(auto_upload_at_utc)
+         FROM upload_tasks
+         WHERE auto_upload_enabled = 1
+           AND upload_stage = 'queued'
+           AND auto_upload_triggered_at_utc IS NULL
+           AND auto_upload_misfired_at_utc IS NULL
+           AND auto_upload_at_utc IS NOT NULL",
+    )
+    .fetch_one(&mut *tx)
+    .await?;
+
+    tx.commit().await?;
+
+    let mut claimed_tasks: Vec<UploadTaskV4View> = Vec::with_capacity(claimed_ids.len());
+    for tid in &claimed_ids {
+        if let Some(v) = repo::get_task_v4_view(ctx.db.pool(), tid).await? {
+            ctx.events.emit(
+                "TASK_UPDATED",
+                json!({ "task_id": v.id, "channel_id": v.channel_id, "auto_upload_claimed": true }),
+            );
+            claimed_tasks.push(v);
+        }
+    }
+    let mut misfired_tasks: Vec<UploadTaskV4View> = Vec::with_capacity(misfired_ids.len());
+    for tid in &misfired_ids {
+        if let Some(v) = repo::get_task_v4_view(ctx.db.pool(), tid).await? {
+            ctx.events.emit(
+                "AUTO_UPLOAD_MISFIRED",
+                json!({
+                    "task_id": v.id,
+                    "channel_id": v.channel_id,
+                    "title": v.title,
+                    "auto_upload_at_utc": v.auto_upload_at_utc,
+                }),
+            );
+            ctx.events.emit(
+                "TASK_UPDATED",
+                json!({ "task_id": v.id, "channel_id": v.channel_id, "auto_upload_misfired": true }),
+            );
+            misfired_tasks.push(v);
+        }
+    }
+
+    Ok(json!({
+        "claimed_tasks": claimed_tasks,
+        "misfired_tasks": misfired_tasks,
+        "pending_count": pending_count,
+        "next_auto_upload_at_utc": next_at,
+    }))
+}
+
+/// Returns lightweight pending/next/misfired summary for WakeLock and system tray tooltip.
+pub async fn get_auto_upload_summary(ctx: &AppContext) -> Result<serde_json::Value, ServiceError> {
+    let (pending_count, next_at): (i64, Option<String>) = sqlx::query_as(
+        "SELECT COUNT(*), MIN(auto_upload_at_utc)
+         FROM upload_tasks
+         WHERE auto_upload_enabled = 1
+           AND upload_stage = 'queued'
+           AND auto_upload_triggered_at_utc IS NULL
+           AND auto_upload_misfired_at_utc IS NULL
+           AND auto_upload_at_utc IS NOT NULL",
+    )
+    .fetch_one(ctx.db.pool())
+    .await?;
+
+    let (misfired_count,): (i64,) = sqlx::query_as(
+        "SELECT COUNT(*)
+         FROM upload_tasks
+         WHERE auto_upload_misfired_at_utc IS NOT NULL
+           AND upload_stage = 'queued'",
+    )
+    .fetch_one(ctx.db.pool())
+    .await?;
+
+    Ok(json!({
+        "pending_count": pending_count,
+        "next_auto_upload_at_utc": next_at,
+        "misfired_count": misfired_count,
+    }))
+}
+
+/// Releases previously claimed Auto-Upload tasks still in `queued` so scheduler can retry later (e.g., after brief offline period).
+pub async fn release_claimed_auto_upload_tasks(
+    ctx: &AppContext,
+    task_ids: Vec<String>,
+) -> Result<u64, ServiceError> {
+    if task_ids.is_empty() {
+        return Ok(0);
+    }
+    let now = Utc::now().to_rfc3339();
+    let mut tx = ctx.db.pool().begin_with("BEGIN IMMEDIATE").await?;
+    let mut released = 0u64;
+    for raw_id in task_ids {
+        let tid = raw_id.trim();
+        if tid.is_empty() {
+            continue;
+        }
+        let res = sqlx::query(
+            "UPDATE upload_tasks
+             SET auto_upload_triggered_at_utc = NULL,
+                 updated_at = ?
+             WHERE id = ?
+               AND upload_stage = 'queued'
+               AND auto_upload_enabled = 1",
+        )
+        .bind(&now)
+        .bind(tid)
+        .execute(&mut *tx)
+        .await?;
+        released += res.rows_affected();
+    }
+    tx.commit().await?;
+    Ok(released)
 }

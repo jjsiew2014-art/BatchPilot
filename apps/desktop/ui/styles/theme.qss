@@ -576,6 +576,166 @@ QRadioButton, QCheckBox {
     color: #E6E8EF;
 }
 
+QCheckBox:disabled, QRadioButton:disabled {
+    color: #64748B;
+}
+
+/* Global Checkbox Indicators (QCheckBox + checkable list/table/tree items) */
+QCheckBox::indicator,
+QListWidget::indicator,
+QTableWidget::indicator,
+QTableView::indicator,
+QTreeView::indicator {
+    width: 16px;
+    height: 16px;
+    border-radius: 5px;
+    background-color: #1C2438;
+    border: 1.5px solid #64748B;
+}
+
+QCheckBox::indicator:unchecked,
+QListWidget::indicator:unchecked,
+QTableWidget::indicator:unchecked,
+QTableView::indicator:unchecked,
+QTreeView::indicator:unchecked {
+    background-color: #1C2438;
+    border: 1.5px solid #64748B;
+}
+
+QCheckBox::indicator:unchecked:hover,
+QListWidget::indicator:unchecked:hover,
+QTableWidget::indicator:unchecked:hover,
+QTableView::indicator:unchecked:hover,
+QTreeView::indicator:unchecked:hover {
+    background-color: #232D47;
+    border: 1.5px solid #818CF8;
+}
+
+QCheckBox::indicator:unchecked:pressed,
+QListWidget::indicator:unchecked:pressed,
+QTableWidget::indicator:unchecked:pressed,
+QTableView::indicator:unchecked:pressed,
+QTreeView::indicator:unchecked:pressed {
+    background-color: #2A3554;
+    border: 1.5px solid #A5B4FC;
+}
+
+QCheckBox::indicator:checked,
+QListWidget::indicator:checked,
+QTableWidget::indicator:checked,
+QTableView::indicator:checked,
+QTreeView::indicator:checked {
+    background-color: #6366F1;
+    border: 1.5px solid #818CF8;
+    image: url(__ASSET_CHECK_WHITE__);
+}
+
+QCheckBox::indicator:checked:hover,
+QListWidget::indicator:checked:hover,
+QTableWidget::indicator:checked:hover,
+QTableView::indicator:checked:hover,
+QTreeView::indicator:checked:hover {
+    background-color: #7074F8;
+    border: 1.5px solid #A5B4FC;
+    image: url(__ASSET_CHECK_WHITE__);
+}
+
+QCheckBox::indicator:indeterminate,
+QListWidget::indicator:indeterminate,
+QTableWidget::indicator:indeterminate,
+QTableView::indicator:indeterminate,
+QTreeView::indicator:indeterminate {
+    background-color: #6366F1;
+    border: 1.5px solid #818CF8;
+    image: url(__ASSET_INDET_WHITE__);
+}
+
+QCheckBox::indicator:indeterminate:hover,
+QListWidget::indicator:indeterminate:hover,
+QTableWidget::indicator:indeterminate:hover,
+QTableView::indicator:indeterminate:hover,
+QTreeView::indicator:indeterminate:hover {
+    background-color: #7074F8;
+    border: 1.5px solid #A5B4FC;
+    image: url(__ASSET_INDET_WHITE__);
+}
+
+QCheckBox::indicator:unchecked:disabled,
+QListWidget::indicator:unchecked:disabled,
+QTableWidget::indicator:unchecked:disabled,
+QTableView::indicator:unchecked:disabled,
+QTreeView::indicator:unchecked:disabled {
+    background-color: #131826;
+    border: 1.5px solid #334155;
+}
+
+QCheckBox::indicator:checked:disabled,
+QListWidget::indicator:checked:disabled,
+QTableWidget::indicator:checked:disabled,
+QTableView::indicator:checked:disabled,
+QTreeView::indicator:checked:disabled {
+    background-color: #2D3559;
+    border: 1.5px solid #434E7A;
+    image: url(__ASSET_CHECK_DISABLED__);
+}
+
+QCheckBox::indicator:indeterminate:disabled,
+QListWidget::indicator:indeterminate:disabled,
+QTableWidget::indicator:indeterminate:disabled,
+QTableView::indicator:indeterminate:disabled,
+QTreeView::indicator:indeterminate:disabled {
+    background-color: #2D3559;
+    border: 1.5px solid #434E7A;
+    image: url(__ASSET_CHECK_DISABLED__);
+}
+
+/* Global Radio Button Indicators */
+QRadioButton::indicator {
+    width: 16px;
+    height: 16px;
+    border-radius: 8px;
+    background-color: #1C2438;
+    border: 1.5px solid #64748B;
+}
+
+QRadioButton::indicator:unchecked {
+    background-color: #1C2438;
+    border: 1.5px solid #64748B;
+}
+
+QRadioButton::indicator:unchecked:hover {
+    background-color: #232D47;
+    border: 1.5px solid #818CF8;
+}
+
+QRadioButton::indicator:unchecked:pressed {
+    background-color: #2A3554;
+    border: 1.5px solid #A5B4FC;
+}
+
+QRadioButton::indicator:checked {
+    background-color: #6366F1;
+    border: 1.5px solid #818CF8;
+    image: url(__ASSET_RADIO_WHITE__);
+}
+
+QRadioButton::indicator:checked:hover {
+    background-color: #7074F8;
+    border: 1.5px solid #A5B4FC;
+    image: url(__ASSET_RADIO_WHITE__);
+}
+
+QRadioButton::indicator:unchecked:disabled {
+    background-color: #131826;
+    border: 1.5px solid #334155;
+}
+
+QRadioButton::indicator:checked:disabled {
+    background-color: #2D3559;
+    border: 1.5px solid #434E7A;
+    image: url(__ASSET_RADIO_DISABLED__);
+}
+
 /* ============================================================================
    Quick Upload Design System v2 (Frame.io Studio × YouTube Studio Workflow)
    ============================================================================ */
@@ -1146,6 +1306,8 @@ QWidget#QuickUploadPage QRadioButton#SegmentedOption {
 QWidget#QuickUploadPage QRadioButton#SegmentedOption::indicator {
     width: 0px;
     height: 0px;
+    border: none;
+    background: transparent;
     image: none;
 }
 
@@ -3960,20 +4122,23 @@ QWidget#UploadQueuePage QPushButton#GhostButton:hover {
     color: #F1F5F9;
 }
 
-QWidget#UploadQueuePage QPushButton#DangerButton {
+QWidget#UploadQueuePage QPushButton#DangerButton,
+QWidget#UploadHistoryPage QPushButton#DangerButton {
     background-color: #331B21;
     border: 1px solid #7D2F3A;
     color: #F16D75;
     font-weight: 600;
 }
 
-QWidget#UploadQueuePage QPushButton#DangerButton:hover {
+QWidget#UploadQueuePage QPushButton#DangerButton:hover,
+QWidget#UploadHistoryPage QPushButton#DangerButton:hover {
     background-color: #45212A;
     border-color: #A33D4B;
     color: #FFA3A9;
 }
 
-QWidget#UploadQueuePage QPushButton#DangerButton:disabled {
+QWidget#UploadQueuePage QPushButton#DangerButton:disabled,
+QWidget#UploadHistoryPage QPushButton#DangerButton:disabled {
     background-color: #1A2029;
     border-color: #22293F;
     color: #596477;
@@ -4046,6 +4211,157 @@ QWidget#UploadQueuePage QTableWidget#UQTable::item:selected {
 
 QSplitter#UQMainSplitter::handle {
     background-color: transparent;
+}
+
+/* Upload Queue Segmented Switcher & Upload Progress View (2x2 Studio Bento) */
+QWidget#UploadQueuePage QFrame#UQSegHost {
+    background-color: #131726;
+    border: 1px solid #252D45;
+    border-radius: 10px;
+}
+
+QWidget#UploadQueuePage QPushButton#ViewSegBtn {
+    background-color: transparent;
+    border: 1px solid transparent;
+    border-radius: 7px;
+    padding: 5px 14px;
+    color: #94A3B8;
+    font-size: 12px;
+    font-weight: 600;
+}
+
+QWidget#UploadQueuePage QPushButton#ViewSegBtn:hover {
+    background-color: #1C2338;
+    color: #F1F5F9;
+}
+
+QWidget#UploadQueuePage QPushButton#ViewSegBtn[active="true"] {
+    background-color: #6366F1;
+    border: 1px solid #7C83FF;
+    color: #FFFFFF;
+}
+
+QWidget#UploadQueuePage QFrame#ProgressCard,
+QWidget#UploadQueuePage QFrame#CurrentUploadCard,
+QWidget#UploadQueuePage QFrame#QueueCard,
+QWidget#UploadQueuePage QFrame#LiveActivityCard,
+QWidget#UploadQueuePage QFrame#PublishSummaryBar {
+    background-color: #131726;
+    border: 1px solid #232A42;
+    border-radius: 14px;
+}
+
+QWidget#UploadQueuePage QLabel#PublishElapsedLabel {
+    color: #94A3B8;
+    font-size: 12px;
+    font-weight: 500;
+    background: transparent;
+}
+
+QWidget#UploadQueuePage QLabel#PublishHeadline {
+    color: #F8FAFC;
+    font-size: 16px;
+    font-weight: 700;
+    background: transparent;
+}
+
+QWidget#UploadQueuePage QLabel#PublishKpiValue {
+    color: #F8FAFC;
+    font-size: 17px;
+    font-weight: 700;
+    background: transparent;
+}
+
+QWidget#UploadQueuePage QFrame#PublishKpiDivider {
+    background-color: #232A42;
+    border: none;
+    max-width: 1px;
+}
+
+QWidget#UploadQueuePage QLabel#CurrentUploadPctLabel {
+    color: #E2E8F0;
+    font-size: 15px;
+    font-weight: 700;
+    background: transparent;
+}
+
+QWidget#UploadQueuePage QPushButton#AccentLinkButton {
+    background: transparent;
+    border: none;
+    color: #818CF8;
+    font-size: 12px;
+    font-weight: 600;
+    padding: 2px 4px;
+}
+
+QWidget#UploadQueuePage QPushButton#AccentLinkButton:hover {
+    color: #A5B4FC;
+    text-decoration: underline;
+}
+
+QWidget#UploadQueuePage QPushButton#QueueUrlLinkButton {
+    background: transparent;
+    border: none;
+    color: #7B88FF;
+    font-size: 11.5px;
+    text-align: left;
+    padding: 2px 2px;
+}
+
+QWidget#UploadQueuePage QPushButton#QueueUrlLinkButton:hover {
+    color: #A5B4FC;
+    text-decoration: underline;
+}
+
+QWidget#UploadQueuePage QTableWidget#LiveProgressTable {
+    background-color: transparent;
+    border: none;
+    gridline-color: transparent;
+    selection-background-color: rgba(99, 102, 241, 0.14);
+    selection-color: #F8FAFC;
+}
+
+QWidget#UploadQueuePage QTableWidget#LiveProgressTable QHeaderView::section {
+    background-color: transparent;
+    color: #7E8BA3;
+    padding: 8px 6px;
+    border: none;
+    border-bottom: 1px solid #232A42;
+    font-size: 12px;
+    font-weight: 600;
+    text-transform: none;
+}
+
+QWidget#UploadQueuePage QTableWidget#LiveProgressTable::item {
+    padding: 6px 6px;
+    border-bottom: 1px solid #1C2338;
+}
+
+QWidget#UploadQueuePage QTableWidget#LiveProgressTable::item:hover {
+    background-color: #192036;
+}
+
+QWidget#UploadQueuePage QProgressBar#BatchUploadProgressBar {
+    background-color: #1D2336;
+    border: none;
+    border-radius: 5px;
+    text-align: center;
+    color: #F8FAFC;
+    font-size: 11px;
+    font-weight: 600;
+    min-height: 10px;
+    max-height: 10px;
+}
+
+QWidget#UploadQueuePage QProgressBar#BatchUploadProgressBar::chunk {
+    background: qlineargradient(x1:0, y1:0, x2:1, y2:0, stop:0 #818CF8, stop:0.55 #6366F1, stop:1 #4F46E5);
+    border-radius: 5px;
+}
+
+QWidget#UploadQueuePage QWidget#QuickScrollHost,
+QWidget#UploadQueuePage QFrame#LiveActivityFeedHost QScrollArea {
+    background: transparent;
+    border: none;
 }
 
 QSplitter#UQMainSplitter::handle:horizontal {
@@ -4444,4 +4760,134 @@ QWidget#SettingsPage QPlainTextEdit#SettingsLogView {
     font-size: 11.5px;
     color: #E2E8F0;
     selection-background-color: #36407A;
+}
+
+QPushButton#AutoUploadPresetBtn {
+    background-color: #181E30;
+    border: 1px solid #2A3452;
+    border-radius: 6px;
+    padding: 3px 9px;
+    font-size: 11px;
+    font-weight: 600;
+    color: #C7D2FE;
+}
+
+QPushButton#AutoUploadPresetBtn:hover {
+    background-color: #242C46;
+    border-color: #6366F1;
+    color: #FFFFFF;
+}
+
+QPushButton#AutoUploadPresetBtn:pressed {
+    background-color: #36407A;
+    border-color: #818CF8;
+}
+
+QDialog#AutoUploadScheduleDialog {
+    background-color: #141824;
+    color: #F1F5F9;
+    border: 1px solid #252D45;
+}
+
+QDialog#AutoUploadScheduleDialog QLabel#AutoUploadDialogTitle {
+    font-size: 15px;
+    font-weight: 700;
+    color: #F1F5F9;
+    background: transparent;
+}
+
+QDialog#AutoUploadScheduleDialog QLabel#AutoUploadDialogSubtitle {
+    font-size: 11px;
+    color: #94A3B8;
+    background: transparent;
+}
+
+QDialog#AutoUploadScheduleDialog QFrame#AutoUploadWarnBox {
+    background-color: #2A2313;
+    border: 1px solid #59441A;
+    border-radius: 8px;
+}
+
+QDialog#AutoUploadScheduleDialog QLabel#AutoUploadWarnTitle {
+    font-size: 11px;
+    font-weight: 600;
+    color: #F0AD55;
+    border: none;
+    background: transparent;
+}
+
+QDialog#AutoUploadScheduleDialog QCheckBox#AutoUploadWarnCheck {
+    font-size: 11px;
+    color: #FCD38D;
+    background: transparent;
+}
+
+QDialog#AutoUploadScheduleDialog QPushButton#SecondaryButton {
+    background-color: #181E30;
+    border: 1px solid #2A3452;
+    border-radius: 8px;
+    padding: 6px 14px;
+    color: #E2E8F0;
+    font-weight: 600;
+}
+
+QDialog#AutoUploadScheduleDialog QPushButton#SecondaryButton:hover {
+    background-color: #242C46;
+    border-color: #3E4C75;
+    color: #FFFFFF;
+}
+
+QDialog#AutoUploadScheduleDialog QPushButton#DangerButton {
+    background-color: #331B21;
+    border: 1px solid #7D2F3A;
+    border-radius: 8px;
+    padding: 6px 14px;
+    color: #F16D75;
+    font-weight: 600;
+}
+
+QDialog#AutoUploadScheduleDialog QPushButton#DangerButton:hover {
+    background-color: #45212A;
+    border-color: #A33D4B;
+    color: #FFA3A9;
+}
+
+QDialog#AutoUploadScheduleDialog QPushButton#PrimaryButton {
+    background-color: #6366F1;
+    border: 1px solid #7C83FF;
+    border-radius: 8px;
+    padding: 6px 16px;
+    color: #FFFFFF;
+    font-weight: 600;
+}
+
+QDialog#AutoUploadScheduleDialog QPushButton#PrimaryButton:hover {
+    background-color: #7174F8;
+}
+
+QDialog#AutoUploadScheduleDialog QPushButton#PrimaryButton:disabled {
+    background-color: #242B40;
+    border-color: #2E3752;
+    color: #64748B;
+}
+
+QWidget#UQCellHost,
+QWidget#HistoryCellHost {
+    background: transparent;
+    border: none;
+}
+
+QLabel#UQThumbLabel,
+QLabel#UQChannelAvatarLabel,
+QLabel#UHThumbLabel,
+QLabel#UHChannelAvatarLabel {
+    background: transparent;
+    border: none;
+}
+
+QLabel#UQCellPctLabel {
+    background: transparent;
+    font-size: 11px;
+    font-weight: 600;
+    min-width: 34px;
 }

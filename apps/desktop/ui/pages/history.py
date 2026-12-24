@@ -36,6 +36,7 @@ from services.worker_manager import WorkerManager
 from ui.components import StatusBadge
 from ui.components.channel_widgets import (
     ChannelKpiCard,
+    DangerConfirmDialog,
     make_channel_avatar_icon,
     render_channel_avatar_pixmap,
 )
@@ -54,7 +55,7 @@ from ui.components.quick_upload_widgets import (
     make_vdivider,
 )
 from ui.components.template_widgets import TemplateElidedLabel
-from ui.i18n import tr
+from ui.i18n import get_language, tr
 from ui.styles.theme_manager import is_light_theme
 from ytbs_workers.scheduling import detect_system_iana_timezone, format_utc_in_timezone
 
@@ -218,6 +219,14 @@ class HistoryPage(QWidget):
         self._refresh_btn.setObjectName("SecondaryButton")
         self._refresh_btn.clicked.connect(self.refresh)
 
+        self.delete_btn = QPushButton(tr("Delete Record"))
+        self.delete_btn.setObjectName("DangerButton")
+        self.delete_btn.setEnabled(False)
+        self.delete_btn.setToolTip(
+            tr("Delete selected upload record(s) and any linked Publishing Calendar entries")
+        )
+        self.delete_btn.clicked.connect(self._delete_selected)
+
         self.open_url_btn = QPushButton(tr("Open YouTube URL"))
         self.open_url_btn.setObjectName("PrimaryButton")
         self.open_url_btn.setEnabled(False)
@@ -225,6 +234,7 @@ class HistoryPage(QWidget):
 
         actions.addWidget(self._export_btn)
         actions.addWidget(self._refresh_btn)
+        actions.addWidget(self.delete_btn)
         actions.addWidget(make_vdivider())
         actions.addWidget(self.open_url_btn)
         header.addLayout(actions)
@@ -496,6 +506,8 @@ class HistoryPage(QWidget):
             if hi is not None:
                 hi.setTextAlignment(Qt.AlignmentFlag.AlignCenter)
 
+        self._table.setContextMenuPolicy(Qt.ContextMenuPolicy.CustomContextMenu)
+        self._table.customContextMenuRequested.connect(self._on_table_context_menu)
         self._table.itemSelectionChanged.connect(self._load_selected_details)
         t_lay.addWidget(self._table, 1)
         splitter.addWidget(table_card)
@@ -827,6 +839,7 @@ class HistoryPage(QWidget):
         muted = "#64748B" if light else "#8B95A5"
         self._export_btn.setIcon(make_icon("export", fg, 14))
         self._refresh_btn.setIcon(make_icon("refresh", fg, 14))
+        self.delete_btn.setIcon(make_icon("trash", "#DC2626" if light else "#F16D75", 14))
         self.open_url_btn.setIcon(make_icon("video", "#FFFFFF", 14))
         self._copy_id_btn.setIcon(make_icon("copy", fg, 12))
         self._copy_url_btn.setIcon(make_icon("link", fg, 12))
@@ -840,6 +853,7 @@ class HistoryPage(QWidget):
         )
 
     def refresh_theme(self) -> None:
+        self._last_table_render_fp = None
         self._sync_icons()
         for card in (
             self._kpi_total,
@@ -850,7 +864,7 @@ class HistoryPage(QWidget):
             if hasattr(card, "refresh_theme"):
                 card.refresh_theme()
         if self._tasks:
-            self._populate_table(preserve_selection=True)
+            self._populate_table(preserve_selection=True, force_rebuild=True)
         if self._current_bundle:
             self._render_status_bundle(self._current_bundle)
         if self._current_logs:
@@ -984,6 +998,8 @@ class HistoryPage(QWidget):
             ap = str(p.get("avatar_cache_path") or "").strip()
             if cid and ap:
                 avatars[cid] = ap
+        if avatars == self._channel_avatars:
+            return
         self._channel_avatars = avatars
         if self._channels_by_id:
             self._rebuild_channel_filter(list(self._channels_by_id.values()))
@@ -1131,7 +1147,7 @@ class HistoryPage(QWidget):
     @staticmethod
     def _wrap_badge(text: str, status_key: str, tooltip: str = "") -> QWidget:
         host = QWidget()
-        host.setStyleSheet("background: transparent;")
+        host.setObjectName("HistoryCellHost")
         lay = QHBoxLayout(host)
         lay.setContentsMargins(2, 2, 2, 2)
         lay.setAlignment(Qt.AlignmentFlag.AlignCenter)
@@ -1153,7 +1169,7 @@ class HistoryPage(QWidget):
         pending_tasks: list[tuple[str, str, str, float | int | None]],
     ) -> QWidget:
         wrap = QWidget()
-        wrap.setStyleSheet("background: transparent;")
+        wrap.setObjectName("HistoryCellHost")
         lay = QHBoxLayout(wrap)
         lay.setContentsMargins(4, 4, 6, 4)
         lay.setSpacing(7)
@@ -1163,7 +1179,6 @@ class HistoryPage(QWidget):
         img_lbl.setObjectName("UHThumbLabel")
         img_lbl.setFixedSize(tw, th)
         img_lbl.setAlignment(Qt.AlignmentFlag.AlignCenter)
-        img_lbl.setStyleSheet("background: transparent; border: none;")
 
         tp, vp, dur = self._lookup_task_thumb_and_video(t)
         loaded_pm = QPixmap()
@@ -1209,7 +1224,7 @@ class HistoryPage(QWidget):
 
     def _make_channel_cell(self, ch_name: str, ch_id: str) -> QWidget:
         wrap = QWidget()
-        wrap.setStyleSheet("background: transparent;")
+        wrap.setObjectName("HistoryCellHost")
         lay = QHBoxLayout(wrap)
         lay.setContentsMargins(4, 4, 6, 4)
         lay.setSpacing(6)
@@ -1217,7 +1232,6 @@ class HistoryPage(QWidget):
         av_lbl = QLabel()
         av_lbl.setObjectName("UHChannelAvatarLabel")
         av_lbl.setFixedSize(22, 22)
-        av_lbl.setStyleSheet("background: transparent; border: none;")
         av_lbl.setPixmap(
             render_channel_avatar_pixmap(
                 ch_name or "?",
@@ -1281,93 +1295,127 @@ class HistoryPage(QWidget):
                         pass
         self._refresh_hero_thumb()
 
-    def _populate_table(self, *, preserve_selection: bool = False) -> None:
+    def _populate_table(self, *, preserve_selection: bool = False, force_rebuild: bool = False) -> None:
+        render_fp = (
+            bool(is_light_theme()),
+            get_language(),
+            tuple(
+                (
+                    str(t.get("id") or ""),
+                    bool(t.get("is_simulated", False)),
+                    str(t.get("title") or ""),
+                    str(t.get("video_filename") or ""),
+                    str(t.get("channel_id") or ""),
+                    str(t.get("channel_name") or ""),
+                    self._channel_avatars.get(str(t.get("channel_id") or ""), ""),
+                    str(t.get("thumbnail_file_path") or t.get("thumbnail_path") or ""),
+                    str(t.get("visibility") or ""),
+                    str(t.get("upload_stage") or t.get("state") or ""),
+                    str(t.get("verification_status") or ""),
+                    str(t.get("youtube_video_id") or ""),
+                    str(t.get("youtube_video_url") or ""),
+                    int(t.get("retry_count") or 0),
+                    str(t.get("error_message") or ""),
+                    str(t.get("completed_at") or t.get("updated_at") or ""),
+                    str(t.get("recovery_status") or ""),
+                )
+                for t in self._tasks
+            ),
+        )
+        if not force_rebuild and render_fp == getattr(self, "_last_table_render_fp", None):
+            return
+        self._last_table_render_fp = render_fp
+
         target_id = self._selected_task_id if preserve_selection else None
         self._thumb_gen += 1
         self._thumb_labels_by_key.clear()
         pending_thumbs: list[tuple[str, str, str, float | int | None]] = []
 
+        self._table.setUpdatesEnabled(False)
         self._table.blockSignals(True)
-        self._table.setRowCount(0)
-        self._table.setRowCount(len(self._tasks))
-        restore_row = -1
+        try:
+            self._table.setRowCount(0)
+            self._table.setRowCount(len(self._tasks))
+            restore_row = -1
 
-        for r, t in enumerate(self._tasks):
-            tid = str(t.get("id") or "")
-            if target_id and tid == target_id:
-                restore_row = r
+            for r, t in enumerate(self._tasks):
+                tid = str(t.get("id") or "")
+                if target_id and tid == target_id:
+                    restore_row = r
 
-            is_sim = bool(t.get("is_simulated", False))
-            self._table.setCellWidget(
-                r,
-                0,
-                self._wrap_badge(
-                    "SIM" if is_sim else "REAL",
-                    "simulated" if is_sim else "real",
-                    tooltip="Simulated" if is_sim else "Real YouTube Upload",
-                ),
-            )
+                is_sim = bool(t.get("is_simulated", False))
+                self._table.setCellWidget(
+                    r,
+                    0,
+                    self._wrap_badge(
+                        "SIM" if is_sim else "REAL",
+                        "simulated" if is_sim else "real",
+                        tooltip="Simulated" if is_sim else "Real YouTube Upload",
+                    ),
+                )
 
-            # Col 1: keep QTableWidgetItem for visualItemRect Shift/Ctrl click contract
-            vid_it = QTableWidgetItem("")
-            vid_it.setData(Qt.ItemDataRole.UserRole, tid)
-            vid_it.setToolTip(str(t.get("title") or t.get("video_filename") or ""))
-            self._table.setItem(r, 1, vid_it)
-            self._table.setCellWidget(r, 1, self._make_video_cell(t, pending_thumbs))
+                # Col 1: keep QTableWidgetItem for visualItemRect Shift/Ctrl click contract
+                vid_it = QTableWidgetItem("")
+                vid_it.setData(Qt.ItemDataRole.UserRole, tid)
+                vid_it.setToolTip(str(t.get("title") or t.get("video_filename") or ""))
+                self._table.setItem(r, 1, vid_it)
+                self._table.setCellWidget(r, 1, self._make_video_cell(t, pending_thumbs))
 
-            ch_id = str(t.get("channel_id") or "")
-            ch_name = str(t.get("channel_name") or "")
-            ch_it = QTableWidgetItem("")
-            ch_it.setData(Qt.ItemDataRole.UserRole, ch_name)
-            self._table.setItem(r, 2, ch_it)
-            self._table.setCellWidget(r, 2, self._make_channel_cell(ch_name, ch_id))
+                ch_id = str(t.get("channel_id") or "")
+                ch_name = str(t.get("channel_name") or "")
+                ch_it = QTableWidgetItem("")
+                ch_it.setData(Qt.ItemDataRole.UserRole, ch_name)
+                self._table.setItem(r, 2, ch_it)
+                self._table.setCellWidget(r, 2, self._make_channel_cell(ch_name, ch_id))
 
-            vis_txt = str(t.get("visibility", "")).capitalize()
-            self._table.setItem(r, 3, QTableWidgetItem(tr(vis_txt)))
+                vis_txt = str(t.get("visibility", "")).capitalize()
+                self._table.setItem(r, 3, QTableWidgetItem(tr(vis_txt)))
 
-            st = str(t.get("upload_stage") or t.get("state") or "")
-            self._table.setCellWidget(
-                r, 4, self._wrap_badge(_short_stage_label(st), st, tooltip=st.replace("_", " ").title())
-            )
+                st = str(t.get("upload_stage") or t.get("state") or "")
+                self._table.setCellWidget(
+                    r, 4, self._wrap_badge(_short_stage_label(st), st, tooltip=st.replace("_", " ").title())
+                )
 
-            ver = str(t.get("verification_status") or "not_verified")
-            ver_label, ver_key = _short_verification_label(ver)
-            self._table.setCellWidget(
-                r, 5, self._wrap_badge(ver_label, ver_key, tooltip=ver.replace("_", " ").title())
-            )
+                ver = str(t.get("verification_status") or "not_verified")
+                ver_label, ver_key = _short_verification_label(ver)
+                self._table.setCellWidget(
+                    r, 5, self._wrap_badge(ver_label, ver_key, tooltip=ver.replace("_", " ").title())
+                )
 
-            # Col 6: plain QTableWidgetItem YouTube Video ID (test_phase4_ui_qt.py contract)
-            yt_id_txt = str(t.get("youtube_video_id") or "—")
-            yt_it = QTableWidgetItem(yt_id_txt)
-            yt_it.setToolTip(str(t.get("youtube_video_id") or ""))
-            self._table.setItem(r, 6, yt_it)
+                # Col 6: plain QTableWidgetItem YouTube Video ID (test_phase4_ui_qt.py contract)
+                yt_id_txt = str(t.get("youtube_video_id") or "—")
+                yt_it = QTableWidgetItem(yt_id_txt)
+                yt_it.setToolTip(str(t.get("youtube_video_id") or ""))
+                self._table.setItem(r, 6, yt_it)
 
-            # Col 7 (hidden): YouTube URL
-            self._table.setItem(r, 7, QTableWidgetItem(str(t.get("youtube_video_url") or "—")))
+                # Col 7 (hidden): YouTube URL
+                self._table.setItem(r, 7, QTableWidgetItem(str(t.get("youtube_video_url") or "—")))
 
-            # Col 8: Retries
-            ret_it = QTableWidgetItem(str(t.get("retry_count", 0)))
-            ret_it.setTextAlignment(Qt.AlignmentFlag.AlignCenter)
-            self._table.setItem(r, 8, ret_it)
+                # Col 8: Retries
+                ret_it = QTableWidgetItem(str(t.get("retry_count", 0)))
+                ret_it.setTextAlignment(Qt.AlignmentFlag.AlignCenter)
+                self._table.setItem(r, 8, ret_it)
 
-            # Col 9: Completed timestamp or concise Error
-            err_msg = str(t.get("error_message") or "").strip()
-            if err_msg:
-                det_it = QTableWidgetItem(err_msg)
-                det_it.setToolTip(err_msg)
-                det_it.setForeground(QColor("#DC2626" if is_light_theme() else "#F16D75"))
-            else:
-                raw_ts = t.get("completed_at") or t.get("updated_at") or ""
-                det_it = QTableWidgetItem(_format_short_ts(raw_ts))
-                det_it.setToolTip(str(raw_ts))
-            self._table.setItem(r, 9, det_it)
+                # Col 9: Completed timestamp or concise Error
+                err_msg = str(t.get("error_message") or "").strip()
+                if err_msg:
+                    det_it = QTableWidgetItem(err_msg)
+                    det_it.setToolTip(err_msg)
+                    det_it.setForeground(QColor("#DC2626" if is_light_theme() else "#F16D75"))
+                else:
+                    raw_ts = t.get("completed_at") or t.get("updated_at") or ""
+                    det_it = QTableWidgetItem(_format_short_ts(raw_ts))
+                    det_it.setToolTip(str(raw_ts))
+                self._table.setItem(r, 9, det_it)
 
-            # Col 10 & 11 (hidden): Duration & Recovery
-            self._table.setItem(r, 10, QTableWidgetItem(self._format_duration(t)))
-            rec_st = str(t.get("recovery_status") or "none")
-            self._table.setItem(r, 11, QTableWidgetItem(_short_recovery_label(rec_st)))
+                # Col 10 & 11 (hidden): Duration & Recovery
+                self._table.setItem(r, 10, QTableWidgetItem(self._format_duration(t)))
+                rec_st = str(t.get("recovery_status") or "none")
+                self._table.setItem(r, 11, QTableWidgetItem(_short_recovery_label(rec_st)))
+        finally:
+            self._table.blockSignals(False)
+            self._table.setUpdatesEnabled(True)
 
-        self._table.blockSignals(False)
         if restore_row >= 0:
             self._table.selectRow(restore_row)
         elif self._tasks:
@@ -1386,6 +1434,167 @@ class HistoryPage(QWidget):
         if 0 <= row < len(self._tasks):
             return self._tasks[row]
         return None
+
+    def _selected_tasks(self) -> list[dict[str, Any]]:
+        sel_model = self._table.selectionModel()
+        if sel_model is None:
+            single = self._selected_task()
+            return [single] if single else []
+        rows = sorted({idx.row() for idx in sel_model.selectedRows()})
+        tasks = [self._tasks[r] for r in rows if 0 <= r < len(self._tasks)]
+        if not tasks:
+            single = self._selected_task()
+            if single:
+                tasks.append(single)
+        return tasks
+
+    def _sync_delete_button(self, count: int) -> None:
+        self.delete_btn.setEnabled(count > 0)
+        if count > 1:
+            self.delete_btn.setText(tr(f"Delete Records ({count})"))
+        else:
+            self.delete_btn.setText(tr("Delete Record"))
+
+    def keyPressEvent(self, event) -> None:  # noqa: N802
+        if event.key() == Qt.Key.Key_Delete and self._table.hasFocus():
+            if self._selected_tasks():
+                self._delete_selected()
+                return
+        super().keyPressEvent(event)
+
+    def _on_table_context_menu(self, pos) -> None:
+        item = self._table.itemAt(pos)
+        row = item.row() if item is not None else self._table.rowAt(pos.y())
+        if row < 0 or row >= len(self._tasks):
+            return
+        sel_rows = (
+            {idx.row() for idx in self._table.selectionModel().selectedRows()}
+            if self._table.selectionModel() is not None
+            else set()
+        )
+        if row not in sel_rows:
+            self._table.selectRow(row)
+        selected = self._selected_tasks()
+        if not selected:
+            return
+        single = selected[0] if len(selected) == 1 else None
+        menu = QMenu(self)
+        act_open = None
+        act_copy_id = None
+        act_copy_url = None
+        if single is not None:
+            has_url = bool(single.get("youtube_video_url"))
+            has_id = bool(single.get("youtube_video_id"))
+            act_open = menu.addAction(tr("Open YouTube URL"))
+            act_open.setEnabled(has_url)
+            act_copy_id = menu.addAction(tr("Copy ID"))
+            act_copy_id.setEnabled(has_id)
+            act_copy_url = menu.addAction(tr("Copy URL"))
+            act_copy_url.setEnabled(has_url)
+            menu.addSeparator()
+        del_lbl = tr("Delete Record") if len(selected) == 1 else tr(f"Delete Records ({len(selected)})")
+        del_color = "#DC2626" if is_light_theme() else "#F16D75"
+        act_del = menu.addAction(make_icon("trash", del_color, 13), del_lbl)
+        chosen = menu.exec(self._table.viewport().mapToGlobal(pos))
+        if chosen is None:
+            return
+        if act_open is not None and chosen == act_open:
+            self._open_selected_url()
+        elif act_copy_id is not None and chosen == act_copy_id:
+            self._copy_youtube_id()
+        elif act_copy_url is not None and chosen == act_copy_url:
+            self._copy_youtube_url()
+        elif chosen == act_del:
+            self._delete_tasks(selected)
+
+    def _delete_selected(self) -> None:
+        tasks = self._selected_tasks()
+        if not tasks:
+            self._notify(tr("Select at least one upload record to delete."), True)
+            return
+        self._delete_tasks(tasks)
+
+    def _delete_tasks(self, tasks: list[dict[str, Any]]) -> None:
+        unique: list[dict[str, Any]] = []
+        seen: set[str] = set()
+        for t in tasks:
+            tid = str(t.get("id") or "")
+            if tid and tid not in seen:
+                seen.add(tid)
+                unique.append(t)
+        if not unique:
+            return
+
+        total = len(unique)
+        if total == 1:
+            t0 = unique[0]
+            label = str(t0.get("title") or t0.get("video_filename") or t0.get("id") or "")
+            heading = tr(f"Delete '{label}'?")
+            msg = tr(
+                "This permanently deletes the upload history record and any linked "
+                "Publishing Calendar entry. Local video files and already uploaded "
+                "YouTube videos are not deleted."
+            )
+            confirm_txt = tr("Delete Record")
+        else:
+            heading = tr(f"Delete {total} selected upload records?")
+            msg = tr(
+                "This permanently deletes the selected upload history records and any linked "
+                "Publishing Calendar entries. Local video files and already uploaded "
+                "YouTube videos are not deleted."
+            )
+            confirm_txt = tr(f"Delete {total} Records")
+
+        dlg = DangerConfirmDialog(
+            title=tr("Delete Upload Record"),
+            heading=heading,
+            message=msg,
+            confirm_button_text=confirm_txt,
+            parent=self,
+        )
+        if dlg.exec() != DangerConfirmDialog.DialogCode.Accepted:
+            return
+
+        state = {"done": 0, "ok": 0, "cal_deleted": 0, "errors": []}
+
+        def _on_one(ok: bool, res: Any = None, err: str = "") -> None:
+            state["done"] += 1
+            if ok:
+                state["ok"] += 1
+                if isinstance(res, dict) and res.get("deleted_publication_id"):
+                    state["cal_deleted"] += 1
+            elif err:
+                state["errors"].append(err)
+            if state["done"] >= total:
+                if state["errors"]:
+                    self._notify(
+                        tr(
+                            f"Deleted {state['ok']}/{total} record(s). Error: {state['errors'][0]}"
+                        ),
+                        True,
+                    )
+                elif state["cal_deleted"] > 0:
+                    self._notify(
+                        tr(
+                            f"Deleted {state['ok']} record(s) and {state['cal_deleted']} linked calendar entry/entries."
+                        )
+                    )
+                else:
+                    self._notify(
+                        tr("Upload record deleted.")
+                        if total == 1
+                        else tr(f"Deleted {state['ok']} records.")
+                    )
+                self._selected_task_id = None
+                self._load_history()
+
+        for task in unique:
+            self._core.call_async(
+                "DELETE_TASK",
+                {"id": task["id"]},
+                on_success=lambda r: _on_one(True, res=r),
+                on_error=lambda err: _on_one(False, err=str(err)),
+            )
 
     def _refresh_hero_thumb(self) -> None:
         t = self._insp_hero_task
@@ -1466,6 +1675,8 @@ class HistoryPage(QWidget):
             self._tab_btns[idx].setText(tr(base))
 
     def _load_selected_details(self) -> None:
+        selected_count = len(self._selected_tasks())
+        self._sync_delete_button(selected_count)
         task = self._selected_task()
         self._insp_hero_task = task
         self._selected_task_id = str(task.get("id") or "") if task else None

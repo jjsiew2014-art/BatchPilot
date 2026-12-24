@@ -6,7 +6,7 @@ import json
 import math
 import time
 import uuid
-from datetime import datetime, timezone
+from datetime import date, datetime, timedelta, timezone
 from pathlib import Path
 from typing import Any
 from zoneinfo import ZoneInfo
@@ -121,7 +121,7 @@ from ui.pages.quick_upload_views import (
     build_quick_upload_tutorial_steps,
     build_schedule_step,
 )
-from ui.dialogs import BatchRenameDialog
+from ui.dialogs import BatchRenameDialog, ReuseDetailsDialog, SavePresetDialog
 from ui.i18n import get_language, tr
 from ui.styles.theme_manager import is_light_theme
 from ytbs_workers.scheduling import (
@@ -147,9 +147,13 @@ from .quick_upload_helpers import (
     compute_selected_duplicate_keys,
     compute_tags_char_count,
     convert_chinese_script,
+    has_meaningful_rename_rule,
+    parse_json_list_field,
     parse_tags_text,
     render_quick_template,
     resolve_item_effective,
+    resolve_preset_auto_upload_local,
+    resolve_relative_schedule_dates,
     validate_quick_batch,
 )
 
@@ -259,6 +263,10 @@ class QuickUploadPage(QWidget):
         self._schedule_preview: dict[str, Any] | None = None
 
         self._active_draft_id: str | None = None
+        self._active_preset_id: str | None = None
+        self._active_preset_name: str = ""
+        self._active_draft_name: str = ""
+        self._last_batch_rename_rule: dict[str, Any] | None = None
         self._active_batch_id: str | None = None
         self._active_batch_run_id: str | None = None
         self._active_task_ids: list[str] = []
@@ -356,27 +364,26 @@ class QuickUploadPage(QWidget):
         title_col.addWidget(self._header_sub)
         hb_lay.addLayout(title_col, 1)
 
-        self._drafts_combo = QComboBox()
-        self._drafts_combo.setMinimumWidth(150)
-        self._drafts_combo.setMaximumWidth(210)
-        self._drafts_combo.setToolTip("Select a saved Batch Upload draft to load or delete.")
-        self._drafts_combo.currentIndexChanged.connect(self._update_draft_buttons_state)
+        self._active_preset_badge = QLabel("")
+        self._active_preset_badge.setObjectName("ActivePresetBadge")
+        self._active_preset_badge.setVisible(False)
+        self._style_active_preset_badge()
 
-        self.load_draft_btn = QPushButton("Load Draft")
-        self.load_draft_btn.setObjectName("SecondaryButton")
-        self.load_draft_btn.setToolTip("Restore configuration and per-video overrides from the selected draft.")
-        self.load_draft_btn.clicked.connect(self._load_selected_draft)
+        self.reuse_details_btn = QPushButton("Batch Presets")
+        self.reuse_details_btn.setObjectName("SecondaryButton")
+        self.reuse_details_btn.setIcon(make_icon("copy", "#CBD5E1", 13))
+        self.reuse_details_btn.setToolTip(
+            "Apply a saved category preset, workspace draft, or recent upload's details to this batch."
+        )
+        self.reuse_details_btn.clicked.connect(self._open_reuse_details_dialog)
 
-        self.delete_draft_btn = QPushButton()
-        self.delete_draft_btn.setObjectName("DangerGhostButton")
-        self.delete_draft_btn.setIcon(make_icon("trash", "#A3B0C2", 14))
-        self.delete_draft_btn.setToolTip("Delete the selected saved draft.")
-        self.delete_draft_btn.clicked.connect(self._delete_selected_draft)
-
-        self.header_save_draft_btn = QPushButton("Save Draft")
+        self.header_save_draft_btn = QPushButton("Save Preset")
         self.header_save_draft_btn.setObjectName("SecondaryButton")
         self.header_save_draft_btn.setIcon(make_icon("save", "#CBD5E1", 13))
-        self.header_save_draft_btn.clicked.connect(self._save_draft)
+        self.header_save_draft_btn.setToolTip(
+            "Save current settings as a reusable category preset or snapshot this workspace as a draft."
+        )
+        self.header_save_draft_btn.clicked.connect(self._open_save_preset_dialog)
 
         self.tutorial_btn = QPushButton("Tutorial")
         self.tutorial_btn.setObjectName("TutorialBtn")
@@ -385,9 +392,8 @@ class QuickUploadPage(QWidget):
         self.tutorial_btn.setToolTip("Replay the interactive Batch Upload walkthrough tutorial.")
         self.tutorial_btn.clicked.connect(lambda: self.start_tutorial(manual=True))
 
-        hb_lay.addWidget(self._drafts_combo)
-        hb_lay.addWidget(self.load_draft_btn)
-        hb_lay.addWidget(self.delete_draft_btn)
+        hb_lay.addWidget(self._active_preset_badge)
+        hb_lay.addWidget(self.reuse_details_btn)
         hb_lay.addWidget(self.header_save_draft_btn)
         hb_lay.addWidget(make_vdivider())
         hb_lay.addWidget(self.tutorial_btn)
@@ -526,7 +532,6 @@ class QuickUploadPage(QWidget):
         self.start_batch_btn.setVisible(idx == 1)
         self.back_schedule_btn.setVisible(idx == 2 and not is_running)
         self.new_batch_btn.setVisible(idx == 2 and is_finished)
-        self.save_draft_btn.setVisible(idx in (0, 1))
         self.stop_batch_btn.setVisible(is_running)
 
         if idx != 0 and hasattr(self, "insp_video_player"):
@@ -534,10 +539,12 @@ class QuickUploadPage(QWidget):
         if idx == 1:
             self._refresh_immediate_summary_table()
             self._refresh_schedule_preview()
+            self._refresh_auto_upload_status()
             if self.vis_schedule.isChecked():
                 self._refresh_schedule_monthly_calendar()
         elif idx == 2:
             self._refresh_progress_panel()
+        self._update_sticky_review()
 
     def hideEvent(self, event) -> None:  # noqa: N802
         if hasattr(self, "insp_video_player"):
@@ -846,7 +853,7 @@ class QuickUploadPage(QWidget):
         self._publish_elapsed_lbl.setText(tr(f"Elapsed: {hrs:02d}:{mins:02d}:{secs:02d}"))
 
     def start_tutorial(self, *, manual: bool = False) -> None:
-        """Launch the 7-step interactive Spotlight Tutorial overlay."""
+        """Launch the 8-step interactive Spotlight Tutorial overlay."""
         host = self.window() or self
         if self._tutorial_overlay is None or self._tutorial_overlay.parentWidget() is not host:
             self._tutorial_overlay = TutorialOverlay(host)
@@ -861,10 +868,13 @@ class QuickUploadPage(QWidget):
 
     def _start_new_batch_from_publish(self) -> None:
         self._active_batch_run_id = None
+        self._active_draft_id = None
+        self._active_draft_name = ""
         self._active_task_ids.clear()
         self._task_rows.clear()
         self.bottom_progress_container.setVisible(False)
         self._batch_status_badge.set_status("Idle", "idle")
+        self._update_active_preset_badge()
         self.set_step(0)
         self._update_sticky_review()
 
@@ -932,11 +942,6 @@ class QuickUploadPage(QWidget):
         self.back_schedule_btn.setObjectName("SecondaryButton")
         self.back_schedule_btn.clicked.connect(lambda: self.set_step(1))
 
-        self.save_draft_btn = QPushButton("Save as Draft")
-        self.save_draft_btn.setObjectName("SecondaryButton")
-        self.save_draft_btn.setIcon(make_icon("save", "#CBD5E1", 14))
-        self.save_draft_btn.clicked.connect(self._save_draft)
-
         self.continue_schedule_btn = QPushButton("Continue to Visibility >")
         self.continue_schedule_btn.setObjectName("PrimaryButton")
         self.continue_schedule_btn.setMinimumHeight(36)
@@ -974,7 +979,6 @@ class QuickUploadPage(QWidget):
 
         row2.addWidget(self.back_prepare_btn)
         row2.addWidget(self.back_schedule_btn)
-        row2.addWidget(self.save_draft_btn)
         row2.addWidget(self.send_to_queue_btn)
         row2.addWidget(self.continue_schedule_btn)
         row2.addWidget(self.start_batch_btn)
@@ -987,6 +991,47 @@ class QuickUploadPage(QWidget):
     def refresh(self) -> None:
         self.refresh_channels_non_destructive()
         self._reload_drafts_combo()
+
+    def refresh_on_show(self) -> None:
+        """Non-blocking async refresh used when switching to Batch Upload via the sidebar."""
+        state: dict[str, Any] = {"channels": None, "profiles": None}
+
+        def _maybe_apply_channels() -> None:
+            if state["channels"] is None or state["profiles"] is None:
+                return
+            try:
+                _ = self.isVisible()
+            except RuntimeError:
+                return
+            self._apply_channels_and_profiles(state["channels"], state["profiles"])
+
+        self._core.call_async(
+            "LIST_CHANNELS",
+            {},
+            on_success=lambda res: (
+                state.__setitem__("channels", list((res or {}).get("channels") or [])),
+                _maybe_apply_channels(),
+            ),
+            on_error=lambda exc: self._notify(f"Failed loading channels: {exc}", True),
+        )
+        self._core.call_async(
+            "LIST_BROWSER_PROFILES",
+            {},
+            on_success=lambda res: (
+                state.__setitem__("profiles", list((res or {}).get("profiles") or [])),
+                _maybe_apply_channels(),
+            ),
+            on_error=lambda _e: (
+                state.__setitem__("profiles", []),
+                _maybe_apply_channels(),
+            ),
+        )
+        self._core.call_async(
+            "LIST_QUICK_UPLOAD_DRAFTS",
+            {},
+            on_success=lambda res: self._apply_drafts(list((res or {}).get("drafts") or [])),
+            on_error=lambda _e: self._apply_drafts([]),
+        )
 
     def _read_saved_ui_settings(self) -> dict[str, Any]:
         try:
@@ -1009,22 +1054,53 @@ class QuickUploadPage(QWidget):
     def refresh_channels_non_destructive(self) -> None:
         try:
             res = self._core.call("LIST_CHANNELS", {})
-            self._channels = list(res.get("channels") or [])
+            channels = list(res.get("channels") or [])
         except Exception as exc:
             self._notify(f"Failed loading channels: {exc}", True)
             return
 
         try:
             pres = self._core.call("LIST_BROWSER_PROFILES", {})
-            self._channel_profiles_by_id = {
-                str(p["channel_id"]): p for p in (pres.get("profiles") or [])
-            }
+            profiles = list(pres.get("profiles") or [])
         except Exception:
-            self._channel_profiles_by_id = {}
+            profiles = []
+
+        self._apply_channels_and_profiles(channels, profiles)
+
+    def _apply_channels_and_profiles(
+        self,
+        channels: list[dict[str, Any]],
+        profiles: list[dict[str, Any]],
+    ) -> None:
+        self._channels = channels
+        self._channel_profiles_by_id = {
+            str(p["channel_id"]): p for p in profiles if p.get("channel_id")
+        }
 
         self._channel_search_edit.setVisible(len(self._channels) > 4)
 
         current_cid = self.channel_combo.currentData()
+        ch_fp = (
+            bool(is_light_theme()),
+            tuple(
+                (
+                    str(c.get("id") or ""),
+                    str(c.get("name") or ""),
+                    bool(c.get("is_enabled", True)),
+                    str(self._channel_avatar_path(str(c.get("id") or "")) or ""),
+                    str((self._channel_profiles_by_id.get(str(c.get("id") or "")) or {}).get("auth_status") or ""),
+                )
+                for c in self._channels
+            ),
+        )
+        if (
+            current_cid
+            and ch_fp == getattr(self, "_last_channels_combo_fp", None)
+            and self.channel_combo.count() == len(self._channels)
+        ):
+            return
+        self._last_channels_combo_fp = ch_fp
+
         saved_cid = ""
         if not current_cid:
             saved_settings = self._read_saved_ui_settings()
@@ -1078,40 +1154,57 @@ class QuickUploadPage(QWidget):
     def _reload_drafts_combo(self) -> None:
         try:
             res = self._core.call("LIST_QUICK_UPLOAD_DRAFTS", {})
-            self._drafts = list(res.get("drafts") or [])
+            drafts = list(res.get("drafts") or [])
         except Exception:
-            self._drafts = []
+            drafts = []
+        self._apply_drafts(drafts)
 
-        self._drafts_combo.clear()
-        self._drafts_combo.addItem("Saved Drafts…", "")
-        for d in self._drafts:
-            ts = str(d.get("updated_at") or "")[:16].replace("T", " ")
-            self._drafts_combo.addItem(f"{d['name']} ({ts})", d["id"])
+    def _style_active_preset_badge(self) -> None:
+        if not hasattr(self, "_active_preset_badge"):
+            return
+        self._active_preset_badge.setProperty("_ytbs_self_themed", True)
+        light = is_light_theme()
+        bg = "#EEF2FF" if light else "#1E2240"
+        fg = "#4338CA" if light else "#C7D2FE"
+        bd = "#C7D2FE" if light else "#4338CA"
+        self._active_preset_badge.setStyleSheet(
+            f"font-size: 11px; font-weight: 600; color: {fg}; background: {bg}; "
+            f"border: 1px solid {bd}; border-radius: 10px; padding: 3px 9px;"
+        )
+
+    def _update_active_preset_badge(self) -> None:
+        if not hasattr(self, "_active_preset_badge"):
+            return
+        self._style_active_preset_badge()
+        if self._active_preset_id and self._active_preset_name:
+            self._active_preset_badge.setText(f"{tr('Preset')}: {self._active_preset_name}")
+            self._active_preset_badge.setVisible(True)
+        elif self._active_draft_id and self._active_draft_name:
+            self._active_preset_badge.setText(f"{tr('Draft')}: {self._active_draft_name}")
+            self._active_preset_badge.setVisible(True)
+        else:
+            self._active_preset_badge.setVisible(False)
+
+    def _apply_drafts(self, drafts: list[dict[str, Any]]) -> None:
+        self._drafts = drafts
         self._update_draft_buttons_state()
 
     def _update_draft_buttons_state(self) -> None:
-        has_sel = bool(self._drafts_combo.currentData())
         frozen = bool(self._active_batch_run_id) or self._submitting
-        self.load_draft_btn.setEnabled(has_sel and not frozen)
-        self.delete_draft_btn.setEnabled(has_sel and not frozen)
+        if hasattr(self, "reuse_details_btn"):
+            self.reuse_details_btn.setEnabled(not frozen)
+        if hasattr(self, "header_save_draft_btn"):
+            self.header_save_draft_btn.setEnabled(not frozen)
 
     def _set_upload_freeze_state(self, frozen: bool) -> None:
         """Freeze Quick Upload Prepare & Schedule controls during batch upload except Publish & Stop."""
         self._splitter.setEnabled(not frozen)
         if hasattr(self, "_schedule_step"):
             self._schedule_step.setEnabled(not frozen)
-        self._drafts_combo.setEnabled(not frozen)
-        if frozen:
-            self.load_draft_btn.setEnabled(False)
-            self.delete_draft_btn.setEnabled(False)
-            self.save_draft_btn.setEnabled(False)
-            if hasattr(self, "header_save_draft_btn"):
-                self.header_save_draft_btn.setEnabled(False)
-        else:
-            self._update_draft_buttons_state()
-            self.save_draft_btn.setEnabled(True)
-            if hasattr(self, "header_save_draft_btn"):
-                self.header_save_draft_btn.setEnabled(True)
+        if hasattr(self, "reuse_details_btn"):
+            self.reuse_details_btn.setEnabled(not frozen)
+        if hasattr(self, "header_save_draft_btn"):
+            self.header_save_draft_btn.setEnabled(not frozen)
 
     def _current_channel_record(self) -> dict[str, Any] | None:
         cid = self.channel_combo.currentData()
@@ -1944,9 +2037,98 @@ class QuickUploadPage(QWidget):
                 else "unset"
             )
             or "unset",
+            auto_upload_enabled=bool(
+                hasattr(self, "auto_upload_enable_cb") and self.auto_upload_enable_cb.isChecked()
+            ),
+            auto_upload_at_utc=self._compute_auto_upload_utc_iso(),
+            auto_upload_timezone=self._system_timezone,
             cooldown_min_sec=int(self.cooldown_min_spin.value()),
             cooldown_max_sec=int(self.cooldown_max_spin.value()),
         )
+
+    def _compute_auto_upload_utc_iso(self) -> str | None:
+        if not hasattr(self, "auto_upload_enable_cb") or not self.auto_upload_enable_cb.isChecked():
+            return None
+        d = self.auto_upload_date.date()
+        t = self.auto_upload_time.time()
+        try:
+            local_tz = datetime.now().astimezone().tzinfo or timezone.utc
+            dt_local = datetime(d.year(), d.month(), d.day(), t.hour(), t.minute(), 0, tzinfo=local_tz)
+            return dt_local.astimezone(timezone.utc).isoformat().replace("+00:00", "Z")
+        except Exception:
+            return None
+
+    def _on_auto_upload_toggled(self, checked: bool) -> None:
+        if hasattr(self, "_auto_upload_body"):
+            self._auto_upload_body.setVisible(bool(checked))
+        self._refresh_auto_upload_status()
+        self._update_sticky_review()
+
+    def _on_auto_upload_changed(self, *_args) -> None:
+        self._refresh_auto_upload_status()
+        self._update_sticky_review()
+
+    def _apply_auto_upload_preset(self, key: str) -> None:
+        now_local = datetime.now().astimezone()
+        if key == "plus_30m":
+            target = (now_local + timedelta(minutes=30)).replace(second=0, microsecond=0)
+        elif key == "plus_1h":
+            target = (now_local + timedelta(hours=1)).replace(second=0, microsecond=0)
+        elif key == "tonight_23":
+            target = now_local.replace(hour=23, minute=0, second=0, microsecond=0)
+            if target <= now_local + timedelta(minutes=2):
+                target += timedelta(days=1)
+        elif key == "tomorrow_02":
+            target = (now_local + timedelta(days=1)).replace(hour=2, minute=0, second=0, microsecond=0)
+        else:
+            return
+        self.auto_upload_date.blockSignals(True)
+        self.auto_upload_time.blockSignals(True)
+        self.auto_upload_date.setDate(QDate(target.year, target.month, target.day))
+        self.auto_upload_time.setTime(QTime(target.hour, target.minute))
+        self.auto_upload_date.blockSignals(False)
+        self.auto_upload_time.blockSignals(False)
+        self._refresh_auto_upload_status()
+        self._update_sticky_review()
+
+    def _refresh_auto_upload_status(self) -> None:
+        if not hasattr(self, "_auto_upload_status_lbl"):
+            return
+        if not self.auto_upload_enable_cb.isChecked():
+            self._auto_upload_status_lbl.setText("")
+            return
+        utc_iso = self._compute_auto_upload_utc_iso()
+        if not utc_iso:
+            self._auto_upload_status_lbl.setText(tr("Select a valid date and time."))
+            self._auto_upload_status_lbl.setStyleSheet("font-size: 11px; color: #F16D75;")
+            return
+        try:
+            target_utc = datetime.fromisoformat(utc_iso.replace("Z", "+00:00"))
+            delta = target_utc - datetime.now(timezone.utc)
+            mins = int(delta.total_seconds() // 60)
+            if mins < 1:
+                self._auto_upload_status_lbl.setText(
+                    tr("Auto-Upload Start Time must be at least 1 minute in the future.")
+                )
+                self._auto_upload_status_lbl.setStyleSheet("font-size: 11px; color: #F16D75;")
+                return
+            hrs, rem = divmod(mins, 60)
+            days, hrs = divmod(hrs, 24)
+            if days > 0:
+                cd_txt = f"{days}d {hrs}h {rem}m"
+            elif hrs > 0:
+                cd_txt = f"{hrs}h {rem}m"
+            else:
+                cd_txt = f"{rem}m"
+            local_str = target_utc.astimezone().strftime("%Y-%m-%d %H:%M")
+            self._auto_upload_status_lbl.setText(
+                tr(f"Starts {local_str} (in {cd_txt}) · Silent background mode")
+            )
+            self._auto_upload_status_lbl.setStyleSheet(
+                "font-size: 11px; color: #6366F1;" if is_light_theme() else "font-size: 11px; color: #A5AAFF;"
+            )
+        except Exception:
+            self._auto_upload_status_lbl.setText("")
 
     # --- Section 02 Actions ---
     def _open_channel_login(self) -> None:
@@ -4062,6 +4244,17 @@ class QuickUploadPage(QWidget):
 
         if first_updated_key is not None and self._focused_item_key not in updated_keys:
             self._focused_item_key = first_updated_key
+        candidate_rule = {
+            "fixed_prefix_01": eff_p1_in,
+            "fixed_prefix_02": eff_p2_in,
+            "suffix": suffix,
+            "remove_text": remove_text,
+            "replace_with": replace_with,
+            "strip_leading_numbers": bool(strip_leading_numbers),
+            "use_regex": bool(use_regex),
+        }
+        if has_meaningful_rename_rule(candidate_rule):
+            self._last_batch_rename_rule = candidate_rule
         self._recompute_and_refresh_tables()
         self._update_template_preview()
         return updated
@@ -4078,6 +4271,7 @@ class QuickUploadPage(QWidget):
             it["fixed_prefix"] = ""
             it["fixed_suffix"] = ""
             updated += 1
+        self._last_batch_rename_rule = None
         self._recompute_and_refresh_tables()
         self._update_template_preview()
         return updated
@@ -4719,35 +4913,84 @@ class QuickUploadPage(QWidget):
             if not is_running:
                 self._readiness_badge.set_status("Ready", "ready")
 
-        self.save_draft_btn.setEnabled(not self._submitting and not is_running)
+        if hasattr(self, "reuse_details_btn"):
+            self.reuse_details_btn.setEnabled(not self._submitting and not is_running)
         if hasattr(self, "header_save_draft_btn"):
             self.header_save_draft_btn.setEnabled(not self._submitting and not is_running)
         self.continue_schedule_btn.setEnabled(not is_running)
         self.send_to_queue_btn.setEnabled(ok and not self._submitting and not is_running)
         self.start_batch_btn.setEnabled(ok and not self._submitting and not is_running)
+        if cfg.auto_upload_enabled and getattr(self, "_current_step", 0) == 1:
+            self.start_batch_btn.setText(tr("Schedule Auto-Upload"))
+            self.start_batch_btn.setIcon(make_icon("clock", "#FFFFFF", 14))
+        else:
+            self.start_batch_btn.setText(tr("Start Batch Upload"))
+            self.start_batch_btn.setIcon(make_icon("play", "#FFFFFF", 14))
         self.stop_batch_btn.setEnabled(is_running and self._active_batch_run_id != "submitting")
         self.stop_batch_btn.setVisible(is_running)
         self.cancel_batch_btn.setEnabled(is_running)
 
-    # --- Draft Persistence ---
-    def _save_draft(self) -> None:
-        cfg = self.current_config()
-        default_name = f"Quick Batch — {Path(cfg.folder_path).name if cfg.folder_path else 'Draft'}"
-        name, ok = QInputDialog.getText(
-            self, "Save Batch Upload Draft", "Draft name:", text=default_name
-        )
-        if not ok:
-            return
+    # --- Batch Presets, Reuse Details & Draft Persistence ---
+    def _count_item_overrides(self) -> int:
+        cnt = 0
+        for it in self._items:
+            if any(
+                it.get(k) not in (None, "", False)
+                for k in (
+                    "thumbnail_override",
+                    "description_override",
+                    "audience_override",
+                    "tags_override",
+                    "srt_override",
+                    "subtitle_enabled_override",
+                    "subtitle_language_override",
+                    "manual_date",
+                    "manual_time",
+                    "allow_reupload",
+                )
+            ):
+                cnt += 1
+        return cnt
 
-        config_json = {
-            "folder_path": cfg.folder_path,
+    def _build_draft_config_json(
+        self,
+        cfg: QuickBatchConfig,
+        *,
+        kind: str = "draft",
+        schedule_date_strategy: str = "fixed_dates",
+        auto_upload_strategy: str = "off",
+        auto_upload_local_time: str = "",
+    ) -> dict[str, Any]:
+        span_days = 2
+        sd_q = QDate.fromString(str(cfg.start_date or ""), "yyyy-MM-dd")
+        ed_q = QDate.fromString(str(cfg.end_date or ""), "yyyy-MM-dd")
+        if sd_q.isValid() and ed_q.isValid() and ed_q >= sd_q:
+            span_days = max(0, sd_q.daysTo(ed_q))
+
+        if kind == "preset":
+            eff_sched_strategy = schedule_date_strategy or "relative_tomorrow"
+            start_offset = 0 if eff_sched_strategy == "relative_today" else 1
+            if auto_upload_strategy in ("daily_time", "next_day_time") and auto_upload_local_time:
+                auto_preset: dict[str, Any] = {
+                    "mode": auto_upload_strategy,
+                    "local_time": auto_upload_local_time,
+                }
+            else:
+                auto_preset = {"mode": "off", "local_time": ""}
+        else:
+            eff_sched_strategy = "fixed_dates"
+            start_offset = 0
+            auto_preset = {"mode": "off", "local_time": ""}
+
+        return {
+            "folder_path": "" if kind == "preset" else cfg.folder_path,
             "channel_id": cfg.channel_id,
             "description_mode": cfg.description_mode,
             "template_id": cfg.template_id,
             "playlist_name": cfg.playlist_name,
             "playlist_names": list(cfg.playlist_names),
             "audience": cfg.audience,
-            "tags": cfg.tags,
+            "tags": list(cfg.tags),
             "subtitle_enabled": cfg.subtitle_enabled,
             "subtitle_required": cfg.subtitle_required,
             "default_subtitle_language": cfg.default_subtitle_language,
@@ -4755,7 +4998,10 @@ class QuickUploadPage(QWidget):
             "schedule_mode": cfg.schedule_mode,
             "start_date": cfg.start_date,
             "end_date": cfg.end_date,
-            "specific_dates": cfg.specific_dates,
+            "schedule_date_strategy": eff_sched_strategy,
+            "schedule_start_offset_days": start_offset,
+            "schedule_span_days": span_days,
+            "specific_dates": list(cfg.specific_dates),
             "first_time": cfg.first_time,
             "interval_minutes": cfg.interval_minutes,
             "max_per_day": cfg.max_per_day,
@@ -4764,10 +5010,18 @@ class QuickUploadPage(QWidget):
             "timezone": cfg.timezone,
             "set_as_premiere": bool(cfg.set_as_premiere),
             "altered_content": cfg.altered_content,
+            "auto_upload_enabled": bool(cfg.auto_upload_enabled) if kind != "preset" else (auto_upload_strategy != "off"),
+            "auto_upload_at_utc": cfg.auto_upload_at_utc if (kind != "preset" and cfg.auto_upload_enabled) else None,
+            "auto_upload_timezone": cfg.auto_upload_timezone if cfg.auto_upload_enabled else "",
+            "auto_upload_preset": auto_preset,
+            "batch_rename_rule": dict(self._last_batch_rename_rule) if has_meaningful_rename_rule(self._last_batch_rename_rule) else None,
+            "chinese_script_mode": str(self._zh_conv_mode or "original"),
             "cooldown_min_sec": cfg.cooldown_min_sec,
             "cooldown_max_sec": cfg.cooldown_max_sec,
         }
-        items_json = [
+
+    def _build_draft_items_json(self) -> list[dict[str, Any]]:
+        return [
             {
                 "item_key": it["item_key"],
                 "video_path": it["video_path"],
@@ -4790,33 +5044,494 @@ class QuickUploadPage(QWidget):
             }
             for it in self._items
         ]
+
+    def _save_preset_or_draft_payload(self, meta: dict[str, Any]) -> dict[str, Any] | None:
+        cfg = self.current_config()
+        kind = "preset" if meta.get("kind") == "preset" else "draft"
+        config_json = self._build_draft_config_json(
+            cfg,
+            kind=kind,
+            schedule_date_strategy=str(meta.get("schedule_date_strategy") or "relative_tomorrow"),
+            auto_upload_strategy=str(meta.get("auto_upload_strategy") or "off"),
+            auto_upload_local_time=str(meta.get("auto_upload_local_time") or ""),
+        )
+        items_json = [] if kind == "preset" else self._build_draft_items_json()
+        payload = {
+            "id": meta.get("id") or None,
+            "kind": kind,
+            "name": str(meta.get("name") or "").strip(),
+            "category": str(meta.get("category") or "").strip(),
+            "notes": str(meta.get("notes") or "").strip(),
+            "is_pinned": bool(meta.get("is_pinned", False)),
+            "folder_path": "" if kind == "preset" else cfg.folder_path,
+            "channel_id": cfg.channel_id or None,
+            "config_json": config_json,
+            "items_json": items_json,
+            "status": "draft",
+        }
         try:
-            rec = self._core.call(
-                "SAVE_QUICK_UPLOAD_DRAFT",
-                {
-                    "id": self._active_draft_id,
-                    "name": name.strip() or default_name,
-                    "folder_path": cfg.folder_path,
-                    "channel_id": cfg.channel_id or None,
-                    "config_json": config_json,
-                    "items_json": items_json,
-                    "status": "draft",
-                },
-            )
-            self._active_draft_id = str(rec["id"])
+            rec = self._core.call("SAVE_QUICK_UPLOAD_DRAFT", payload)
+            if kind == "preset":
+                self._active_preset_id = str(rec["id"])
+                self._active_preset_name = str(rec.get("name") or "")
+                self._notify(tr(f"Saved Batch Preset '{rec['name']}'."))
+            else:
+                self._active_draft_id = str(rec["id"])
+                self._active_draft_name = str(rec.get("name") or "")
+                self._notify(tr(f"Saved Session Draft '{rec['name']}'."))
+            self._update_active_preset_badge()
             self._reload_drafts_combo()
-            idx = self._drafts_combo.findData(self._active_draft_id)
-            if idx >= 0:
-                self._drafts_combo.setCurrentIndex(idx)
-            self._notify(f"Saved Batch Upload draft '{rec['name']}'.")
+            return rec
         except Exception as exc:
-            self._notify(f"Failed saving draft: {exc}", True)
+            self._notify(f"Failed saving {kind}: {exc}", True)
+            return None
+
+    def _open_save_preset_dialog(self, default_kind: str = "preset") -> None:
+        cfg = self.current_config()
+        active_preset_rec = (
+            next((d for d in self._drafts if str(d.get("id")) == str(self._active_preset_id)), None)
+            if self._active_preset_id
+            else None
+        )
+        active_draft_rec = (
+            next((d for d in self._drafts if str(d.get("id")) == str(self._active_draft_id)), None)
+            if self._active_draft_id
+            else None
+        )
+        dlg = SavePresetDialog(
+            cfg=cfg,
+            channel_name=cfg.channel_name,
+            template_name=cfg.template_name,
+            rename_rule=self._last_batch_rename_rule,
+            chinese_script_mode=self._zh_conv_mode,
+            items_count=len(self._items),
+            overrides_count=self._count_item_overrides(),
+            active_preset=active_preset_rec,
+            active_draft=active_draft_rec,
+            default_kind=default_kind,
+            parent=self,
+        )
+        if dlg.exec() == QDialog.DialogCode.Accepted:
+            self._save_preset_or_draft_payload(dlg.result_payload())
+
+    def _save_draft(self) -> None:
+        """Backward-compatible entry point opening the Save Preset / Draft dialog."""
+        self._open_save_preset_dialog(default_kind="preset")
+
+    def _open_reuse_details_dialog(self) -> None:
+        self._reload_drafts_combo()
+        try:
+            hist_res = self._core.call("GET_UPLOAD_HISTORY", {"limit": 50})
+            history_tasks = list((hist_res or {}).get("tasks") or [])
+        except Exception:
+            history_tasks = []
+
+        cur_cid = str(self.channel_combo.currentData() or "")
+        cur_playlists = [str(p.get("title") or "") for p in self._playlists]
+
+        def _do_delete(did: str) -> bool:
+            try:
+                self._core.call("DELETE_QUICK_UPLOAD_DRAFT", {"id": did})
+                if self._active_draft_id == did:
+                    self._active_draft_id = None
+                    self._active_draft_name = ""
+                if self._active_preset_id == did:
+                    self._active_preset_id = None
+                    self._active_preset_name = ""
+                self._update_active_preset_badge()
+                self._reload_drafts_combo()
+                return True
+            except Exception as exc:
+                self._notify(f"Delete failed: {exc}", True)
+                return False
+
+        def _do_pin(did: str, pinned: bool) -> dict[str, Any] | None:
+            try:
+                rec = self._core.call(
+                    "TOGGLE_QUICK_UPLOAD_DRAFT_PIN", {"id": did, "is_pinned": bool(pinned)}
+                )
+                self._reload_drafts_combo()
+                return rec
+            except Exception as exc:
+                self._notify(f"Pin toggle failed: {exc}", True)
+                return None
+
+        dlg = ReuseDetailsDialog(
+            drafts=self._drafts,
+            history_tasks=history_tasks,
+            channels=self._channels,
+            description_templates=self._description_templates,
+            current_channel_id=cur_cid,
+            current_channel_playlists=cur_playlists,
+            has_scanned_videos=bool(self._items),
+            on_delete_draft=_do_delete,
+            on_toggle_pin=_do_pin,
+            parent=self,
+        )
+        if dlg.exec() != QDialog.DialogCode.Accepted:
+            return
+
+        rec = dlg.selected_record()
+        if not rec:
+            return
+        src_kind = dlg.selected_source_kind()
+        cfg_data = dlg.selected_config()
+        sections = dlg.selected_sections()
+        try:
+            items_saved = (
+                json.loads(str(rec.get("items_json") or "[]"))
+                if src_kind == "draft" and "folder_items" in sections
+                else []
+            )
+        except Exception:
+            items_saved = []
+
+        self.apply_reuse_config(
+            cfg_data,
+            sections=sections,
+            items_saved=items_saved,
+            tag_merge_mode=dlg.tag_merge_mode(),
+            source_kind=src_kind,
+            source_record=rec,
+            save_history_desc_as_template=dlg.save_history_desc_as_template(),
+            history_desc_mode=dlg.history_description_mode(),
+        )
+        if src_kind in ("preset", "draft") and rec.get("id"):
+            try:
+                self._core.call("MARK_QUICK_UPLOAD_DRAFT_USED", {"id": str(rec["id"])})
+                self._reload_drafts_combo()
+            except Exception:
+                pass
 
     def _load_selected_draft(self) -> None:
-        draft_id = str(self._drafts_combo.currentData() or "")
-        if not draft_id:
-            return
-        self.load_draft_by_id(draft_id)
+        self._open_reuse_details_dialog()
+
+    def apply_reuse_config(
+        self,
+        cfg_data: dict[str, Any],
+        *,
+        sections: set[str],
+        items_saved: list[dict[str, Any]] | None = None,
+        tag_merge_mode: str = "replace",
+        source_kind: str = "preset",
+        source_record: dict[str, Any] | None = None,
+        save_history_desc_as_template: bool = False,
+        history_desc_mode: str = "auto",
+    ) -> None:
+        """Selectively apply a Preset, Session Draft, or Recent Upload config onto Batch Upload."""
+        rec = source_record or {}
+        items_list = list(items_saved or [])
+
+        # 1. Folder & items (ONLY for Session Drafts with folder_items selected)
+        if "folder_items" in sections and source_kind == "draft":
+            folder = str(cfg_data.get("folder_path") or rec.get("folder_path") or "")
+            if folder and Path(folder).is_dir():
+                self.folder_path_edit.setText(folder)
+                self.scan_folder(folder)
+
+        # 2. Channel
+        if "channel" in sections:
+            cid = str(cfg_data.get("channel_id") or rec.get("channel_id") or "")
+            if cid:
+                self._updating_ui = True
+                try:
+                    idx = self.channel_combo.findData(cid)
+                    if idx >= 0:
+                        self.channel_combo.setCurrentIndex(idx)
+                finally:
+                    self._updating_ui = False
+                if self.channel_combo.currentData():
+                    self._load_channel_context(str(self.channel_combo.currentData()), apply_defaults=False)
+
+        self._updating_ui = True
+        try:
+            # 3. Description
+            if "description" in sections:
+                if source_kind == "history":
+                    h_tpl_id = str(cfg_data.get("template_id") or "").strip()
+                    h_desc = str(cfg_data.get("history_description_text") or "").strip()
+                    idx_tpl = self.template_combo.findData(h_tpl_id) if h_tpl_id else -1
+                    use_tpl = (
+                        bool(h_tpl_id)
+                        and idx_tpl >= 0
+                        and history_desc_mode in ("template", "auto")
+                    )
+                    if use_tpl:
+                        self.desc_mode_template.setChecked(True)
+                        self._txt_panel.setVisible(False)
+                        self._tpl_panel.setVisible(True)
+                        self.template_combo.setCurrentIndex(idx_tpl)
+                    elif h_desc and save_history_desc_as_template:
+                        base_name = str(rec.get("title") or "Reused")[:40].strip()
+                        tpl_name = f"Reused — {base_name}"
+                        try:
+                            new_tpl = self._core.call(
+                                "CREATE_DESCRIPTION_TEMPLATE",
+                                {
+                                    "name": tpl_name,
+                                    "category": "Reused",
+                                    "content": h_desc,
+                                    "channel_id": str(self.channel_combo.currentData() or "") or None,
+                                },
+                            )
+                            self._description_templates.append(new_tpl)
+                            scope = "Channel" if new_tpl.get("channel_id") else "Global"
+                            self.template_combo.addItem(f"{new_tpl['name']} ({scope})", new_tpl["id"])
+                            idx_t = self.template_combo.findData(new_tpl["id"])
+                            if idx_t >= 0:
+                                self.template_combo.setCurrentIndex(idx_t)
+                            self.desc_mode_template.setChecked(True)
+                            self._txt_panel.setVisible(False)
+                            self._tpl_panel.setVisible(True)
+                        except Exception:
+                            for it in self._items:
+                                it["description_override"] = h_desc
+                    elif h_desc:
+                        for it in self._items:
+                            it["description_override"] = h_desc
+                    else:
+                        self.desc_mode_none.setChecked(True)
+                        self._txt_panel.setVisible(False)
+                        self._tpl_panel.setVisible(False)
+                else:
+                    dmode = str(cfg_data.get("description_mode") or "txt")
+                    if dmode == "template":
+                        self.desc_mode_template.setChecked(True)
+                    elif dmode == "none":
+                        self.desc_mode_none.setChecked(True)
+                    else:
+                        self.desc_mode_txt.setChecked(True)
+                    self._txt_panel.setVisible(dmode not in ("template", "none"))
+                    self._tpl_panel.setVisible(dmode == "template")
+
+                    tpl_id = cfg_data.get("template_id")
+                    if tpl_id:
+                        idx = self.template_combo.findData(tpl_id)
+                        if idx >= 0:
+                            self.template_combo.setCurrentIndex(idx)
+
+            # 4. Playlists
+            if "playlists" in sections:
+                pl_names = self._normalize_playlist_names(
+                    cfg_data.get("playlist_names") or cfg_data.get("playlist_name") or []
+                )
+                self._populate_playlists_combo(pl_names, filter_query="")
+                if pl_names and len(self._selected_playlists) < len(pl_names):
+                    # Preserve reused playlists even if current channel cache hasn't synced them yet
+                    self._selected_playlists = list(pl_names)
+                self._update_playlist_preview_chip()
+
+            # 5. Audience, Subtitles & AI Disclosure
+            if "audience_subtitles_ai" in sections:
+                aud = str(cfg_data.get("audience") or "not_made_for_kids")
+                if aud == "made_for_kids":
+                    self.audience_made_kids.setChecked(True)
+                else:
+                    self.audience_not_kids.setChecked(True)
+
+                self.subtitles_enabled_cb.setChecked(bool(cfg_data.get("subtitle_enabled", False)))
+                self._draft_subtitle_required = bool(cfg_data.get("subtitle_required", False))
+                self._draft_default_subtitle_language = str(cfg_data.get("default_subtitle_language") or "")
+                if hasattr(self, "altered_content_combo"):
+                    ac_val = str(cfg_data.get("altered_content") or "unset").lower()
+                    idx_ac = self.altered_content_combo.findData(
+                        ac_val if ac_val in ("yes", "no") else "unset"
+                    )
+                    self.altered_content_combo.setCurrentIndex(max(0, idx_ac))
+
+            # 6. Tags
+            if "tags" in sections:
+                incoming_tags = [str(x).strip() for x in (cfg_data.get("tags") or []) if str(x).strip()]
+                if tag_merge_mode == "append":
+                    seen = {t.lower() for t in self._tags}
+                    for tg in incoming_tags:
+                        if tg.lower() not in seen:
+                            seen.add(tg.lower())
+                            self._tags.append(tg)
+                else:
+                    self._tags = incoming_tags
+                self._rebuild_tag_chips()
+
+            # 7. Visibility & Schedule Strategy
+            if "visibility_schedule" in sections:
+                vis = str(cfg_data.get("visibility") or "private")
+                if vis == "unlisted":
+                    self.vis_unlisted.setChecked(True)
+                elif vis == "public":
+                    self.vis_public.setChecked(True)
+                elif vis == "scheduled":
+                    self.vis_schedule.setChecked(True)
+                else:
+                    self.vis_private.setChecked(True)
+                is_sched = vis == "scheduled"
+                self.schedule_card.setVisible(is_sched)
+                self.schedule_preview_card.setVisible(is_sched)
+                if hasattr(self, "schedule_monthly_calendar"):
+                    self.schedule_monthly_calendar.setVisible(is_sched)
+                if hasattr(self, "_schedule_right_stack"):
+                    self._schedule_right_stack.setCurrentIndex(1 if is_sched else 0)
+
+                if "schedule_mode" in cfg_data or source_kind != "history":
+                    smode = str(cfg_data.get("schedule_mode") or "multi_day")
+                    if smode == "same_day":
+                        self.sched_mode_same_day.setChecked(True)
+                    elif smode == "specific_dates":
+                        self.sched_mode_specific.setChecked(True)
+                    else:
+                        self.sched_mode_multi_day.setChecked(True)
+
+                today_py = date.today()
+                today_q = QDate.currentDate()
+                if (
+                    cfg_data.get("schedule_date_strategy")
+                    or cfg_data.get("start_date")
+                    or cfg_data.get("end_date")
+                ):
+                    sd_py, ed_py = resolve_relative_schedule_dates(cfg_data, today_py)
+                    sd_q = QDate(sd_py.year, sd_py.month, sd_py.day)
+                    ed_q = QDate(ed_py.year, ed_py.month, ed_py.day)
+                    self.sched_start_date.setMinimumDate(today_q)
+                    self.sched_start_date.setDate(sd_q)
+                    self._user_edited_schedule_dates = True
+                    self.sched_end_date.setMinimumDate(today_q)
+                    self.sched_end_date.setDate(ed_q)
+
+                if "specific_dates" in cfg_data:
+                    self._specific_dates = list(cfg_data.get("specific_dates") or [])
+                    self._rebuild_specific_dates_list()
+
+                if cfg_data.get("first_time"):
+                    ft = QTime.fromString(str(cfg_data.get("first_time")), "HH:mm")
+                    if ft.isValid():
+                        self.sched_first_time.setTime(ft)
+                if cfg_data.get("interval_minutes") is not None:
+                    iv = max(1, int(cfg_data.get("interval_minutes") or 120))
+                    self.sched_interval_hours.setValue(iv // 60)
+                    self.sched_interval_mins.setValue(iv % 60)
+                if cfg_data.get("max_per_day") is not None:
+                    self.sched_max_per_day.setValue(max(1, int(cfg_data.get("max_per_day") or 4)))
+                if cfg_data.get("window_start"):
+                    ws = QTime.fromString(str(cfg_data.get("window_start")), "HH:mm")
+                    if ws.isValid():
+                        self.sched_window_start.setTime(ws)
+                if cfg_data.get("window_end"):
+                    we = QTime.fromString(str(cfg_data.get("window_end")), "HH:mm")
+                    if we.isValid():
+                        self.sched_window_end.setTime(we)
+                tz = str(cfg_data.get("timezone") or "")
+                if tz:
+                    self.sched_timezone_combo.set_timezone_value(tz)
+                self.set_as_premiere_cb.setChecked(bool(cfg_data.get("set_as_premiere", False)))
+
+            # 8. Auto-Upload & Cooldown
+            if "auto_upload_cooldown" in sections:
+                if "cooldown_min_sec" in cfg_data:
+                    self.cooldown_min_spin.setValue(max(0, int(cfg_data.get("cooldown_min_sec") or 0)))
+                if "cooldown_max_sec" in cfg_data:
+                    self.cooldown_max_spin.setValue(max(0, int(cfg_data.get("cooldown_max_sec") or 0)))
+                if hasattr(self, "auto_upload_enable_cb") and source_kind != "history":
+                    au_enabled, au_local_dt = resolve_preset_auto_upload_local(
+                        cfg_data, datetime.now().astimezone()
+                    )
+                    self.auto_upload_enable_cb.setChecked(bool(au_enabled))
+                    if hasattr(self, "_auto_upload_body"):
+                        self._auto_upload_body.setVisible(bool(au_enabled))
+                    if au_enabled and au_local_dt is not None:
+                        self.auto_upload_date.setDate(
+                            QDate(au_local_dt.year, au_local_dt.month, au_local_dt.day)
+                        )
+                        self.auto_upload_time.setTime(
+                            QTime(au_local_dt.hour, au_local_dt.minute)
+                        )
+
+            # 9. Per-video overrides (Session Drafts only)
+            if "folder_items" in sections and source_kind == "draft" and items_list:
+                saved_by_key = {str(x.get("item_key")): x for x in items_list}
+                order_keys = [str(x.get("item_key")) for x in items_list]
+                self._items.sort(
+                    key=lambda it: order_keys.index(it["item_key"])
+                    if it["item_key"] in order_keys
+                    else 999999
+                )
+                for it in self._items:
+                    sv = saved_by_key.get(it["item_key"])
+                    if not sv:
+                        continue
+                    for field in (
+                        "selected",
+                        "title",
+                        "fixed_prefix",
+                        "fixed_prefix_01",
+                        "fixed_prefix_02",
+                        "fixed_suffix",
+                        "thumbnail_override",
+                        "description_override",
+                        "audience_override",
+                        "tags_override",
+                        "srt_override",
+                        "subtitle_enabled_override",
+                        "subtitle_language_override",
+                        "manual_date",
+                        "manual_time",
+                        "allow_reupload",
+                    ):
+                        if field in sv:
+                            it[field] = sv[field]
+        finally:
+            self._updating_ui = False
+
+        # 10. Batch Title Rename & Chinese Script (runs outside _updating_ui so previews/state sync)
+        if "title_rules" in sections and source_kind != "history":
+            rule = cfg_data.get("batch_rename_rule")
+            if has_meaningful_rename_rule(rule):
+                self._last_batch_rename_rule = dict(rule)
+                if self._items and "folder_items" not in sections:
+                    self.apply_batch_rename(
+                        fixed_prefix_01=str(rule.get("fixed_prefix_01") or ""),
+                        fixed_prefix_02=str(rule.get("fixed_prefix_02") or ""),
+                        prefix=str(rule.get("prefix") or ""),
+                        suffix=str(rule.get("suffix") or ""),
+                        remove_text=str(rule.get("remove_text") or ""),
+                        replace_with=str(rule.get("replace_with") or ""),
+                        strip_leading_numbers=bool(rule.get("strip_leading_numbers", False)),
+                        use_regex=bool(rule.get("use_regex", False)),
+                        selected_only=False,
+                    )
+            zh_mode = str(cfg_data.get("chinese_script_mode") or "original")
+            if zh_mode in ("traditional", "simplified") and self._items and "folder_items" not in sections:
+                self.convert_batch_chinese_script(zh_mode)
+
+        # Active tracking badges (never set _active_draft_id from a preset!)
+        if source_kind == "preset" and rec.get("id"):
+            self._active_preset_id = str(rec["id"])
+            self._active_preset_name = str(rec.get("name") or "")
+            self._active_draft_id = None
+            self._active_draft_name = ""
+        elif source_kind == "draft" and rec.get("id"):
+            self._active_draft_id = str(rec["id"])
+            self._active_draft_name = str(rec.get("name") or "")
+            self._active_preset_id = None
+            self._active_preset_name = ""
+        self._update_active_preset_badge()
+
+        # Refresh all derived UI
+        self._on_schedule_config_changed()
+        if self.vis_schedule.isChecked() and hasattr(self, "schedule_monthly_calendar"):
+            self._refresh_schedule_monthly_calendar()
+        self._refresh_auto_upload_status()
+        self._update_txt_preview()
+        self._update_template_preview()
+        self._update_zh_conv_ui_state()
+        self._update_batch_setting_tile_summaries()
+        self._recompute_and_refresh_tables()
+
+        src_label = (
+            tr("Batch Preset")
+            if source_kind == "preset"
+            else (tr("Session Draft") if source_kind == "draft" else tr("Recent Upload"))
+        )
+        src_name = str(rec.get("name") or rec.get("title") or "Selected")
+        self._notify(tr(f"Applied {src_label} '{src_name}' ({len(sections)} section(s))."))
 
     def load_draft_by_id(self, draft_id: str) -> None:
         try:
@@ -4827,189 +5542,29 @@ class QuickUploadPage(QWidget):
 
         cfg_data = json.loads(str(rec.get("config_json") or "{}"))
         items_saved = json.loads(str(rec.get("items_json") or "[]"))
-        self._active_draft_id = str(rec["id"])
-
-        folder = str(cfg_data.get("folder_path") or rec.get("folder_path") or "")
-        if folder and Path(folder).is_dir():
-            self.folder_path_edit.setText(folder)
-            self.scan_folder(folder)
-
-        self._updating_ui = True
-        try:
-            cid = str(cfg_data.get("channel_id") or rec.get("channel_id") or "")
-            if cid:
-                idx = self.channel_combo.findData(cid)
-                if idx >= 0:
-                    self.channel_combo.setCurrentIndex(idx)
-        finally:
-            self._updating_ui = False
-
-        if self.channel_combo.currentData():
-            self._load_channel_context(str(self.channel_combo.currentData()), apply_defaults=False)
-
-        self._updating_ui = True
-        try:
-            dmode = str(cfg_data.get("description_mode") or "txt")
-            if dmode == "template":
-                self.desc_mode_template.setChecked(True)
-            elif dmode == "none":
-                self.desc_mode_none.setChecked(True)
-            else:
-                self.desc_mode_txt.setChecked(True)
-            self._txt_panel.setVisible(dmode not in ("template", "none"))
-            self._tpl_panel.setVisible(dmode == "template")
-
-            tpl_id = cfg_data.get("template_id")
-            if tpl_id:
-                idx = self.template_combo.findData(tpl_id)
-                if idx >= 0:
-                    self.template_combo.setCurrentIndex(idx)
-
-            pl_names = self._normalize_playlist_names(
-                cfg_data.get("playlist_names") or cfg_data.get("playlist_name") or []
-            )
-            self._populate_playlists_combo(pl_names, filter_query="")
-            self._update_playlist_preview_chip()
-
-            aud = str(cfg_data.get("audience") or "not_made_for_kids")
-            if aud == "made_for_kids":
-                self.audience_made_kids.setChecked(True)
-            else:
-                self.audience_not_kids.setChecked(True)
-
-            self._tags = [str(x) for x in (cfg_data.get("tags") or [])]
-            self._rebuild_tag_chips()
-            self.subtitles_enabled_cb.setChecked(bool(cfg_data.get("subtitle_enabled", False)))
-            self._draft_subtitle_required = bool(cfg_data.get("subtitle_required", False))
-            self._draft_default_subtitle_language = str(cfg_data.get("default_subtitle_language") or "")
-
-            vis = str(cfg_data.get("visibility") or "private")
-            if vis == "unlisted":
-                self.vis_unlisted.setChecked(True)
-            elif vis == "public":
-                self.vis_public.setChecked(True)
-            elif vis == "scheduled":
-                self.vis_schedule.setChecked(True)
-            else:
-                self.vis_private.setChecked(True)
-            is_sched = vis == "scheduled"
-            self.schedule_card.setVisible(is_sched)
-            self.schedule_preview_card.setVisible(is_sched)
-            if hasattr(self, "schedule_monthly_calendar"):
-                self.schedule_monthly_calendar.setVisible(is_sched)
-                if is_sched:
-                    self._refresh_schedule_monthly_calendar()
-            if hasattr(self, "_schedule_right_stack"):
-                self._schedule_right_stack.setCurrentIndex(1 if is_sched else 0)
-
-            smode = str(cfg_data.get("schedule_mode") or "multi_day")
-            if smode == "same_day":
-                self.sched_mode_same_day.setChecked(True)
-            elif smode == "specific_dates":
-                self.sched_mode_specific.setChecked(True)
-            else:
-                self.sched_mode_multi_day.setChecked(True)
-
-            today = QDate.currentDate()
-            sd = QDate.fromString(str(cfg_data.get("start_date") or ""), "yyyy-MM-dd")
-            if sd.isValid():
-                if sd < today:
-                    sd = today
-                self.sched_start_date.setMinimumDate(today)
-                self.sched_start_date.setDate(sd)
-                self._user_edited_schedule_dates = True
-            ed = QDate.fromString(str(cfg_data.get("end_date") or ""), "yyyy-MM-dd")
-            if ed.isValid():
-                floor_ed = self.sched_start_date.date() if self.sched_start_date.date().isValid() else today
-                if ed < floor_ed:
-                    ed = floor_ed
-                self.sched_end_date.setMinimumDate(today)
-                self.sched_end_date.setDate(ed)
-            self._specific_dates = list(cfg_data.get("specific_dates") or [])
-            self._rebuild_specific_dates_list()
-
-            ft = QTime.fromString(str(cfg_data.get("first_time") or ""), "HH:mm")
-            if ft.isValid():
-                self.sched_first_time.setTime(ft)
-            iv = int(cfg_data.get("interval_minutes") or 120)
-            self.sched_interval_hours.setValue(iv // 60)
-            self.sched_interval_mins.setValue(iv % 60)
-            self.sched_max_per_day.setValue(max(1, int(cfg_data.get("max_per_day") or 4)))
-            ws = QTime.fromString(str(cfg_data.get("window_start") or ""), "HH:mm")
-            if ws.isValid():
-                self.sched_window_start.setTime(ws)
-            we = QTime.fromString(str(cfg_data.get("window_end") or ""), "HH:mm")
-            if we.isValid():
-                self.sched_window_end.setTime(we)
-            tz = str(cfg_data.get("timezone") or "")
-            if tz:
-                self.sched_timezone_combo.set_timezone_value(tz)
-            self.set_as_premiere_cb.setChecked(bool(cfg_data.get("set_as_premiere", False)))
-            if hasattr(self, "altered_content_combo"):
-                ac_val = str(cfg_data.get("altered_content") or "unset").lower()
-                idx_ac = self.altered_content_combo.findData(ac_val if ac_val in ("yes", "no") else "unset")
-                self.altered_content_combo.setCurrentIndex(max(0, idx_ac))
-            if "cooldown_min_sec" in cfg_data:
-                self.cooldown_min_spin.setValue(max(0, int(cfg_data.get("cooldown_min_sec") or 0)))
-            else:
-                self.cooldown_min_spin.setValue(5)
-            if "cooldown_max_sec" in cfg_data:
-                self.cooldown_max_spin.setValue(max(0, int(cfg_data.get("cooldown_max_sec") or 0)))
-            else:
-                self.cooldown_max_spin.setValue(10)
-
-            saved_by_key = {str(x.get("item_key")): x for x in items_saved}
-            order_keys = [str(x.get("item_key")) for x in items_saved]
-            self._items.sort(
-                key=lambda it: order_keys.index(it["item_key"])
-                if it["item_key"] in order_keys
-                else 999999
-            )
-            for it in self._items:
-                sv = saved_by_key.get(it["item_key"])
-                if not sv:
-                    continue
-                for field in (
-                    "selected",
-                    "title",
-                    "fixed_prefix",
-                    "fixed_prefix_01",
-                    "fixed_prefix_02",
-                    "fixed_suffix",
-                    "thumbnail_override",
-                    "description_override",
-                    "audience_override",
-                    "tags_override",
-                    "srt_override",
-                    "subtitle_enabled_override",
-                    "subtitle_language_override",
-                    "manual_date",
-                    "manual_time",
-                    "allow_reupload",
-                ):
-                    if field in sv:
-                        it[field] = sv[field]
-        finally:
-            self._updating_ui = False
-
-        self._on_schedule_config_changed()
-        self._update_txt_preview()
-        self._update_template_preview()
-        self._recompute_and_refresh_tables()
-        self._notify(f"Restored draft '{rec['name']}'.")
+        kind = "preset" if str(rec.get("kind") or "draft") == "preset" else "draft"
+        sections = {
+            "channel",
+            "title_rules",
+            "description",
+            "playlists",
+            "tags",
+            "audience_subtitles_ai",
+            "visibility_schedule",
+            "auto_upload_cooldown",
+        }
+        if kind == "draft":
+            sections.add("folder_items")
+        self.apply_reuse_config(
+            cfg_data,
+            sections=sections,
+            items_saved=items_saved,
+            source_kind=kind,
+            source_record=rec,
+        )
 
     def _delete_selected_draft(self) -> None:
-        draft_id = str(self._drafts_combo.currentData() or "")
-        if not draft_id:
-            return
-        try:
-            self._core.call("DELETE_QUICK_UPLOAD_DRAFT", {"id": draft_id})
-            if self._active_draft_id == draft_id:
-                self._active_draft_id = None
-            self._reload_drafts_combo()
-            self._notify("Deleted saved draft.")
-        except Exception as exc:
-            self._notify(f"Delete draft failed: {exc}", True)
+        self._open_reuse_details_dialog()
 
     # --- Batch Submission & Live Worker Execution ---
     def _build_submit_batch_request(self) -> tuple[QuickBatchConfig, dict[str, Any]] | None:
@@ -5070,6 +5625,11 @@ class QuickUploadPage(QWidget):
             "quick_batch_id": batch_id,
             "channel_id": cfg.channel_id,
             "draft_id": self._active_draft_id,
+            "auto_upload_enabled": bool(cfg.auto_upload_enabled),
+            "auto_upload_at_utc": cfg.auto_upload_at_utc if cfg.auto_upload_enabled else None,
+            "auto_upload_timezone": cfg.auto_upload_timezone if cfg.auto_upload_enabled else None,
+            "cooldown_min_sec": float(cfg.cooldown_min_sec),
+            "cooldown_max_sec": float(cfg.cooldown_max_sec),
             "items": submit_items,
         }
         return (cfg, payload)
@@ -5203,6 +5763,40 @@ class QuickUploadPage(QWidget):
             )
             if reply != QMessageBox.StandardButton.Yes:
                 return
+
+        if cfg.auto_upload_enabled:
+            self._submitting = True
+            self.send_to_queue_btn.setEnabled(False)
+            self.start_batch_btn.setEnabled(False)
+
+            def _on_auto_submitted(sub_cfg: QuickBatchConfig, tasks: list[dict[str, Any]]) -> None:
+                local_txt = sub_cfg.auto_upload_at_utc or ""
+                try:
+                    if local_txt:
+                        local_txt = (
+                            datetime.fromisoformat(local_txt.replace("Z", "+00:00"))
+                            .astimezone()
+                            .strftime("%Y-%m-%d %H:%M")
+                        )
+                except Exception:
+                    pass
+                self._batch_status_badge.set_status(f"Scheduled ({len(tasks)})", "queued")
+                self._refresh_channel_duplicates_for_current_items(sub_cfg.channel_id)
+                self._recompute_and_refresh_tables()
+                self._notify(
+                    tr(f"Scheduled {len(tasks)} video(s) for Auto-Upload at {local_txt}.")
+                )
+                if self._open_page is not None:
+                    self._open_page("upload_queue")
+
+            def _on_auto_done() -> None:
+                self._submitting = False
+                self._update_sticky_review()
+
+            self._submit_batch_to_core_async(
+                on_submitted=_on_auto_submitted, on_finished=_on_auto_done
+            )
+            return
 
         self._submitting = True
         self._batch_stopped_by_user = False

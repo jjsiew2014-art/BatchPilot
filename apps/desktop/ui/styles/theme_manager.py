@@ -535,6 +535,126 @@ QWidget#SettingsPage QPushButton#DangerButton:hover {
     border-color: #F87171;
     color: #991B1B;
 }
+QWidget#UploadQueuePage QPushButton#DangerButton:disabled,
+QWidget#UploadHistoryPage QPushButton#DangerButton:disabled,
+QWidget#PublishingCalendarPage QPushButton#DangerButton:disabled {
+    background-color: #F1F5F9;
+    border: 1px solid #E2E8F0;
+    color: #94A3B8;
+}
+
+QPushButton#AutoUploadPresetBtn {
+    background-color: #F1F5F9;
+    border: 1px solid #CBD5E1;
+    border-radius: 6px;
+    padding: 3px 9px;
+    font-size: 11px;
+    font-weight: 600;
+    color: #334155;
+}
+QPushButton#AutoUploadPresetBtn:hover {
+    background-color: #EEF2FF;
+    border-color: #6366F1;
+    color: #3730A3;
+}
+QPushButton#AutoUploadPresetBtn:pressed {
+    background-color: #E0E7FF;
+    border-color: #4F46E5;
+}
+
+QDialog#AutoUploadScheduleDialog {
+    background-color: #FFFFFF;
+    color: #0F172A;
+    border: 1px solid #E2E8F0;
+}
+QDialog#AutoUploadScheduleDialog QLabel#AutoUploadDialogTitle {
+    font-size: 15px;
+    font-weight: 700;
+    color: #0F172A;
+    background: transparent;
+}
+QDialog#AutoUploadScheduleDialog QLabel#AutoUploadDialogSubtitle {
+    font-size: 11px;
+    color: #64748B;
+    background: transparent;
+}
+QDialog#AutoUploadScheduleDialog QFrame#AutoUploadWarnBox {
+    background-color: #FFFBEB;
+    border: 1px solid #FDE68A;
+    border-radius: 8px;
+}
+QDialog#AutoUploadScheduleDialog QLabel#AutoUploadWarnTitle {
+    font-size: 11px;
+    font-weight: 600;
+    color: #92400E;
+    border: none;
+    background: transparent;
+}
+QDialog#AutoUploadScheduleDialog QCheckBox#AutoUploadWarnCheck {
+    font-size: 11px;
+    color: #78350F;
+    background: transparent;
+}
+QDialog#AutoUploadScheduleDialog QPushButton#SecondaryButton {
+    background-color: #FFFFFF;
+    border: 1px solid #CBD5E1;
+    border-radius: 8px;
+    padding: 6px 14px;
+    color: #1E293B;
+    font-weight: 600;
+}
+QDialog#AutoUploadScheduleDialog QPushButton#SecondaryButton:hover {
+    background-color: #F1F5F9;
+    border-color: #94A3B8;
+}
+QDialog#AutoUploadScheduleDialog QPushButton#DangerButton {
+    background-color: #FEF2F2;
+    border: 1px solid #FCA5A5;
+    border-radius: 8px;
+    padding: 6px 14px;
+    color: #B91C1C;
+    font-weight: 600;
+}
+QDialog#AutoUploadScheduleDialog QPushButton#DangerButton:hover {
+    background-color: #FEE2E2;
+    border-color: #F87171;
+    color: #991B1B;
+}
+QDialog#AutoUploadScheduleDialog QPushButton#PrimaryButton {
+    background-color: #4F46E5;
+    border: 1px solid #4338CA;
+    border-radius: 8px;
+    padding: 6px 16px;
+    color: #FFFFFF;
+    font-weight: 600;
+}
+QDialog#AutoUploadScheduleDialog QPushButton#PrimaryButton:hover {
+    background-color: #4338CA;
+}
+QDialog#AutoUploadScheduleDialog QPushButton#PrimaryButton:disabled {
+    background-color: #E2E8F0;
+    border-color: #CBD5E1;
+    color: #94A3B8;
+}
+
+QWidget#UQCellHost,
+QWidget#HistoryCellHost {
+    background: transparent;
+    border: none;
+}
+QLabel#UQThumbLabel,
+QLabel#UQChannelAvatarLabel,
+QLabel#UHThumbLabel,
+QLabel#UHChannelAvatarLabel {
+    background: transparent;
+    border: none;
+}
+QLabel#UQCellPctLabel {
+    background: transparent;
+    font-size: 11px;
+    font-weight: 600;
+    min-width: 34px;
+}
 
 QPushButton#NavButton {
     color: #475569;
@@ -973,6 +1093,103 @@ QWidget#UploadQueuePage QTableWidget#UQTable::item:selected {
     color: #0F172A;
 }
 
+/* Upload Queue Segmented Switcher & Upload Progress View Light Mode */
+QWidget#UploadQueuePage QFrame#UQSegHost {
+    background-color: #F1F5F9;
+    border: 1px solid #CBD5E1;
+}
+QWidget#UploadQueuePage QPushButton#ViewSegBtn {
+    color: #475569;
+}
+QWidget#UploadQueuePage QPushButton#ViewSegBtn:hover {
+    background-color: #E2E8F0;
+    color: #0F172A;
+}
+QWidget#UploadQueuePage QPushButton#ViewSegBtn[active="true"] {
+    background-color: #4F46E5;
+    border: 1px solid #4338CA;
+    color: #FFFFFF;
+}
+QWidget#UploadQueuePage QFrame#ProgressCard,
+QWidget#UploadQueuePage QFrame#CurrentUploadCard,
+QWidget#UploadQueuePage QFrame#QueueCard,
+QWidget#UploadQueuePage QFrame#LiveActivityCard,
+QWidget#UploadQueuePage QFrame#PublishSummaryBar {
+    background-color: #FFFFFF;
+    border: 1px solid #E2E8F0;
+    border-radius: 14px;
+}
+QWidget#UploadQueuePage QLabel#PublishElapsedLabel {
+    color: #64748B;
+    background: transparent;
+}
+QWidget#UploadQueuePage QLabel#PublishHeadline,
+QWidget#UploadQueuePage QLabel#PublishKpiValue {
+    color: #0F172A;
+    background: transparent;
+}
+QWidget#UploadQueuePage QFrame#PublishKpiDivider {
+    background-color: #E2E8F0;
+    border: none;
+    max-width: 1px;
+}
+QWidget#UploadQueuePage QLabel#CurrentUploadPctLabel {
+    color: #1E293B;
+    background: transparent;
+}
+QWidget#UploadQueuePage QPushButton#AccentLinkButton {
+    background: transparent;
+    border: none;
+    color: #4F46E5;
+}
+QWidget#UploadQueuePage QPushButton#AccentLinkButton:hover {
+    color: #3730A3;
+}
+QWidget#UploadQueuePage QPushButton#QueueUrlLinkButton {
+    background: transparent;
+    border: none;
+    color: #2563EB;
+}
+QWidget#UploadQueuePage QPushButton#QueueUrlLinkButton:hover {
+    color: #1D4ED8;
+    text-decoration: underline;
+}
+QWidget#UploadQueuePage QTableWidget#LiveProgressTable {
+    background-color: transparent;
+    border: none;
+    gridline-color: transparent;
+    selection-background-color: #EEF2FF;
+    selection-color: #0F172A;
+}
+QWidget#UploadQueuePage QTableWidget#LiveProgressTable QHeaderView::section {
+    background-color: transparent;
+    color: #64748B;
+    border: none;
+    border-bottom: 1px solid #E2E8F0;
+}
+QWidget#UploadQueuePage QTableWidget#LiveProgressTable::item {
+    border-bottom: 1px solid #EEF2F7;
+}
+QWidget#UploadQueuePage QTableWidget#LiveProgressTable::item:hover {
+    background-color: #F8FAFC;
+}
+QWidget#UploadQueuePage QProgressBar#BatchUploadProgressBar {
+    background-color: #E2E8F0;
+    border: none;
+    border-radius: 5px;
+    min-height: 10px;
+    max-height: 10px;
+}
+QWidget#UploadQueuePage QProgressBar#BatchUploadProgressBar::chunk {
+    background: qlineargradient(x1:0, y1:0, x2:1, y2:0, stop:0 #6366F1, stop:1 #4F46E5);
+    border-radius: 5px;
+}
+QWidget#UploadQueuePage QWidget#QuickScrollHost,
+QWidget#UploadQueuePage QFrame#LiveActivityFeedHost QScrollArea {
+    background: transparent;
+    border: none;
+}
+
 /* Upload History Light Mode Overrides */
 QWidget#UploadHistoryPage QFrame#HistoryCard,
 QWidget#UploadHistoryPage QFrame#ChKpiCard {
@@ -1336,6 +1553,173 @@ QWidget#QuickUploadPage QProgressBar#BatchUploadProgressBar::chunk {
     background: qlineargradient(x1:0, y1:0, x2:1, y2:0, stop:0 #6366F1, stop:1 #4F46E5);
     border-radius: 5px;
 }
+
+/* Light Mode Global Checkbox & Radio Indicators */
+QCheckBox:disabled, QRadioButton:disabled {
+    color: #94A3B8;
+}
+
+QCheckBox::indicator,
+QListWidget::indicator,
+QTableWidget::indicator,
+QTableView::indicator,
+QTreeView::indicator {
+    width: 16px;
+    height: 16px;
+    border-radius: 5px;
+    background-color: #FFFFFF;
+    border: 1.5px solid #94A3B8;
+}
+
+QCheckBox::indicator:unchecked,
+QListWidget::indicator:unchecked,
+QTableWidget::indicator:unchecked,
+QTableView::indicator:unchecked,
+QTreeView::indicator:unchecked {
+    background-color: #FFFFFF;
+    border: 1.5px solid #94A3B8;
+}
+
+QCheckBox::indicator:unchecked:hover,
+QListWidget::indicator:unchecked:hover,
+QTableWidget::indicator:unchecked:hover,
+QTableView::indicator:unchecked:hover,
+QTreeView::indicator:unchecked:hover {
+    background-color: #EEF2FF;
+    border: 1.5px solid #4F46E5;
+}
+
+QCheckBox::indicator:unchecked:pressed,
+QListWidget::indicator:unchecked:pressed,
+QTableWidget::indicator:unchecked:pressed,
+QTableView::indicator:unchecked:pressed,
+QTreeView::indicator:unchecked:pressed {
+    background-color: #E0E7FF;
+    border: 1.5px solid #4338CA;
+}
+
+QCheckBox::indicator:checked,
+QListWidget::indicator:checked,
+QTableWidget::indicator:checked,
+QTableView::indicator:checked,
+QTreeView::indicator:checked {
+    background-color: #4F46E5;
+    border: 1.5px solid #4F46E5;
+    image: url(__ASSET_CHECK_WHITE__);
+}
+
+QCheckBox::indicator:checked:hover,
+QListWidget::indicator:checked:hover,
+QTableWidget::indicator:checked:hover,
+QTableView::indicator:checked:hover,
+QTreeView::indicator:checked:hover {
+    background-color: #4338CA;
+    border: 1.5px solid #4338CA;
+    image: url(__ASSET_CHECK_WHITE__);
+}
+
+QCheckBox::indicator:indeterminate,
+QListWidget::indicator:indeterminate,
+QTableWidget::indicator:indeterminate,
+QTableView::indicator:indeterminate,
+QTreeView::indicator:indeterminate {
+    background-color: #4F46E5;
+    border: 1.5px solid #4F46E5;
+    image: url(__ASSET_INDET_WHITE__);
+}
+
+QCheckBox::indicator:indeterminate:hover,
+QListWidget::indicator:indeterminate:hover,
+QTableWidget::indicator:indeterminate:hover,
+QTableView::indicator:indeterminate:hover,
+QTreeView::indicator:indeterminate:hover {
+    background-color: #4338CA;
+    border: 1.5px solid #4338CA;
+    image: url(__ASSET_INDET_WHITE__);
+}
+
+QCheckBox::indicator:unchecked:disabled,
+QListWidget::indicator:unchecked:disabled,
+QTableWidget::indicator:unchecked:disabled,
+QTableView::indicator:unchecked:disabled,
+QTreeView::indicator:unchecked:disabled {
+    background-color: #F1F5F9;
+    border: 1.5px solid #CBD5E1;
+}
+
+QCheckBox::indicator:checked:disabled,
+QListWidget::indicator:checked:disabled,
+QTableWidget::indicator:checked:disabled,
+QTableView::indicator:checked:disabled,
+QTreeView::indicator:checked:disabled {
+    background-color: #C7D2FE;
+    border: 1.5px solid #A5B4FC;
+    image: url(__ASSET_CHECK_DISABLED__);
+}
+
+QCheckBox::indicator:indeterminate:disabled,
+QListWidget::indicator:indeterminate:disabled,
+QTableWidget::indicator:indeterminate:disabled,
+QTableView::indicator:indeterminate:disabled,
+QTreeView::indicator:indeterminate:disabled {
+    background-color: #C7D2FE;
+    border: 1.5px solid #A5B4FC;
+    image: url(__ASSET_CHECK_DISABLED__);
+}
+
+QRadioButton::indicator {
+    width: 16px;
+    height: 16px;
+    border-radius: 8px;
+    background-color: #FFFFFF;
+    border: 1.5px solid #94A3B8;
+}
+
+QRadioButton::indicator:unchecked {
+    background-color: #FFFFFF;
+    border: 1.5px solid #94A3B8;
+}
+
+QRadioButton::indicator:unchecked:hover {
+    background-color: #EEF2FF;
+    border: 1.5px solid #4F46E5;
+}
+
+QRadioButton::indicator:unchecked:pressed {
+    background-color: #E0E7FF;
+    border: 1.5px solid #4338CA;
+}
+
+QRadioButton::indicator:checked {
+    background-color: #4F46E5;
+    border: 1.5px solid #4F46E5;
+    image: url(__ASSET_RADIO_WHITE__);
+}
+
+QRadioButton::indicator:checked:hover {
+    background-color: #4338CA;
+    border: 1.5px solid #4338CA;
+    image: url(__ASSET_RADIO_WHITE__);
+}
+
+QRadioButton::indicator:unchecked:disabled {
+    background-color: #F1F5F9;
+    border: 1.5px solid #CBD5E1;
+}
+
+QRadioButton::indicator:checked:disabled {
+    background-color: #C7D2FE;
+    border: 1.5px solid #A5B4FC;
+    image: url(__ASSET_RADIO_DISABLED__);
+}
+
+QWidget#QuickUploadPage QRadioButton#SegmentedOption::indicator {
+    width: 0px;
+    height: 0px;
+    border: none;
+    background: transparent;
+    image: none;
+}
 """
 
 
@@ -1348,6 +1732,37 @@ def _replace_hex_tokens(text: str) -> str:
 
 
 @lru_cache(maxsize=1)
+def _resolve_indicator_icon_dir() -> Path | None:
+    candidates = [Path(__file__).resolve().parent.parent / "assets"]
+    if getattr(sys, "frozen", False):
+        meipass = getattr(sys, "_MEIPASS", None)
+        if meipass:
+            candidates.append(Path(meipass) / "ui" / "assets")
+        candidates.append(Path(sys.executable).resolve().parent / "ui" / "assets")
+    for icon_dir in candidates:
+        if icon_dir.is_dir():
+            return icon_dir
+    return None
+
+
+def _substitute_asset_urls(qss: str) -> str:
+    icon_dir = _resolve_indicator_icon_dir()
+    if icon_dir is None:
+        return qss
+    mapping = {
+        "__ASSET_CHECK_WHITE__": (icon_dir / "checkbox_check_white.svg").as_posix(),
+        "__ASSET_CHECK_DISABLED__": (icon_dir / "checkbox_check_disabled.svg").as_posix(),
+        "__ASSET_INDET_WHITE__": (icon_dir / "checkbox_indeterminate_white.svg").as_posix(),
+        "__ASSET_RADIO_WHITE__": (icon_dir / "radio_dot_white.svg").as_posix(),
+        "__ASSET_RADIO_DISABLED__": (icon_dir / "radio_dot_disabled.svg").as_posix(),
+    }
+    out = qss
+    for token, path_str in mapping.items():
+        if token in out:
+            out = out.replace(token, path_str)
+    return out
+
+
 def load_dark_stylesheet() -> str:
     """Load the base dark QSS stylesheet from disk."""
     candidates = [Path(__file__).resolve().parent / "theme.qss"]
@@ -1358,7 +1773,7 @@ def load_dark_stylesheet() -> str:
         candidates.append(Path(sys.executable).resolve().parent / "ui" / "styles" / "theme.qss")
     for qss_path in candidates:
         if qss_path.is_file():
-            return qss_path.read_text(encoding="utf-8")
+            return _substitute_asset_urls(qss_path.read_text(encoding="utf-8"))
     return ""
 
 
@@ -1367,8 +1782,8 @@ def build_light_stylesheet() -> str:
     """Generate and cache the curated Light Mode stylesheet from the Dark QSS."""
     dark_qss = load_dark_stylesheet()
     if not dark_qss:
-        return _LIGHT_QSS_OVERRIDES
-    return _replace_hex_tokens(dark_qss) + "\n" + _LIGHT_QSS_OVERRIDES
+        return _substitute_asset_urls(_LIGHT_QSS_OVERRIDES)
+    return _replace_hex_tokens(dark_qss) + "\n" + _substitute_asset_urls(_LIGHT_QSS_OVERRIDES)
 
 
 @lru_cache(maxsize=256)
@@ -1516,13 +1931,17 @@ def _get_split_stylesheets(effective: str) -> tuple[str, dict[str, str]]:
     return "\n".join(global_blocks), {k: "\n".join(v) for k, v in page_blocks.items()}
 
 
+_EV_SHOW = QEvent.Type.Show
+
+
 class _PageThemeFilter(QObject):
     """Applies a page's scoped QSS + subtree widget sync lazily on Show after a theme change."""
 
     def eventFilter(self, watched: QObject, event: QEvent) -> bool:  # noqa: N802
-        if event.type() == QEvent.Type.Show and isinstance(watched, QWidget):
-            if watched.property("_ytbs_applied_page_theme") != _EFFECTIVE_THEME:
-                _apply_page_theme(watched, _EFFECTIVE_THEME)
+        if event.type() != _EV_SHOW:
+            return False
+        if isinstance(watched, QWidget) and watched.property("_ytbs_applied_page_theme") != _EFFECTIVE_THEME:
+            _apply_page_theme(watched, _EFFECTIVE_THEME)
         return False
 
 
@@ -1530,13 +1949,14 @@ class _PopupThemeFilter(QObject):
     """Applies global QSS + widget sync lazily to newly shown QDialog / QMenu popups."""
 
     def eventFilter(self, watched: QObject, event: QEvent) -> bool:  # noqa: N802
-        if event.type() == QEvent.Type.Show and isinstance(watched, (QDialog, QMenu)):
-            if watched.property("_ytbs_applied_popup_theme") != _EFFECTIVE_THEME:
-                global_qss, _ = _get_split_stylesheets(_EFFECTIVE_THEME)
-                if watched.styleSheet() != global_qss:
-                    watched.setStyleSheet(global_qss)
-                _sync_subtree(watched, _EFFECTIVE_THEME)
-                watched.setProperty("_ytbs_applied_popup_theme", _EFFECTIVE_THEME)
+        if event.type() != _EV_SHOW:
+            return False
+        if isinstance(watched, (QDialog, QMenu)) and watched.property("_ytbs_applied_popup_theme") != _EFFECTIVE_THEME:
+            global_qss, _ = _get_split_stylesheets(_EFFECTIVE_THEME)
+            if watched.styleSheet() != global_qss:
+                watched.setStyleSheet(global_qss)
+            _sync_subtree(watched, _EFFECTIVE_THEME)
+            watched.setProperty("_ytbs_applied_popup_theme", _EFFECTIVE_THEME)
         return False
 
 
@@ -1545,17 +1965,20 @@ _POPUP_THEME_FILTER: _PopupThemeFilter | None = None
 
 
 def _apply_page_theme(page: QWidget, effective: str) -> None:
+    prev_theme = page.property("_ytbs_applied_page_theme")
     global_qss, page_map = _get_split_stylesheets(effective)
     page_qss = page_map.get(page.objectName(), "")
     combined = f"{global_qss}\n{page_qss}" if page_qss else global_qss
     if page.styleSheet() != combined:
         page.setStyleSheet(combined)
-    _sync_subtree(page, effective)
-    if hasattr(page, "refresh_theme"):
-        try:
-            page.refresh_theme()
-        except Exception:
-            pass
+    # Widgets are constructed with Dark inline defaults, so skip expensive initial dark->dark walk.
+    if not (effective == "dark" and prev_theme is None):
+        _sync_subtree(page, effective)
+        if hasattr(page, "refresh_theme"):
+            try:
+                page.refresh_theme()
+            except Exception:
+                pass
     page.setProperty("_ytbs_applied_page_theme", effective)
 
 

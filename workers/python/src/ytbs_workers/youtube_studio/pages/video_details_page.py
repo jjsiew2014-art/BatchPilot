@@ -10,7 +10,7 @@ from typing import Any
 
 from ytbs_workers.browser import BrowserError
 
-from .base_page import BaseStudioPage
+from .base_page import BaseStudioPage, ensure_page_active, wait_for_render_frame
 from .upload_page import extract_youtube_video_id
 
 logger = logging.getLogger(__name__)
@@ -47,7 +47,7 @@ class VideoDetailsPage(BaseStudioPage):
         try:
             show_more = await self.find("show_more_button", stage="details_saving", timeout_ms=2500)
             await self.safe_click(show_more, timeout_ms=5000)
-            await self.page.wait_for_timeout(150)
+            await wait_for_render_frame(self.page, frames=2, min_ms=150, timeout_ms=1200)
         except Exception:
             pass
 
@@ -180,7 +180,7 @@ class VideoDetailsPage(BaseStudioPage):
                 return True
 
             await self.safe_click(trg, timeout_ms=4000)
-            await self.page.wait_for_timeout(200)
+            await wait_for_render_frame(self.page, frames=2, min_ms=150, timeout_ms=1200)
             picked = await self.page.evaluate(
                 """(cands) => {
                     document.querySelectorAll('[data-ytbs-vlang-pick]').forEach(el => el.removeAttribute('data-ytbs-vlang-pick'));
@@ -214,7 +214,7 @@ class VideoDetailsPage(BaseStudioPage):
                 opt_loc = self.page.locator("[data-ytbs-vlang-pick='1']").first
                 await opt_loc.scroll_into_view_if_needed()
                 await self.safe_click(opt_loc, timeout_ms=4000)
-                await self.page.wait_for_timeout(180)
+                await wait_for_render_frame(self.page, frames=2, min_ms=150, timeout_ms=1200)
                 try:
                     await self.page.evaluate(
                         "() => document.querySelectorAll('[data-ytbs-vlang-pick]').forEach(el => el.removeAttribute('data-ytbs-vlang-pick'))"
@@ -577,7 +577,7 @@ class VideoDetailsPage(BaseStudioPage):
                 }
             }"""
         )
-        await self.page.wait_for_timeout(250)
+        await wait_for_render_frame(self.page, frames=2, min_ms=150, timeout_ms=1200)
         if await self._check_playlist_in_dialog(dialog, clean_name, playlist_id=playlist_id):
             return True
 
@@ -608,7 +608,7 @@ class VideoDetailsPage(BaseStudioPage):
             )
             if not scrolled:
                 break
-            await self.page.wait_for_timeout(220)
+            await wait_for_render_frame(self.page, frames=1, min_ms=120, timeout_ms=1000)
             if await self._check_playlist_in_dialog(dialog, clean_name, playlist_id=playlist_id):
                 return True
         return False
@@ -657,7 +657,7 @@ class VideoDetailsPage(BaseStudioPage):
             "playlist_dialog_new_button", stage="details_saving", timeout_ms=3500
         )
         await new_btn.click(timeout=5000)
-        await self.page.wait_for_timeout(300)
+        await wait_for_render_frame(self.page, frames=2, min_ms=150, timeout_ms=1200)
 
         # Handle YouTube Studio's 2-step 'New playlist' popup menu (New playlist vs New podcast)
         try:
@@ -1664,7 +1664,7 @@ class VisibilityPage(BaseStudioPage):
         except Exception:
             await self.safe_click(cb, timeout_ms=4000)
 
-        await self.page.wait_for_timeout(200)
+        await wait_for_render_frame(self.page, frames=2, min_ms=150, timeout_ms=1200)
         is_checked, _ = await _inspect_state()
         if is_checked == enabled:
             return True
@@ -1681,7 +1681,7 @@ class VisibilityPage(BaseStudioPage):
                     }
                 }"""
             )
-            await self.page.wait_for_timeout(200)
+            await wait_for_render_frame(self.page, frames=2, min_ms=150, timeout_ms=1200)
         except Exception:
             pass
 
@@ -2065,7 +2065,7 @@ class VisibilityPage(BaseStudioPage):
                     except Exception:
                         pass
                     if clicked:
-                        await self.page.wait_for_timeout(300)
+                        await wait_for_render_frame(self.page, frames=2, min_ms=150, timeout_ms=1200)
                         return True
                 except Exception:
                     try:
@@ -2079,7 +2079,7 @@ class VisibilityPage(BaseStudioPage):
                 sec = self.page.locator(secondary_sel).first
                 if await sec.count() > 0 and await sec.is_visible():
                     await self.safe_click(sec, timeout_ms=5000)
-                    await self.page.wait_for_timeout(300)
+                    await wait_for_render_frame(self.page, frames=2, min_ms=150, timeout_ms=1200)
                     return True
             except Exception:
                 pass
@@ -2781,6 +2781,7 @@ def _candidate_studio_time_strings(
 async def _clear_and_fill_input(loc: Any, text: str) -> None:
     """Replace input value cleanly without appending onto prior text or triggering focus bleed."""
     target = await _resolve_editable_target(loc)
+    await ensure_page_active(getattr(target, "page", None))
     tag = await target.evaluate("el => el.tagName.toLowerCase()")
     if tag in ("input", "textarea"):
         await target.click()
@@ -2823,6 +2824,7 @@ async def _resolve_editable_target(loc: Any) -> Any:
 
 async def _fill_editable(loc: Any, text: str) -> None:
     target = await _resolve_editable_target(loc)
+    await ensure_page_active(getattr(target, "page", None))
     tag = await target.evaluate("el => el.tagName.toLowerCase()")
     if tag in ("input", "textarea"):
         await target.fill(text)

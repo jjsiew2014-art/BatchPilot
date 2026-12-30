@@ -10,8 +10,9 @@ use ytbs_core::scheduler::models::{CreatePublicationInput, UpsertChannelSchedule
 use ytbs_core::scheduler::{local_service, repo as sched_repo, service as sched_service};
 use ytbs_core::services::{channel_service, description_v2_service, video_service, AppContext};
 use ytbs_core::upload::models::{
-    AssignThumbnailInput, CreateUploadTaskV4Input, RecordVerificationInput,
-    UpdateBrowserProfileAuthInput, UpdateUploadStageInput, UpsertChannelUploadSettingsInput,
+    AssignThumbnailInput, BulkUpdateUploadTasksV4Input, CreateUploadTaskV4Input,
+    RecordVerificationInput, UpdateBrowserProfileAuthInput, UpdateTasksAutoUploadInput,
+    UpdateUploadStageInput, UpdateUploadTaskV4Input, UpsertChannelUploadSettingsInput,
 };
 use ytbs_core::upload::{repo as upload_repo, service as upload_service};
 
@@ -893,4 +894,362 @@ async fn publishing_calendar_manual_confirm_requires_attention_uploaded_video() 
     .unwrap();
     assert_eq!(all_total, 1);
     assert_eq!(all_rows[0].id, task.id);
+}
+
+#[tokio::test]
+async fn phase4_edit_queued_upload_task_single_and_bulk() {
+    let tmp = TempDir::new().unwrap();
+    let ctx = make_ctx(&tmp).await;
+
+    let (ch1, vid1, _ver1) = seed_channel_video_approved_desc(&ctx, &tmp, "Edit Channel One").await;
+    let ch2 = channel_service::create_channel(
+        &ctx,
+        CreateChannelInput {
+            name: "Edit Channel Two".to_string(),
+            url: "https://youtube.com/@edit_two".to_string(),
+            is_enabled: true,
+            notes: String::new(),
+            profile_dir: None,
+            default_template_id: None,
+            account_group: String::new(),
+        },
+    )
+    .await
+    .unwrap();
+
+    // Create a linked immediate scheduled publication + queued upload task
+    let pub1 = sched_service::create_immediate_publication(
+        &ctx,
+        &vid1,
+        &ch1,
+        Some("Initial Title"),
+        "private",
+        Some("UTC"),
+        "Quick Upload batch qb_edit_1",
+        false,
+        "execution_pending",
+    )
+    .await
+    .unwrap();
+
+    let task1 = upload_service::create_upload_task_v4(
+        &ctx,
+        CreateUploadTaskV4Input {
+            video_id: vid1.clone(),
+            channel_id: ch1.clone(),
+            scheduled_publication_id: Some(pub1.id.clone()),
+            title: Some("Initial Title".to_string()),
+            description: Some("Initial description".to_string()),
+            visibility: Some("private".to_string()),
+            tags: Some(vec!["alpha".to_string()]),
+            playlist_names: Some(vec!["Playlist A".to_string()]),
+            ..Default::default()
+        },
+    )
+    .await
+    .unwrap();
+
+    // Create valid thumbnail & subtitle files on disk
+    let thumb_path = tmp.path().join("custom_thumb.jpg");
+    std::fs::write(&thumb_path, vec![0xFFu8, 0xD8, 0xFF, 0xE0, 0x00, 0x10]).unwrap();
+    let srt_path = tmp.path().join("captions.srt");
+    std::fs::write(
+        &srt_path,
+        "1\n00:00:01,000 --> 00:00:03,000\nHello world\n",
+    )
+    .unwrap();
+
+    let sched_utc = (Utc::now() + Duration::hours(6)).to_rfc3339();
+    let edited = upload_service::update_upload_task_v4(
+        &ctx,
+        UpdateUploadTaskV4Input {
+            task_id: task1.id.clone(),
+            channel_id: Some(ch2.id.clone()),
+            title: Some("Updated Queue Title".to_string()),
+            description: Some("Updated description body".to_string()),
+            visibility: Some("scheduled".to_string()),
+            scheduled_publish_utc: Some(sched_utc.clone()),
+            scheduled_timezone: Some("Asia/Shanghai".to_string()),
+            set_as_premiere: Some(true),
+            audience_setting: Some("made_for_kids".to_string()),
+            altered_content: Some("yes".to_string()),
+            tags: Some(vec!["alpha".to_string(), "Beta".to_string(), "ALPHA".to_string()]),
+            playlist_names: Some(vec!["Playlist A".to_string(), "Playlist B".to_string()]),
+            confirmation_mode: Some("automated_after_explicit_opt_in".to_string()),
+            thumbnail_file_path: Some(thumb_path.to_string_lossy().to_string()),
+            subtitle_file_path: Some(srt_path.to_string_lossy().to_string()),
+            subtitle_language: Some("en".to_string()),
+            subtitle_enabled: Some(true),
+            reset_to_queued: false,
+        },
+    )
+    .await
+    .unwrap();
+
+    assert_eq!(edited.channel_id, ch2.id);
+    assert!(edited.description_version_id.is_none());
+    assert_eq!(edited.title, "Updated Queue Title");
+    assert_eq!(edited.description, "Updated description body");
+    assert_eq!(edited.visibility, "scheduled");
+    assert_eq!(edited.scheduled_timezone, "Asia/Shanghai");
+    assert!(edited.set_as_premiere);
+    assert_eq!(edited.audience_setting, "made_for_kids");
+    assert_eq!(edited.altered_content, "yes");
+    assert_eq!(edited.tags_json, r#"["alpha","Beta"]"#);
+    assert_eq!(edited.playlist_name, "Playlist A");
+    assert_eq!(edited.playlist_names_json, r#"["Playlist A","Playlist B"]"#);
+    assert_eq!(edited.confirmation_mode, "automated_after_explicit_opt_in");
+    assert!(edited.thumbnail_asset_id.is_some());
+    assert!(edited.subtitle_enabled);
+    assert_eq!(edited.subtitle_language, "en");
+
+    // Linked Publishing Calendar entry must be synced!
+    let pub_after = sched_repo::get_publication(ctx.db.pool(), &pub1.id)
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(pub_after.channel_id, ch2.id);
+    assert_eq!(pub_after.title, "Updated Queue Title");
+    assert_eq!(pub_after.publishing_mode, "scheduled");
+    assert_eq!(pub_after.timezone, "Asia/Shanghai");
+
+    // Auto-Upload cross-validation: schedule must be >= 15m after auto_upload_at_utc
+    let auto_at = (Utc::now() + Duration::hours(2)).to_rfc3339();
+    upload_service::update_tasks_auto_upload_schedule(
+        &ctx,
+        UpdateTasksAutoUploadInput {
+            task_ids: vec![task1.id.clone()],
+            enabled: true,
+            auto_upload_at_utc: Some(auto_at),
+            auto_upload_timezone: Some("UTC".to_string()),
+            stagger_minutes: 0,
+            switch_to_automatic_confirmation: false,
+            reset_failed_to_queued: false,
+        },
+    )
+    .await
+    .unwrap();
+    let too_early = (Utc::now() + Duration::hours(2) + Duration::minutes(5)).to_rfc3339();
+    assert!(upload_service::update_upload_task_v4(
+        &ctx,
+        UpdateUploadTaskV4Input {
+            task_id: task1.id.clone(),
+            visibility: Some("scheduled".to_string()),
+            scheduled_publish_utc: Some(too_early),
+            ..Default::default()
+        },
+    )
+    .await
+    .is_err());
+
+    // Switching visibility back to unlisted clears schedule & premiere
+    let unlisted = upload_service::update_upload_task_v4(
+        &ctx,
+        UpdateUploadTaskV4Input {
+            task_id: task1.id.clone(),
+            visibility: Some("unlisted".to_string()),
+            thumbnail_file_path: Some(String::new()),
+            ..Default::default()
+        },
+    )
+    .await
+    .unwrap();
+    assert_eq!(unlisted.visibility, "unlisted");
+    assert!(unlisted.scheduled_publish_utc.is_none());
+    assert!(!unlisted.set_as_premiere);
+    assert!(unlisted.thumbnail_asset_id.is_none());
+
+    // Validation guards: empty title, >100 char title
+    assert!(upload_service::update_upload_task_v4(
+        &ctx,
+        UpdateUploadTaskV4Input {
+            task_id: task1.id.clone(),
+            title: Some("   ".to_string()),
+            ..Default::default()
+        },
+    )
+    .await
+    .is_err());
+    assert!(upload_service::update_upload_task_v4(
+        &ctx,
+        UpdateUploadTaskV4Input {
+            task_id: task1.id.clone(),
+            title: Some("A".repeat(101)),
+            ..Default::default()
+        },
+    )
+    .await
+    .is_err());
+
+    // Failed task can be edited and reset back to queued
+    upload_service::update_upload_stage(
+        &ctx,
+        UpdateUploadStageInput {
+            task_id: task1.id.clone(),
+            stage: "failed".to_string(),
+            progress_percent: Some(20),
+            progress_indeterminate: Some(false),
+            session_id: None,
+            youtube_video_id: Some("YT_DRAFT_1".to_string()),
+            youtube_video_url: Some("https://youtu.be/YT_DRAFT_1".to_string()),
+            error_code: Some("NET_ERR".to_string()),
+            error_message: Some("Network drop".to_string()),
+            message: None,
+            event_name: None,
+        },
+    )
+    .await
+    .unwrap();
+
+    // Channel change blocked once youtube_video_id exists
+    assert!(upload_service::update_upload_task_v4(
+        &ctx,
+        UpdateUploadTaskV4Input {
+            task_id: task1.id.clone(),
+            channel_id: Some(ch1.clone()),
+            ..Default::default()
+        },
+    )
+    .await
+    .is_err());
+
+    // Metadata edit + reset_to_queued succeeds
+    let reset_ok = upload_service::update_upload_task_v4(
+        &ctx,
+        UpdateUploadTaskV4Input {
+            task_id: task1.id.clone(),
+            title: Some("Fixed Before Retry".to_string()),
+            reset_to_queued: true,
+            ..Default::default()
+        },
+    )
+    .await
+    .unwrap();
+    assert_eq!(reset_ok.upload_stage, "queued");
+    assert_eq!(reset_ok.state, "pending");
+    assert!(reset_ok.error_message.is_none());
+    assert_eq!(reset_ok.title, "Fixed Before Retry");
+
+    // Second task for bulk edit test
+    let vid2_path = tmp.path().join("p4_media").join("bulk_second.mp4");
+    std::fs::write(&vid2_path, b"SECOND_VIDEO_BYTES_FOR_BULK_EDIT").unwrap();
+    let imp2 = video_service::import_video_files(&ctx, vec![vid2_path], "p4_test", true, false)
+        .await
+        .unwrap();
+    let vid2 = imp2.imported[0].id.clone();
+    let (_desc2, ver2) = description_v2_service::save_version(
+        &ctx,
+        SaveDescriptionVersionInput {
+            video_id: vid2.clone(),
+            channel_id: ch2.id.clone(),
+            content: "Desc 2".to_string(),
+            source_type: "MANUAL_EDIT".to_string(),
+            provider_id: None,
+            provider_name: None,
+            model_name: None,
+            prompt_preset_id: None,
+            template_id: None,
+            prompt_resolved: None,
+            duration_ms: None,
+            prompt_tokens: None,
+            completion_tokens: None,
+            total_tokens: None,
+            finish_reason: None,
+            title_input: Some("Bulk Second".to_string()),
+            artist_input: None,
+            album_input: None,
+            year_input: None,
+            custom_text: None,
+            confirm_overwrite_approved: true,
+        },
+    )
+    .await
+    .unwrap();
+    description_v2_service::approve_description(
+        &ctx,
+        ApproveDescriptionInput {
+            video_id: vid2.clone(),
+            channel_id: ch2.id.clone(),
+            version_id: Some(ver2.id),
+        },
+    )
+    .await
+    .unwrap();
+
+    let task2 = upload_service::create_upload_task_v4(
+        &ctx,
+        CreateUploadTaskV4Input {
+            video_id: vid2.clone(),
+            channel_id: ch2.id.clone(),
+            title: Some("Bulk Second".to_string()),
+            visibility: Some("private".to_string()),
+            tags: Some(vec!["existing".to_string()]),
+            playlist_names: Some(vec!["Existing PL".to_string()]),
+            ..Default::default()
+        },
+    )
+    .await
+    .unwrap();
+
+    // Bulk append tags & playlists and set visibility to public
+    let bulk_res = upload_service::bulk_update_upload_tasks_v4(
+        &ctx,
+        BulkUpdateUploadTasksV4Input {
+            task_ids: vec![task1.id.clone(), task2.id.clone()],
+            visibility: Some("public".to_string()),
+            tags: Some(vec!["shared".to_string()]),
+            tags_mode: "append".to_string(),
+            playlist_names: Some(vec!["Shared PL".to_string()]),
+            playlists_mode: "append".to_string(),
+            altered_content: Some("no".to_string()),
+            ..Default::default()
+        },
+    )
+    .await
+    .unwrap();
+    assert_eq!(bulk_res.len(), 2);
+    assert_eq!(bulk_res[0].visibility, "public");
+    assert_eq!(bulk_res[1].visibility, "public");
+    assert_eq!(bulk_res[1].tags_json, r#"["existing","shared"]"#);
+    assert_eq!(bulk_res[1].playlist_names_json, r#"["Existing PL","Shared PL"]"#);
+    assert_eq!(bulk_res[0].altered_content, "no");
+    assert_eq!(bulk_res[1].altered_content, "no");
+
+    // Start task2 (now active/locked) -> editing either single or bulk MUST fail atomically!
+    let (_started, _sess, _att) = upload_service::start_upload_task(
+        &ctx,
+        &task2.id,
+        "worker-test",
+        "playwright_youtube_studio",
+        None,
+        None,
+    )
+    .await
+    .unwrap();
+    assert!(upload_service::update_upload_task_v4(
+        &ctx,
+        UpdateUploadTaskV4Input {
+            task_id: task2.id.clone(),
+            title: Some("Should Fail".to_string()),
+            ..Default::default()
+        },
+    )
+    .await
+    .is_err());
+    assert!(upload_service::bulk_update_upload_tasks_v4(
+        &ctx,
+        BulkUpdateUploadTasksV4Input {
+            task_ids: vec![task1.id.clone(), task2.id.clone()],
+            visibility: Some("private".to_string()),
+            ..Default::default()
+        },
+    )
+    .await
+    .is_err());
+    // Atomic rollback check: task1 must STILL be public!
+    let t1_after = upload_repo::get_task_v4_view(ctx.db.pool(), &task1.id)
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(t1_after.visibility, "public");
 }

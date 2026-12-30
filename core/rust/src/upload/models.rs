@@ -270,6 +270,80 @@ pub struct UpdateTasksAutoUploadInput {
     pub reset_failed_to_queued: bool,
 }
 
+#[derive(Debug, Clone, Deserialize, Default)]
+pub struct UpdateUploadTaskV4Input {
+    pub task_id: String,
+    #[serde(default)]
+    pub channel_id: Option<String>,
+    #[serde(default)]
+    pub title: Option<String>,
+    #[serde(default)]
+    pub description: Option<String>,
+    #[serde(default)]
+    pub visibility: Option<String>,
+    #[serde(default)]
+    pub scheduled_publish_utc: Option<String>,
+    #[serde(default)]
+    pub scheduled_timezone: Option<String>,
+    #[serde(default)]
+    pub set_as_premiere: Option<bool>,
+    #[serde(default)]
+    pub audience_setting: Option<String>,
+    #[serde(default)]
+    pub altered_content: Option<String>,
+    #[serde(default)]
+    pub tags: Option<Vec<String>>,
+    #[serde(default)]
+    pub playlist_names: Option<Vec<String>>,
+    #[serde(default)]
+    pub confirmation_mode: Option<String>,
+    /// `None` = unchanged, `Some("")` = clear thumbnail, `Some(path)` = validate & assign thumbnail
+    #[serde(default)]
+    pub thumbnail_file_path: Option<String>,
+    /// `None` = unchanged, `Some("")` = clear subtitle path, `Some(path)` = set subtitle path
+    #[serde(default)]
+    pub subtitle_file_path: Option<String>,
+    #[serde(default)]
+    pub subtitle_language: Option<String>,
+    #[serde(default)]
+    pub subtitle_enabled: Option<bool>,
+    #[serde(default)]
+    pub reset_to_queued: bool,
+}
+
+#[derive(Debug, Clone, Deserialize, Default)]
+pub struct BulkUpdateUploadTasksV4Input {
+    pub task_ids: Vec<String>,
+    #[serde(default)]
+    pub channel_id: Option<String>,
+    #[serde(default)]
+    pub visibility: Option<String>,
+    #[serde(default)]
+    pub scheduled_publish_utc: Option<String>,
+    #[serde(default)]
+    pub scheduled_timezone: Option<String>,
+    #[serde(default)]
+    pub set_as_premiere: Option<bool>,
+    #[serde(default)]
+    pub audience_setting: Option<String>,
+    #[serde(default)]
+    pub altered_content: Option<String>,
+    #[serde(default)]
+    pub tags: Option<Vec<String>>,
+    #[serde(default = "default_replace")]
+    pub tags_mode: String,
+    #[serde(default)]
+    pub playlist_names: Option<Vec<String>>,
+    #[serde(default = "default_replace")]
+    pub playlists_mode: String,
+    #[serde(default)]
+    pub description: Option<String>,
+    #[serde(default)]
+    pub confirmation_mode: Option<String>,
+    #[serde(default)]
+    pub reset_to_queued: bool,
+}
+
 #[derive(Debug, Clone, Deserialize)]
 pub struct UpdateUploadStageInput {
     pub task_id: String,
@@ -475,4 +549,7 @@ fn default_three() -> i64 {
 }
 fn default_altered_content() -> String {
     "unset".to_string()
+}
+fn default_replace() -> String {
+    "replace".to_string()
 }

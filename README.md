@@ -10,7 +10,7 @@
 </p>
 
 <p align="center">
-  <img src="https://img.shields.io/badge/version-v1.1.2-6366F1?style=flat-square" alt="Version v1.1.2" />
+  <img src="https://img.shields.io/badge/version-v1.1.3-6366F1?style=flat-square" alt="Version v1.1.3" />
   <img src="https://img.shields.io/badge/platform-Windows%2010%2F11%20x64%20%7C%20macOS%20ARM64-0EA5E9?style=flat-square" alt="Platforms" />
   <img src="https://img.shields.io/badge/theme-Light%20%2F%20Dark%20%2F%20System-10B981?style=flat-square" alt="Themes" />
 </p>
@@ -35,17 +35,15 @@ Your videos, settings and sign-in sessions stay on your computer. There is no Ba
 
 ---
 
-## What's new in v1.1.2
+## What's new in v1.1.3
 
-- **Batch Presets (save & reuse settings).** Save reusable presets for each type of video—including title rules, descriptions, playlists, tags, audience, AI disclosure, visibility, schedule, and auto-upload preferences—and apply them to a new folder of videos without losing your queue. You can also pull settings directly from **Recent Uploads** (and choose whether to reuse the video's Description Template or its exact text).
-- **Auto-Upload Start Time.** Pick a local time for BatchPilot to start uploading silently in the background (keep your computer on and BatchPilot running in the tray). Available in **Batch Upload → Visibility**, **Upload Queue**, **Settings**, and the interactive **Tutorial**.
-- **Live Upload Progress in Upload Queue.** Clicking **Upload Selected** now switches straight to a dedicated progress screen matching **Batch Upload → Publish**, with real-time progress and logs.
-- **Linked Delete between History & Calendar.** Delete one or more records in **Upload History** and their matching entries in **Publishing Calendar** are removed too—and vice versa.
-- **More reliable minimized uploads.** Improved background handling so uploads keep running smoothly even when the browser window is minimized.
-- **Much faster page switching & clearer controls.** Switching between tabs is significantly snappier, checkboxes and radio buttons are redesigned for crystal-clear visibility in both Dark and Light mode, and the Dark Mode tutorial buttons display properly.
-- **Cleaner Upload Queue.** Removed the redundant **Simulated Task** and **Dispatch Due** options for a simpler workflow.
+- **Edit videos right inside Upload Queue.** You no longer have to delete a task and start over when you spot a typo or want to change a thumbnail, playlist, or publish time. Double-click any queued video (or use **Edit…**, **Edit Details**, or right-click) to update its title, description, tags, playlists, audience, AI disclosure, thumbnail, subtitles, visibility, or schedule before uploading.
+- **Batch Edit multiple queued videos at once.** Select two or more queued tasks and click **Batch Edit…** to change only the items you tick—such as visibility, schedule, playlists, tags, description, audience, or AI disclosure—without touching each video's own title or thumbnail.
+- **Automatic Calendar sync.** If a queued video is already on your Publishing Calendar, updating its title, channel, visibility, or publish time keeps the calendar in sync automatically.
+- **Clearer details in the side panel.** The Upload Queue side panel now shows each video's **Playlists**, **Tags**, and **Thumbnail / Subtitle** status at a glance.
+- **Safe editing and easy retries.** Videos that are already uploading or finished are protected from accidental edits, and failed or cancelled tasks can be fixed and reset back to **Queued** in one step.
 
-See the full list in the [release notes](release/RELEASE_NOTES_v1.1.2.md).
+See the full list in the [release notes](release/RELEASE_NOTES_v1.1.3.md).
 
 ---
 
@@ -66,7 +64,7 @@ See the full list in the [release notes](release/RELEASE_NOTES_v1.1.2.md).
 - Preview the result before you use it.
 
 ### 🚀 Upload Queue, History & Calendar
-- **Upload Queue** – Review pending and active tasks with thumbnails, channel avatars and collapsible recovery options. Select multiple tasks with `Shift` or `Ctrl` (`Cmd` on Mac).
+- **Upload Queue** – Review, edit, and batch-edit pending videos with thumbnails, channel avatars, quick summaries, and collapsible recovery options. Select multiple tasks with `Shift` or `Ctrl` (`Cmd` on Mac).
 - **Publishing Calendar** – See everything planned by month, week, day or list.
 - **Upload History** – Search past uploads by title, channel, date or video ID, inspect the 7-step timeline and screenshots, and export reports as CSV, JSON or HTML.
 
@@ -80,7 +78,7 @@ See the full list in the [release notes](release/RELEASE_NOTES_v1.1.2.md).
 ## Install (for most people)
 
 ### Windows 10 / 11 (64-bit)
-1. Download **`BatchPilot_v1.1.2_windows_x64_setup.exe`** from the [Releases](../../releases) page. You do not need to install Python or anything else.
+1. Download **`BatchPilot_v1.1.3_windows_x64_setup.exe`** from the [Releases](../../releases) page. You do not need to install Python or anything else.
 2. Run the installer. BatchPilot is added to your Start Menu.
 3. Your data (channels, settings, history) is kept in `%LOCALAPPDATA%\YTBatchStudio` and is kept when you update.
 4. Make sure **Google Chrome** or **Microsoft Edge** is installed.
@@ -119,7 +117,7 @@ You need **Python 3.12+**, the **Rust toolchain**, and **Chrome** or **Edge**.
 ```powershell
 powershell -ExecutionPolicy Bypass -File packaging\windows\build_windows.ps1
 ```
-This builds the core engine, runs the privacy check, and creates `release/BatchPilot_v1.1.2_windows_x64_setup.exe`.
+This builds the core engine, runs the privacy check, and creates `release/BatchPilot_v1.1.3_windows_x64_setup.exe`.
 
 ### Run the tests
 ```powershell

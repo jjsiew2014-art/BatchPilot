@@ -3,12 +3,14 @@ use crate::hashing::compute_sha256_streaming;
 use crate::models::{UploadLogRecord, UploadSessionRecord};
 use crate::repositories::{channel_repo, description_v2_repo, task_repo, video_repo};
 use crate::scheduler::repo as sched_repo;
+use crate::scheduler::timezone::parse_iana_timezone;
 use crate::services::{AppContext, ServiceError};
 use crate::upload::models::{
-    AssignThumbnailInput, BrowserProfileV4Record, ChannelUploadSettingsRecord,
-    CreateUploadTaskV4Input, RecordArtifactInput, RecordVerificationInput, RecoveryAssessment,
-    ThumbnailAssetRecord, UpdateBrowserProfileAuthInput, UpdateTasksAutoUploadInput,
-    UpdateUploadStageInput, UploadArtifactRecord, UploadAttemptRecord, UploadReportSummary,
+    AssignThumbnailInput, BrowserProfileV4Record, BulkUpdateUploadTasksV4Input,
+    ChannelUploadSettingsRecord, CreateUploadTaskV4Input, RecordArtifactInput,
+    RecordVerificationInput, RecoveryAssessment, ThumbnailAssetRecord,
+    UpdateBrowserProfileAuthInput, UpdateTasksAutoUploadInput, UpdateUploadStageInput,
+    UpdateUploadTaskV4Input, UploadArtifactRecord, UploadAttemptRecord, UploadReportSummary,
     UploadTaskV4View, UploadVerificationRecord, UpsertChannelUploadSettingsInput,
 };
 use crate::upload::repo;
@@ -2196,4 +2198,1209 @@ pub async fn release_claimed_auto_upload_tasks(
     }
     tx.commit().await?;
     Ok(released)
+}
+
+const MAX_YOUTUBE_TITLE_CHARS: usize = 100;
+const MAX_YOUTUBE_DESCRIPTION_CHARS: usize = 5000;
+const MAX_YOUTUBE_TAGS_CHARS: usize = 500;
+
+fn is_stage_editable(stage: UploadStage) -> bool {
+    matches!(
+        stage,
+        UploadStage::Queued
+            | UploadStage::Failed
+            | UploadStage::RequiresAttention
+            | UploadStage::Cancelled
+    )
+}
+
+fn normalize_tags_checked(raw: &[String]) -> Result<Vec<String>, ServiceError> {
+    let mut out: Vec<String> = Vec::new();
+    let mut seen: std::collections::HashSet<String> = std::collections::HashSet::new();
+    for item in raw {
+        let trimmed = item.trim();
+        if trimmed.is_empty() {
+            continue;
+        }
+        if seen.insert(trimmed.to_lowercase()) {
+            out.push(trimmed.to_string());
+        }
+    }
+    let joined_len = out.join(",").chars().count();
+    if joined_len > MAX_YOUTUBE_TAGS_CHARS {
+        return Err(ServiceError::Validation(format!(
+            "Tags exceed YouTube's {MAX_YOUTUBE_TAGS_CHARS}-character limit ({joined_len} chars)."
+        )));
+    }
+    Ok(out)
+}
+
+fn normalize_playlist_names(raw: &[String]) -> Vec<String> {
+    let mut out: Vec<String> = Vec::new();
+    let mut seen: std::collections::HashSet<String> = std::collections::HashSet::new();
+    for item in raw {
+        let trimmed = item.trim();
+        if trimmed.is_empty() {
+            continue;
+        }
+        if seen.insert(trimmed.to_lowercase()) {
+            out.push(trimmed.to_string());
+        }
+    }
+    out
+}
+
+fn parse_existing_string_list(raw_json: &str) -> Vec<String> {
+    serde_json::from_str::<Vec<String>>(raw_json).unwrap_or_default()
+}
+
+/// Validates and edits a single queued/failed/attention/cancelled upload task before batch upload,
+/// transactionally updating `upload_tasks`, linked `scheduled_publications`, and `upload_logs`.
+pub async fn update_upload_task_v4(
+    ctx: &AppContext,
+    input: UpdateUploadTaskV4Input,
+) -> Result<UploadTaskV4View, ServiceError> {
+    let tid = input.task_id.trim();
+    if tid.is_empty() {
+        return Err(ServiceError::Validation("task_id cannot be empty".to_string()));
+    }
+
+    let task = repo::get_task_v4_view(ctx.db.pool(), tid)
+        .await?
+        .ok_or_else(|| ServiceError::NotFound(format!("Upload task not found: {tid}")))?;
+
+    let stage_enum = UploadStage::from_str(&task.upload_stage).map_err(ServiceError::Validation)?;
+    if !is_stage_editable(stage_enum) || task.lock_owner.is_some() {
+        return Err(ServiceError::Conflict(format!(
+            "Cannot edit upload task '{}' in stage '{}'. Only queued, failed, attention, or cancelled tasks can be edited.",
+            task.id, task.upload_stage
+        )));
+    }
+
+    let mut changed_fields: Vec<&'static str> = Vec::new();
+
+    // 1. Target Channel
+    let mut eff_channel_id = task.channel_id.clone();
+    let mut eff_browser_profile_id = task.browser_profile_id.clone();
+    let mut eff_desc_version_id = task.description_version_id.clone();
+    let mut channel_changed = false;
+    if let Some(ref raw_ch) = input.channel_id {
+        let new_ch_id = raw_ch.trim();
+        if !new_ch_id.is_empty() && new_ch_id != task.channel_id {
+            if task
+                .youtube_video_id
+                .as_deref()
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .is_some()
+            {
+                return Err(ServiceError::Conflict(
+                    "Cannot change target channel after a YouTube Studio draft has already been created for this task.".to_string(),
+                ));
+            }
+            let new_ch = channel_repo::get_by_id(ctx.db.pool(), new_ch_id)
+                .await?
+                .ok_or_else(|| ServiceError::NotFound(format!("Channel not found: {new_ch_id}")))?;
+            if !new_ch.is_enabled {
+                return Err(ServiceError::Validation(format!(
+                    "Target channel '{}' is disabled.",
+                    new_ch.name
+                )));
+            }
+            if !task.allow_reupload {
+                if let Some(dup) = task_repo::find_active_duplicate(
+                    ctx.db.pool(),
+                    &task.video_id,
+                    new_ch_id,
+                    task.is_simulated,
+                )
+                .await?
+                {
+                    if dup.id != task.id {
+                        return Err(ServiceError::Conflict(format!(
+                            "An active upload task already exists for '{}' on channel '{}' (task {}).",
+                            task.video_filename, new_ch.name, dup.id
+                        )));
+                    }
+                }
+                task_repo::release_inactive_reupload_nonces(
+                    ctx.db.pool(),
+                    &task.video_id,
+                    new_ch_id,
+                    !task.is_simulated,
+                )
+                .await?;
+            }
+            eff_channel_id = new_ch.id;
+            eff_browser_profile_id = new_ch.profile_id;
+            eff_desc_version_id = None;
+            channel_changed = true;
+            changed_fields.push("channel");
+        }
+    }
+
+    let target_settings = get_channel_upload_settings(ctx, &eff_channel_id).await?;
+
+    // 2. Title & Description
+    let eff_title = if let Some(ref raw_title) = input.title {
+        let cleaned = raw_title.trim().to_string();
+        if cleaned.is_empty() {
+            return Err(ServiceError::Validation("Video title cannot be empty.".to_string()));
+        }
+        let len = cleaned.chars().count();
+        if len > MAX_YOUTUBE_TITLE_CHARS {
+            return Err(ServiceError::Validation(format!(
+                "Title exceeds YouTube's {MAX_YOUTUBE_TITLE_CHARS}-character limit ({len} chars)."
+            )));
+        }
+        if cleaned != task.title {
+            changed_fields.push("title");
+        }
+        cleaned
+    } else {
+        task.title.clone()
+    };
+
+    let eff_description = if let Some(ref raw_desc) = input.description {
+        let len = raw_desc.chars().count();
+        if len > MAX_YOUTUBE_DESCRIPTION_CHARS {
+            return Err(ServiceError::Validation(format!(
+                "Description exceeds YouTube's {MAX_YOUTUBE_DESCRIPTION_CHARS}-character limit ({len} chars)."
+            )));
+        }
+        if raw_desc != &task.description {
+            changed_fields.push("description");
+            eff_desc_version_id = None;
+        }
+        raw_desc.clone()
+    } else {
+        task.description.clone()
+    };
+
+    // 3. Visibility, Schedule, Timezone & Premiere
+    let eff_visibility = if let Some(ref raw_vis) = input.visibility {
+        let v = raw_vis.trim().to_ascii_lowercase();
+        if !matches!(v.as_str(), "public" | "unlisted" | "private" | "scheduled") {
+            return Err(ServiceError::Validation(format!("Invalid visibility '{v}'.")));
+        }
+        if v != task.visibility {
+            changed_fields.push("visibility");
+        }
+        v
+    } else {
+        task.visibility.clone()
+    };
+
+    let eff_tz = if let Some(ref raw_tz) = input.scheduled_timezone {
+        let t = raw_tz.trim().to_string();
+        if t.is_empty() {
+            "UTC".to_string()
+        } else {
+            parse_iana_timezone(&t).map_err(ServiceError::Validation)?;
+            if t != task.scheduled_timezone {
+                changed_fields.push("timezone");
+            }
+            t
+        }
+    } else if task.scheduled_timezone.trim().is_empty() {
+        "UTC".to_string()
+    } else {
+        task.scheduled_timezone.clone()
+    };
+
+    let (eff_sched_utc, eff_sched_dt, eff_premiere) = if eff_visibility == "scheduled" {
+        let candidate_raw = match input.scheduled_publish_utc.as_deref() {
+            Some(s) if !s.trim().is_empty() => Some(s.trim().to_string()),
+            Some(_) => None,
+            None => task
+                .scheduled_publish_utc
+                .as_deref()
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .map(ToString::to_string),
+        };
+        let raw_utc = candidate_raw.ok_or_else(|| {
+            ServiceError::Validation(
+                "Visibility 'scheduled' requires a valid 'scheduled_publish_utc' timestamp.".to_string(),
+            )
+        })?;
+        let parsed = DateTime::parse_from_rfc3339(&raw_utc).map_err(|e| {
+            ServiceError::Validation(format!("Invalid scheduled_publish_utc RFC3339 timestamp: {e}"))
+        })?;
+        let utc_dt = parsed.with_timezone(&Utc);
+        let normalized = utc_dt.to_rfc3339();
+        if task.scheduled_publish_utc.as_deref() != Some(normalized.as_str()) {
+            changed_fields.push("schedule");
+        }
+        if task.auto_upload_enabled {
+            if let Some(ref auto_raw) = task.auto_upload_at_utc {
+                if let Ok(auto_parsed) = DateTime::parse_from_rfc3339(auto_raw) {
+                    let auto_dt = auto_parsed.with_timezone(&Utc);
+                    if utc_dt < auto_dt + Duration::minutes(15) {
+                        return Err(ServiceError::Validation(
+                            "YouTube scheduled publish time must be at least 15 minutes after the task's Auto-Upload Start Time.".to_string(),
+                        ));
+                    }
+                }
+            }
+        }
+        let prem = input.set_as_premiere.unwrap_or(task.set_as_premiere);
+        if prem != task.set_as_premiere {
+            changed_fields.push("premiere");
+        }
+        (Some(normalized), Some(utc_dt), prem)
+    } else {
+        if task.scheduled_publish_utc.is_some() {
+            changed_fields.push("schedule");
+        }
+        if task.set_as_premiere {
+            changed_fields.push("premiere");
+        }
+        (None, None, false)
+    };
+
+    // 4. Audience, Altered Content & Confirmation Mode
+    let eff_audience = if let Some(ref raw_aud) = input.audience_setting {
+        let a = raw_aud.trim().to_ascii_lowercase();
+        if !matches!(a.as_str(), "unset" | "not_made_for_kids" | "made_for_kids") {
+            return Err(ServiceError::Validation(format!("Invalid audience_setting '{a}'.")));
+        }
+        if a != task.audience_setting {
+            changed_fields.push("audience");
+        }
+        a
+    } else {
+        task.audience_setting.clone()
+    };
+
+    let eff_altered = if let Some(ref raw_alt) = input.altered_content {
+        let alt = raw_alt.trim().to_ascii_lowercase();
+        if !matches!(alt.as_str(), "unset" | "yes" | "no") {
+            return Err(ServiceError::Validation(format!("Invalid altered_content '{alt}'.")));
+        }
+        if alt != task.altered_content {
+            changed_fields.push("altered_content");
+        }
+        alt
+    } else {
+        task.altered_content.clone()
+    };
+
+    let eff_confirm = if let Some(ref raw_cm) = input.confirmation_mode {
+        let cm = raw_cm.trim().to_string();
+        if !matches!(
+            cm.as_str(),
+            "manual_confirmation" | "automated_after_explicit_opt_in"
+        ) {
+            return Err(ServiceError::Validation(format!(
+                "Invalid confirmation_mode '{cm}'."
+            )));
+        }
+        if cm != task.confirmation_mode {
+            changed_fields.push("confirmation_mode");
+        }
+        cm
+    } else {
+        task.confirmation_mode.clone()
+    };
+
+    // 5. Tags & Playlists
+    let eff_tags_json = if let Some(ref raw_tags) = input.tags {
+        let norm = normalize_tags_checked(raw_tags)?;
+        let serialized = serde_json::to_string(&norm).unwrap_or_else(|_| "[]".to_string());
+        if serialized != task.tags_json {
+            changed_fields.push("tags");
+        }
+        serialized
+    } else {
+        task.tags_json.clone()
+    };
+
+    let (eff_playlist_name, eff_playlist_names_json) = if let Some(ref raw_pls) = input.playlist_names {
+        let norm = normalize_playlist_names(raw_pls);
+        let first = norm.first().cloned().unwrap_or_default();
+        let serialized = serde_json::to_string(&norm).unwrap_or_else(|_| "[]".to_string());
+        if serialized != task.playlist_names_json || first != task.playlist_name {
+            changed_fields.push("playlists");
+        }
+        (first, serialized)
+    } else {
+        (task.playlist_name.clone(), task.playlist_names_json.clone())
+    };
+
+    // 6. Thumbnail Asset
+    let eff_thumb_id = if let Some(ref raw_tp) = input.thumbnail_file_path {
+        let trimmed = raw_tp.trim();
+        if trimmed.is_empty() {
+            if target_settings.thumbnail_policy == "required" && !task.is_simulated {
+                return Err(ServiceError::Validation(
+                    "Target channel requires a custom thumbnail; cannot clear thumbnail.".to_string(),
+                ));
+            }
+            if task.thumbnail_asset_id.is_some() {
+                changed_fields.push("thumbnail");
+            }
+            None
+        } else if task.thumbnail_file_path.as_deref().map(str::trim) == Some(trimmed)
+            && task.thumbnail_asset_id.is_some()
+            && Path::new(trimmed).is_file()
+        {
+            task.thumbnail_asset_id.clone()
+        } else {
+            let rec = assign_thumbnail(
+                ctx,
+                AssignThumbnailInput {
+                    video_id: task.video_id.clone(),
+                    file_path: trimmed.to_string(),
+                    mime_type: None,
+                    width: None,
+                    height: None,
+                    is_valid: None,
+                    validation_message: None,
+                    is_manual: true,
+                },
+            )
+            .await?;
+            if !rec.is_valid {
+                return Err(ServiceError::Validation(format!(
+                    "Invalid thumbnail image: {}",
+                    rec.validation_message
+                )));
+            }
+            changed_fields.push("thumbnail");
+            Some(rec.id)
+        }
+    } else {
+        task.thumbnail_asset_id.clone()
+    };
+
+    // 7. Subtitles (.srt)
+    let eff_sub_path: Option<String> = match input.subtitle_file_path {
+        Some(ref s) => {
+            let t = s.trim();
+            if t.is_empty() {
+                None
+            } else {
+                Some(t.to_string())
+            }
+        }
+        None => task.subtitle_file_path.clone(),
+    };
+    let eff_sub_lang = input
+        .subtitle_language
+        .as_deref()
+        .map(|s| s.trim().to_string())
+        .unwrap_or_else(|| task.subtitle_language.clone());
+    let eff_sub_enabled = if eff_sub_path.is_none() {
+        false
+    } else {
+        input.subtitle_enabled.unwrap_or(task.subtitle_enabled)
+    };
+    if eff_sub_enabled {
+        if let Some(ref sp) = eff_sub_path {
+            let p = Path::new(sp);
+            if !p.is_file() {
+                return Err(ServiceError::Validation(format!(
+                    "Subtitle file not found on disk: {sp}"
+                )));
+            }
+            let ext = p
+                .extension()
+                .and_then(|e| e.to_str())
+                .unwrap_or("")
+                .to_ascii_lowercase();
+            if ext != "srt" {
+                return Err(ServiceError::Validation(format!(
+                    "Unsupported subtitle format '.{ext}'; please choose an .srt file."
+                )));
+            }
+        }
+    }
+    if eff_sub_path != task.subtitle_file_path
+        || eff_sub_lang != task.subtitle_language
+        || eff_sub_enabled != task.subtitle_enabled
+    {
+        changed_fields.push("subtitles");
+    }
+
+    // 8. Optional Reset to Queued
+    let should_reset = input.reset_to_queued
+        && matches!(
+            stage_enum,
+            UploadStage::Failed | UploadStage::RequiresAttention | UploadStage::Cancelled
+        );
+    if should_reset {
+        changed_fields.push("stage_reset");
+    }
+
+    let now = Utc::now().to_rfc3339();
+    let mut tx = ctx.db.pool().begin_with("BEGIN IMMEDIATE").await?;
+
+    // Re-check stage and lock inside transaction to prevent races with worker startup
+    let cur_row: Option<(String, Option<String>)> =
+        sqlx::query_as("SELECT upload_stage, lock_owner FROM upload_tasks WHERE id = ?")
+            .bind(tid)
+            .fetch_optional(&mut *tx)
+            .await?;
+    let Some((cur_stage_str, cur_lock)) = cur_row else {
+        return Err(ServiceError::NotFound(format!("Upload task not found: {tid}")));
+    };
+    let cur_stage_enum = UploadStage::from_str(&cur_stage_str).map_err(ServiceError::Validation)?;
+    if !is_stage_editable(cur_stage_enum) || cur_lock.is_some() {
+        return Err(ServiceError::Conflict(format!(
+            "Upload task '{tid}' is no longer editable (stage: '{cur_stage_str}')."
+        )));
+    }
+
+    sqlx::query(
+        "UPDATE upload_tasks
+         SET channel_id = ?,
+             browser_profile_id = ?,
+             description_version_id = ?,
+             thumbnail_asset_id = ?,
+             title = ?,
+             description = ?,
+             visibility = ?,
+             scheduled_publish_utc = ?,
+             scheduled_at = ?,
+             scheduled_timezone = ?,
+             set_as_premiere = ?,
+             audience_setting = ?,
+             altered_content = ?,
+             tags_json = ?,
+             playlist_name = ?,
+             playlist_names_json = ?,
+             confirmation_mode = ?,
+             subtitle_file_path = ?,
+             subtitle_language = ?,
+             subtitle_enabled = ?,
+             upload_stage = CASE WHEN ? = 1 THEN 'queued' ELSE upload_stage END,
+             state = CASE WHEN ? = 1 THEN 'pending' ELSE state END,
+             progress_percent = CASE WHEN ? = 1 THEN 0 ELSE progress_percent END,
+             progress_indeterminate = CASE WHEN ? = 1 THEN 0 ELSE progress_indeterminate END,
+             error_code = CASE WHEN ? = 1 THEN NULL ELSE error_code END,
+             error_message = CASE WHEN ? = 1 THEN NULL ELSE error_message END,
+             updated_at = ?
+         WHERE id = ?",
+    )
+    .bind(&eff_channel_id)
+    .bind(&eff_browser_profile_id)
+    .bind(&eff_desc_version_id)
+    .bind(&eff_thumb_id)
+    .bind(&eff_title)
+    .bind(&eff_description)
+    .bind(&eff_visibility)
+    .bind(&eff_sched_utc)
+    .bind(&eff_sched_utc)
+    .bind(&eff_tz)
+    .bind(if eff_premiere { 1 } else { 0 })
+    .bind(&eff_audience)
+    .bind(&eff_altered)
+    .bind(&eff_tags_json)
+    .bind(&eff_playlist_name)
+    .bind(&eff_playlist_names_json)
+    .bind(&eff_confirm)
+    .bind(&eff_sub_path)
+    .bind(&eff_sub_lang)
+    .bind(if eff_sub_enabled { 1 } else { 0 })
+    .bind(if should_reset { 1 } else { 0 })
+    .bind(if should_reset { 1 } else { 0 })
+    .bind(if should_reset { 1 } else { 0 })
+    .bind(if should_reset { 1 } else { 0 })
+    .bind(if should_reset { 1 } else { 0 })
+    .bind(if should_reset { 1 } else { 0 })
+    .bind(&now)
+    .bind(tid)
+    .execute(&mut *tx)
+    .await?;
+
+    // Sync linked Publishing Calendar entry if present
+    let mut synced_pub_id: Option<String> = None;
+    if let Some(ref pub_id) = task
+        .scheduled_publication_id
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+    {
+        if channel_changed {
+            // Avoid UNIQUE(video_id, channel_id, allow_duplicate_nonce) collision when reassigning channel
+            let dup_pub: Option<(String,)> = sqlx::query_as(
+                "SELECT id FROM scheduled_publications
+                 WHERE video_id = ? AND channel_id = ? AND id != ? AND status NOT IN ('cancelled')
+                 LIMIT 1",
+            )
+            .bind(&task.video_id)
+            .bind(&eff_channel_id)
+            .bind(pub_id)
+            .fetch_optional(&mut *tx)
+            .await?;
+            if dup_pub.is_some() {
+                sqlx::query(
+                    "UPDATE scheduled_publications SET allow_duplicate_nonce = ? WHERE id = ?",
+                )
+                .bind(Uuid::new_v4().to_string())
+                .bind(pub_id)
+                .execute(&mut *tx)
+                .await?;
+            }
+        }
+
+        if eff_visibility == "scheduled" {
+            let dt_utc = eff_sched_dt.unwrap();
+            let tz_parsed = parse_iana_timezone(&eff_tz).unwrap_or(chrono_tz::UTC);
+            let intended_local = dt_utc
+                .with_timezone(&tz_parsed)
+                .format("%Y-%m-%dT%H:%M:%S")
+                .to_string();
+            let res = sqlx::query(
+                "UPDATE scheduled_publications
+                 SET channel_id = ?,
+                     title = ?,
+                     visibility = 'public',
+                     publishing_mode = 'scheduled',
+                     scheduled_at_utc = ?,
+                     timezone = ?,
+                     intended_local_datetime = ?,
+                     is_manually_modified = 1,
+                     status = CASE WHEN ? = 1 AND status IN ('execution_failed', 'requires_attention', 'cancelled') THEN 'ready' ELSE status END,
+                     updated_at = ?
+                 WHERE id = ?",
+            )
+            .bind(&eff_channel_id)
+            .bind(&eff_title)
+            .bind(eff_sched_utc.as_deref().unwrap_or(""))
+            .bind(&eff_tz)
+            .bind(&intended_local)
+            .bind(if should_reset { 1 } else { 0 })
+            .bind(&now)
+            .bind(pub_id)
+            .execute(&mut *tx)
+            .await?;
+            if res.rows_affected() > 0 {
+                synced_pub_id = Some((*pub_id).to_string());
+            }
+        } else {
+            let res = sqlx::query(
+                "UPDATE scheduled_publications
+                 SET channel_id = ?,
+                     title = ?,
+                     visibility = ?,
+                     publishing_mode = 'immediate_handoff',
+                     timezone = ?,
+                     is_manually_modified = 1,
+                     status = CASE WHEN ? = 1 AND status IN ('execution_failed', 'requires_attention', 'cancelled') THEN 'execution_pending' ELSE status END,
+                     updated_at = ?
+                 WHERE id = ?",
+            )
+            .bind(&eff_channel_id)
+            .bind(&eff_title)
+            .bind(&eff_visibility)
+            .bind(&eff_tz)
+            .bind(if should_reset { 1 } else { 0 })
+            .bind(&now)
+            .bind(pub_id)
+            .execute(&mut *tx)
+            .await?;
+            if res.rows_affected() > 0 {
+                synced_pub_id = Some((*pub_id).to_string());
+            }
+        }
+    }
+
+    tx.commit().await?;
+
+    let fields_summary = if changed_fields.is_empty() {
+        "no changes".to_string()
+    } else {
+        changed_fields.join(", ")
+    };
+    let _ = task_repo::insert_log(
+        ctx.db.pool(),
+        &UploadLogRecord {
+            id: Uuid::new_v4().to_string(),
+            task_id: task.id.clone(),
+            session_id: None,
+            level: "info".to_string(),
+            message: format!("Upload task edited before upload ({fields_summary})"),
+            from_state: Some(task.upload_stage.clone()),
+            to_state: Some(if should_reset {
+                "queued".to_string()
+            } else {
+                task.upload_stage.clone()
+            }),
+            created_at: now,
+        },
+    )
+    .await;
+
+    let updated = repo::get_task_v4_view(ctx.db.pool(), tid)
+        .await?
+        .ok_or_else(|| ServiceError::NotFound(format!("Upload task not found after update: {tid}")))?;
+
+    ctx.events.emit(
+        "TASK_UPDATED",
+        json!({
+            "task_id": updated.id,
+            "channel_id": updated.channel_id,
+            "upload_stage": updated.upload_stage,
+            "edited_fields": changed_fields,
+        }),
+    );
+    if let Some(ref pub_id) = synced_pub_id {
+        ctx.events.emit(
+            "SCHEDULE_UPDATED",
+            json!({
+                "publication_id": pub_id,
+                "task_id": updated.id,
+            }),
+        );
+    }
+
+    Ok(updated)
+}
+
+/// Atomically updates selected fields across multiple editable upload tasks in the queue.
+/// If any task is actively executing, completed, locked, or fails validation, no tasks are modified.
+pub async fn bulk_update_upload_tasks_v4(
+    ctx: &AppContext,
+    input: BulkUpdateUploadTasksV4Input,
+) -> Result<Vec<UploadTaskV4View>, ServiceError> {
+    let clean_ids: Vec<String> = {
+        let mut seen = std::collections::HashSet::new();
+        input
+            .task_ids
+            .iter()
+            .map(|s| s.trim().to_string())
+            .filter(|s| !s.is_empty() && seen.insert(s.clone()))
+            .collect()
+    };
+    if clean_ids.is_empty() {
+        return Err(ServiceError::Validation("task_ids cannot be empty".to_string()));
+    }
+
+    let tags_mode = input.tags_mode.trim().to_ascii_lowercase();
+    if !matches!(tags_mode.as_str(), "replace" | "append") {
+        return Err(ServiceError::Validation(format!(
+            "Invalid tags_mode '{tags_mode}' (use 'replace' or 'append')."
+        )));
+    }
+    let playlists_mode = input.playlists_mode.trim().to_ascii_lowercase();
+    if !matches!(playlists_mode.as_str(), "replace" | "append") {
+        return Err(ServiceError::Validation(format!(
+            "Invalid playlists_mode '{playlists_mode}' (use 'replace' or 'append')."
+        )));
+    }
+
+    if let Some(ref desc) = input.description {
+        let len = desc.chars().count();
+        if len > MAX_YOUTUBE_DESCRIPTION_CHARS {
+            return Err(ServiceError::Validation(format!(
+                "Description exceeds YouTube's {MAX_YOUTUBE_DESCRIPTION_CHARS}-character limit ({len} chars)."
+            )));
+        }
+    }
+    if let Some(ref vis) = input.visibility {
+        let v = vis.trim().to_ascii_lowercase();
+        if !matches!(v.as_str(), "public" | "unlisted" | "private" | "scheduled") {
+            return Err(ServiceError::Validation(format!("Invalid visibility '{v}'.")));
+        }
+    }
+    if let Some(ref aud) = input.audience_setting {
+        let a = aud.trim().to_ascii_lowercase();
+        if !matches!(a.as_str(), "unset" | "not_made_for_kids" | "made_for_kids") {
+            return Err(ServiceError::Validation(format!("Invalid audience_setting '{a}'.")));
+        }
+    }
+    if let Some(ref alt) = input.altered_content {
+        let a = alt.trim().to_ascii_lowercase();
+        if !matches!(a.as_str(), "unset" | "yes" | "no") {
+            return Err(ServiceError::Validation(format!("Invalid altered_content '{a}'.")));
+        }
+    }
+    if let Some(ref cm) = input.confirmation_mode {
+        if !matches!(
+            cm.trim(),
+            "manual_confirmation" | "automated_after_explicit_opt_in"
+        ) {
+            return Err(ServiceError::Validation(format!(
+                "Invalid confirmation_mode '{cm}'."
+            )));
+        }
+    }
+    if let Some(ref raw_tz) = input.scheduled_timezone {
+        if !raw_tz.trim().is_empty() {
+            parse_iana_timezone(raw_tz).map_err(ServiceError::Validation)?;
+        }
+    }
+
+    let target_channel = if let Some(ref raw_ch) = input.channel_id {
+        let cid = raw_ch.trim();
+        if cid.is_empty() {
+            None
+        } else {
+            let ch = channel_repo::get_by_id(ctx.db.pool(), cid)
+                .await?
+                .ok_or_else(|| ServiceError::NotFound(format!("Channel not found: {cid}")))?;
+            if !ch.is_enabled {
+                return Err(ServiceError::Validation(format!(
+                    "Target channel '{}' is disabled.",
+                    ch.name
+                )));
+            }
+            Some(ch)
+        }
+    } else {
+        None
+    };
+
+    // Pre-load and validate every task before opening the write transaction
+    struct PreparedTaskUpdate {
+        task: UploadTaskV4View,
+        eff_channel_id: String,
+        eff_browser_profile_id: Option<String>,
+        eff_desc_version_id: Option<String>,
+        channel_changed: bool,
+        eff_description: String,
+        eff_visibility: String,
+        eff_sched_utc: Option<String>,
+        eff_sched_dt: Option<DateTime<Utc>>,
+        eff_tz: String,
+        eff_premiere: bool,
+        eff_audience: String,
+        eff_altered: String,
+        eff_tags_json: String,
+        eff_playlist_name: String,
+        eff_playlist_names_json: String,
+        eff_confirm: String,
+        should_reset: bool,
+    }
+
+    let mut prepared: Vec<PreparedTaskUpdate> = Vec::with_capacity(clean_ids.len());
+    for tid in &clean_ids {
+        let task = repo::get_task_v4_view(ctx.db.pool(), tid)
+            .await?
+            .ok_or_else(|| ServiceError::NotFound(format!("Upload task not found: {tid}")))?;
+        let stage_enum = UploadStage::from_str(&task.upload_stage).map_err(ServiceError::Validation)?;
+        if !is_stage_editable(stage_enum) || task.lock_owner.is_some() {
+            return Err(ServiceError::Conflict(format!(
+                "Cannot batch edit task '{}' in stage '{}'. Deselect active or completed tasks first.",
+                task.title, task.upload_stage
+            )));
+        }
+
+        let mut eff_channel_id = task.channel_id.clone();
+        let mut eff_browser_profile_id = task.browser_profile_id.clone();
+        let mut eff_desc_version_id = task.description_version_id.clone();
+        let mut channel_changed = false;
+        if let Some(ref ch) = target_channel {
+            if ch.id != task.channel_id {
+                if task
+                    .youtube_video_id
+                    .as_deref()
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                    .is_some()
+                {
+                    return Err(ServiceError::Conflict(format!(
+                        "Cannot change channel for '{}' because a YouTube Studio draft already exists.",
+                        task.title
+                    )));
+                }
+                if !task.allow_reupload {
+                    if let Some(dup) = task_repo::find_active_duplicate(
+                        ctx.db.pool(),
+                        &task.video_id,
+                        &ch.id,
+                        task.is_simulated,
+                    )
+                    .await?
+                    {
+                        if dup.id != task.id {
+                            return Err(ServiceError::Conflict(format!(
+                                "An active upload task already exists for '{}' on channel '{}'.",
+                                task.video_filename, ch.name
+                            )));
+                        }
+                    }
+                }
+                eff_channel_id = ch.id.clone();
+                eff_browser_profile_id = ch.profile_id.clone();
+                eff_desc_version_id = None;
+                channel_changed = true;
+            }
+        }
+
+        let eff_description = if let Some(ref desc) = input.description {
+            if desc != &task.description {
+                eff_desc_version_id = None;
+            }
+            desc.clone()
+        } else {
+            task.description.clone()
+        };
+
+        let eff_visibility = input
+            .visibility
+            .as_deref()
+            .map(|s| s.trim().to_ascii_lowercase())
+            .unwrap_or_else(|| task.visibility.clone());
+
+        let eff_tz = input
+            .scheduled_timezone
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(ToString::to_string)
+            .unwrap_or_else(|| {
+                if task.scheduled_timezone.trim().is_empty() {
+                    "UTC".to_string()
+                } else {
+                    task.scheduled_timezone.clone()
+                }
+            });
+
+        let (eff_sched_utc, eff_sched_dt, eff_premiere) = if eff_visibility == "scheduled" {
+            let candidate_raw = match input.scheduled_publish_utc.as_deref() {
+                Some(s) if !s.trim().is_empty() => Some(s.trim().to_string()),
+                _ => task
+                    .scheduled_publish_utc
+                    .as_deref()
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                    .map(ToString::to_string),
+            };
+            let raw_utc = candidate_raw.ok_or_else(|| {
+                ServiceError::Validation(format!(
+                    "Task '{}' requires a scheduled_publish_utc timestamp when visibility is 'scheduled'.",
+                    task.title
+                ))
+            })?;
+            let parsed = DateTime::parse_from_rfc3339(&raw_utc).map_err(|e| {
+                ServiceError::Validation(format!(
+                    "Invalid scheduled_publish_utc RFC3339 timestamp: {e}"
+                ))
+            })?;
+            let utc_dt = parsed.with_timezone(&Utc);
+            if task.auto_upload_enabled {
+                if let Some(ref auto_raw) = task.auto_upload_at_utc {
+                    if let Ok(auto_parsed) = DateTime::parse_from_rfc3339(auto_raw) {
+                        let auto_dt = auto_parsed.with_timezone(&Utc);
+                        if utc_dt < auto_dt + Duration::minutes(15) {
+                            return Err(ServiceError::Validation(format!(
+                                "Scheduled publish time for '{}' must be at least 15 minutes after its Auto-Upload Start Time.",
+                                task.title
+                            )));
+                        }
+                    }
+                }
+            }
+            let prem = input.set_as_premiere.unwrap_or(task.set_as_premiere);
+            (Some(utc_dt.to_rfc3339()), Some(utc_dt), prem)
+        } else {
+            (None, None, false)
+        };
+
+        let eff_audience = input
+            .audience_setting
+            .as_deref()
+            .map(|s| s.trim().to_ascii_lowercase())
+            .unwrap_or_else(|| task.audience_setting.clone());
+
+        let eff_altered = input
+            .altered_content
+            .as_deref()
+            .map(|s| s.trim().to_ascii_lowercase())
+            .unwrap_or_else(|| task.altered_content.clone());
+
+        let eff_confirm = input
+            .confirmation_mode
+            .as_deref()
+            .map(|s| s.trim().to_string())
+            .unwrap_or_else(|| task.confirmation_mode.clone());
+
+        let eff_tags_json = if let Some(ref new_tags) = input.tags {
+            let combined = if tags_mode == "append" {
+                let mut cur = parse_existing_string_list(&task.tags_json);
+                cur.extend(new_tags.iter().cloned());
+                cur
+            } else {
+                new_tags.clone()
+            };
+            let norm = normalize_tags_checked(&combined)?;
+            serde_json::to_string(&norm).unwrap_or_else(|_| "[]".to_string())
+        } else {
+            task.tags_json.clone()
+        };
+
+        let (eff_playlist_name, eff_playlist_names_json) = if let Some(ref new_pls) = input.playlist_names {
+            let combined = if playlists_mode == "append" {
+                let mut cur = parse_existing_string_list(&task.playlist_names_json);
+                if cur.is_empty() && !task.playlist_name.trim().is_empty() {
+                    cur.push(task.playlist_name.clone());
+                }
+                cur.extend(new_pls.iter().cloned());
+                cur
+            } else {
+                new_pls.clone()
+            };
+            let norm = normalize_playlist_names(&combined);
+            let first = norm.first().cloned().unwrap_or_default();
+            let serialized = serde_json::to_string(&norm).unwrap_or_else(|_| "[]".to_string());
+            (first, serialized)
+        } else {
+            (task.playlist_name.clone(), task.playlist_names_json.clone())
+        };
+
+        let should_reset = input.reset_to_queued
+            && matches!(
+                stage_enum,
+                UploadStage::Failed | UploadStage::RequiresAttention | UploadStage::Cancelled
+            );
+
+        prepared.push(PreparedTaskUpdate {
+            task,
+            eff_channel_id,
+            eff_browser_profile_id,
+            eff_desc_version_id,
+            channel_changed,
+            eff_description,
+            eff_visibility,
+            eff_sched_utc,
+            eff_sched_dt,
+            eff_tz,
+            eff_premiere,
+            eff_audience,
+            eff_altered,
+            eff_tags_json,
+            eff_playlist_name,
+            eff_playlist_names_json,
+            eff_confirm,
+            should_reset,
+        });
+    }
+
+    // Release inactive nonces if channel changed
+    for item in &prepared {
+        if item.channel_changed && !item.task.allow_reupload {
+            task_repo::release_inactive_reupload_nonces(
+                ctx.db.pool(),
+                &item.task.video_id,
+                &item.eff_channel_id,
+                !item.task.is_simulated,
+            )
+            .await?;
+        }
+    }
+
+    let now = Utc::now().to_rfc3339();
+    let mut tx = ctx.db.pool().begin_with("BEGIN IMMEDIATE").await?;
+    let mut synced_pubs: Vec<(String, String)> = Vec::new();
+
+    for item in &prepared {
+        let cur_row: Option<(String, Option<String>)> =
+            sqlx::query_as("SELECT upload_stage, lock_owner FROM upload_tasks WHERE id = ?")
+                .bind(&item.task.id)
+                .fetch_optional(&mut *tx)
+                .await?;
+        let Some((cur_stage_str, cur_lock)) = cur_row else {
+            return Err(ServiceError::NotFound(format!(
+                "Upload task not found: {}",
+                item.task.id
+            )));
+        };
+        let cur_stage_enum =
+            UploadStage::from_str(&cur_stage_str).map_err(ServiceError::Validation)?;
+        if !is_stage_editable(cur_stage_enum) || cur_lock.is_some() {
+            return Err(ServiceError::Conflict(format!(
+                "Upload task '{}' is no longer editable (stage: '{cur_stage_str}').",
+                item.task.id
+            )));
+        }
+
+        sqlx::query(
+            "UPDATE upload_tasks
+             SET channel_id = ?,
+                 browser_profile_id = ?,
+                 description_version_id = ?,
+                 description = ?,
+                 visibility = ?,
+                 scheduled_publish_utc = ?,
+                 scheduled_at = ?,
+                 scheduled_timezone = ?,
+                 set_as_premiere = ?,
+                 audience_setting = ?,
+                 altered_content = ?,
+                 tags_json = ?,
+                 playlist_name = ?,
+                 playlist_names_json = ?,
+                 confirmation_mode = ?,
+                 upload_stage = CASE WHEN ? = 1 THEN 'queued' ELSE upload_stage END,
+                 state = CASE WHEN ? = 1 THEN 'pending' ELSE state END,
+                 progress_percent = CASE WHEN ? = 1 THEN 0 ELSE progress_percent END,
+                 progress_indeterminate = CASE WHEN ? = 1 THEN 0 ELSE progress_indeterminate END,
+                 error_code = CASE WHEN ? = 1 THEN NULL ELSE error_code END,
+                 error_message = CASE WHEN ? = 1 THEN NULL ELSE error_message END,
+                 updated_at = ?
+             WHERE id = ?",
+        )
+        .bind(&item.eff_channel_id)
+        .bind(&item.eff_browser_profile_id)
+        .bind(&item.eff_desc_version_id)
+        .bind(&item.eff_description)
+        .bind(&item.eff_visibility)
+        .bind(&item.eff_sched_utc)
+        .bind(&item.eff_sched_utc)
+        .bind(&item.eff_tz)
+        .bind(if item.eff_premiere { 1 } else { 0 })
+        .bind(&item.eff_audience)
+        .bind(&item.eff_altered)
+        .bind(&item.eff_tags_json)
+        .bind(&item.eff_playlist_name)
+        .bind(&item.eff_playlist_names_json)
+        .bind(&item.eff_confirm)
+        .bind(if item.should_reset { 1 } else { 0 })
+        .bind(if item.should_reset { 1 } else { 0 })
+        .bind(if item.should_reset { 1 } else { 0 })
+        .bind(if item.should_reset { 1 } else { 0 })
+        .bind(if item.should_reset { 1 } else { 0 })
+        .bind(if item.should_reset { 1 } else { 0 })
+        .bind(&now)
+        .bind(&item.task.id)
+        .execute(&mut *tx)
+        .await?;
+
+        if let Some(ref pub_id) = item
+            .task
+            .scheduled_publication_id
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+        {
+            if item.channel_changed {
+                let dup_pub: Option<(String,)> = sqlx::query_as(
+                    "SELECT id FROM scheduled_publications
+                     WHERE video_id = ? AND channel_id = ? AND id != ? AND status NOT IN ('cancelled')
+                     LIMIT 1",
+                )
+                .bind(&item.task.video_id)
+                .bind(&item.eff_channel_id)
+                .bind(pub_id)
+                .fetch_optional(&mut *tx)
+                .await?;
+                if dup_pub.is_some() {
+                    sqlx::query(
+                        "UPDATE scheduled_publications SET allow_duplicate_nonce = ? WHERE id = ?",
+                    )
+                    .bind(Uuid::new_v4().to_string())
+                    .bind(pub_id)
+                    .execute(&mut *tx)
+                    .await?;
+                }
+            }
+
+            if item.eff_visibility == "scheduled" {
+                let dt_utc = item.eff_sched_dt.unwrap();
+                let tz_parsed = parse_iana_timezone(&item.eff_tz).unwrap_or(chrono_tz::UTC);
+                let intended_local = dt_utc
+                    .with_timezone(&tz_parsed)
+                    .format("%Y-%m-%dT%H:%M:%S")
+                    .to_string();
+                let res = sqlx::query(
+                    "UPDATE scheduled_publications
+                     SET channel_id = ?,
+                         visibility = 'public',
+                         publishing_mode = 'scheduled',
+                         scheduled_at_utc = ?,
+                         timezone = ?,
+                         intended_local_datetime = ?,
+                         is_manually_modified = 1,
+                         status = CASE WHEN ? = 1 AND status IN ('execution_failed', 'requires_attention', 'cancelled') THEN 'ready' ELSE status END,
+                         updated_at = ?
+                     WHERE id = ?",
+                )
+                .bind(&item.eff_channel_id)
+                .bind(item.eff_sched_utc.as_deref().unwrap_or(""))
+                .bind(&item.eff_tz)
+                .bind(&intended_local)
+                .bind(if item.should_reset { 1 } else { 0 })
+                .bind(&now)
+                .bind(pub_id)
+                .execute(&mut *tx)
+                .await?;
+                if res.rows_affected() > 0 {
+                    synced_pubs.push(((*pub_id).to_string(), item.task.id.clone()));
+                }
+            } else {
+                let res = sqlx::query(
+                    "UPDATE scheduled_publications
+                     SET channel_id = ?,
+                         visibility = ?,
+                         publishing_mode = 'immediate_handoff',
+                         timezone = ?,
+                         is_manually_modified = 1,
+                         status = CASE WHEN ? = 1 AND status IN ('execution_failed', 'requires_attention', 'cancelled') THEN 'execution_pending' ELSE status END,
+                         updated_at = ?
+                     WHERE id = ?",
+                )
+                .bind(&item.eff_channel_id)
+                .bind(&item.eff_visibility)
+                .bind(&item.eff_tz)
+                .bind(if item.should_reset { 1 } else { 0 })
+                .bind(&now)
+                .bind(pub_id)
+                .execute(&mut *tx)
+                .await?;
+                if res.rows_affected() > 0 {
+                    synced_pubs.push(((*pub_id).to_string(), item.task.id.clone()));
+                }
+            }
+        }
+    }
+
+    tx.commit().await?;
+
+    let mut views: Vec<UploadTaskV4View> = Vec::with_capacity(prepared.len());
+    for item in &prepared {
+        let _ = task_repo::insert_log(
+            ctx.db.pool(),
+            &UploadLogRecord {
+                id: Uuid::new_v4().to_string(),
+                task_id: item.task.id.clone(),
+                session_id: None,
+                level: "info".to_string(),
+                message: format!("Upload task batch-edited before upload ({} task(s))", prepared.len()),
+                from_state: Some(item.task.upload_stage.clone()),
+                to_state: Some(if item.should_reset {
+                    "queued".to_string()
+                } else {
+                    item.task.upload_stage.clone()
+                }),
+                created_at: now.clone(),
+            },
+        )
+        .await;
+        if let Some(v) = repo::get_task_v4_view(ctx.db.pool(), &item.task.id).await? {
+            ctx.events.emit(
+                "TASK_UPDATED",
+                json!({
+                    "task_id": v.id,
+                    "channel_id": v.channel_id,
+                    "upload_stage": v.upload_stage,
+                    "batch_edited": true,
+                }),
+            );
+            views.push(v);
+        }
+    }
+    for (pub_id, tid) in synced_pubs {
+        ctx.events.emit(
+            "SCHEDULE_UPDATED",
+            json!({
+                "publication_id": pub_id,
+                "task_id": tid,
+            }),
+        );
+    }
+
+    Ok(views)
 }

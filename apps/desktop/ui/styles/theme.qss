@@ -4891,3 +4891,89 @@ QLabel#UQCellPctLabel {
     font-weight: 600;
     min-width: 34px;
 }
+
+/* ============================================================================
+   Upload Queue — Edit Queued Video & Batch Edit Dialogs
+   ============================================================================ */
+QDialog#EditUploadTaskDialog,
+QDialog#BulkEditUploadTasksDialog {
+    background-color: #141824;
+    color: #F1F5F9;
+    border: 1px solid #252D45;
+}
+
+QDialog#EditUploadTaskDialog QWidget#EditTaskScrollHost,
+QDialog#BulkEditUploadTasksDialog QWidget#EditTaskScrollHost {
+    background-color: #141824;
+}
+
+QDialog#EditUploadTaskDialog QLabel#DialogTitle,
+QDialog#BulkEditUploadTasksDialog QLabel#DialogTitle {
+    font-size: 15px;
+    font-weight: 700;
+    color: #F1F5F9;
+    background: transparent;
+}
+
+QDialog#EditUploadTaskDialog QFrame#EditTaskTabStrip {
+    background-color: #121624;
+    border-bottom: 1px solid #252D45;
+}
+
+QDialog#EditUploadTaskDialog QPushButton#InspectorTabBtn {
+    background-color: #181E30;
+    border: 1px solid #252D45;
+    border-radius: 8px;
+    padding: 5px 12px;
+    color: #A3B0C2;
+    font-size: 12px;
+    font-weight: 600;
+}
+
+QDialog#EditUploadTaskDialog QPushButton#InspectorTabBtn:hover {
+    background-color: #202840;
+    border-color: #3E4C75;
+    color: #F1F5F9;
+}
+
+QDialog#EditUploadTaskDialog QPushButton#InspectorTabBtn[active="true"] {
+    background-color: #6366F1;
+    border-color: #7C83FF;
+    color: #FFFFFF;
+}
+
+QDialog#EditUploadTaskDialog QFrame#EditTaskFooter,
+QDialog#BulkEditUploadTasksDialog QFrame#EditTaskFooter {
+    background-color: #121624;
+    border-top: 1px solid #252D45;
+}
+
+QDialog#EditUploadTaskDialog QListWidget#EditTaskPlaylistList,
+QDialog#BulkEditUploadTasksDialog QListWidget#EditTaskPlaylistList {
+    background-color: #0F131F;
+    border: 1px solid #252D45;
+    border-radius: 6px;
+    padding: 4px;
+    color: #E2E8F0;
+}
+
+QDialog#EditUploadTaskDialog QLabel#EditTaskThumbPreview {
+    background-color: #0B0E17;
+    border: 1px solid #252D45;
+    border-radius: 8px;
+    color: #8B95A5;
+}
+
+QDialog#EditUploadTaskDialog QFrame#AutoUploadWarnBox {
+    background-color: #2A2313;
+    border: 1px solid #59441A;
+    border-radius: 8px;
+}
+
+QDialog#EditUploadTaskDialog QLabel#AutoUploadWarnTitle {
+    font-size: 11px;
+    font-weight: 600;
+    color: #F0AD55;
+    border: none;
+    background: transparent;
+}

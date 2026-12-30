@@ -58,6 +58,12 @@ from ui.components.quick_upload_widgets import (
 )
 from ui.components.diagnostic_dialogs import ScreenshotViewerDialog
 from ui.components.template_widgets import TemplateElidedLabel
+from ui.dialogs.edit_upload_task_dialog import (
+    BulkEditUploadTasksDialog,
+    EditUploadTaskDialog,
+    extract_task_playlists,
+    parse_json_string_list,
+)
 from ui.i18n import get_language, tr
 from ui.pages.upload_queue_views import UploadQueueProgressView
 from ui.styles.theme_manager import is_light_theme
@@ -419,6 +425,15 @@ class UploadQueuePage(QWidget):
         self._clear_filters_btn.setVisible(False)
         self._clear_filters_btn.clicked.connect(self._reset_filters)
 
+        self._edit_btn = QPushButton(tr("Edit…"))
+        self._edit_btn.setObjectName("SecondaryButton")
+        self._edit_btn.setFixedHeight(32)
+        self._edit_btn.setToolTip(
+            tr("Edit title, description, thumbnail, subtitles, playlists, tags, or schedule before batch upload")
+        )
+        self._edit_btn.setEnabled(False)
+        self._edit_btn.clicked.connect(self._open_edit_dialog_for_selected)
+
         self._auto_upload_btn = QPushButton(tr("Auto-Upload…"))
         self._auto_upload_btn.setObjectName("SecondaryButton")
         self._auto_upload_btn.setFixedHeight(32)
@@ -432,6 +447,7 @@ class UploadQueuePage(QWidget):
         flt_row.addWidget(self._state_filter)
         flt_row.addWidget(self._clear_filters_btn)
         flt_row.addStretch(1)
+        flt_row.addWidget(self._edit_btn)
         flt_row.addWidget(self._auto_upload_btn)
         tl.addLayout(flt_row)
 
@@ -486,6 +502,7 @@ class UploadQueuePage(QWidget):
 
         self._table.setContextMenuPolicy(Qt.ContextMenuPolicy.CustomContextMenu)
         self._table.customContextMenuRequested.connect(self._on_table_context_menu)
+        self._table.cellDoubleClicked.connect(self._on_table_double_clicked)
         self._table.itemSelectionChanged.connect(self._update_inspector)
         tl.addWidget(self._table, 1)
         splitter.addWidget(table_card)
@@ -599,6 +616,9 @@ class UploadQueuePage(QWidget):
         self._kv_yt_id = _make_kv_val()
         self._kv_sched = _make_kv_val()
         self._kv_auto_upload = _make_kv_val()
+        self._kv_playlists = _make_kv_val()
+        self._kv_tags = _make_kv_val()
+        self._kv_assets = _make_kv_val()
 
         kv.addWidget(_make_kv_key("Visibility"), 0, 0)
         kv.addWidget(self._kv_vis, 0, 1)
@@ -636,6 +656,12 @@ class UploadQueuePage(QWidget):
         au_row.addWidget(self._insp_auto_set_btn)
         au_row.addWidget(self._insp_auto_clear_btn)
         kv.addLayout(au_row, 4, 1)
+        kv.addWidget(_make_kv_key("Playlists"), 5, 0)
+        kv.addWidget(self._kv_playlists, 5, 1)
+        kv.addWidget(_make_kv_key("Tags"), 6, 0)
+        kv.addWidget(self._kv_tags, 6, 1)
+        kv.addWidget(_make_kv_key("Assets"), 7, 0)
+        kv.addWidget(self._kv_assets, 7, 1)
         kv.setColumnStretch(1, 1)
         dl.addLayout(kv)
 
@@ -680,11 +706,18 @@ class UploadQueuePage(QWidget):
         exec_row.setContentsMargins(0, 0, 0, 0)
         exec_row.setSpacing(8)
 
+        self._edit_insp_btn = QPushButton(tr("Edit Details"))
+        self._edit_insp_btn.setObjectName("SecondaryButton")
+        self._edit_insp_btn.setFixedHeight(32)
+        self._edit_insp_btn.setToolTip(tr("Edit metadata, assets, or schedule for this queued task"))
+        self._edit_insp_btn.clicked.connect(self._open_edit_dialog_for_selected)
+
         self._confirm_btn = QPushButton(tr("Confirm Publish"))
         self._confirm_btn.setObjectName("SecondaryButton")
         self._confirm_btn.setFixedHeight(32)
         self._confirm_btn.clicked.connect(self._confirm_selected)
 
+        exec_row.addWidget(self._edit_insp_btn, 1)
         exec_row.addWidget(self._confirm_btn, 1)
         il.addLayout(exec_row)
 
@@ -819,6 +852,7 @@ class UploadQueuePage(QWidget):
 
         self._task_buttons = (
             self._start_btn,
+            self._edit_insp_btn,
             self._confirm_btn,
             self._diagnose_btn,
             self._safe_retry_btn,
@@ -855,12 +889,16 @@ class UploadQueuePage(QWidget):
         self._hdr_remove_selected_btn.setIcon(make_icon("trash", danger, 14))
         self._refresh_btn.setIcon(make_icon("refresh", fg, 14))
         self._hdr_upload_selected_btn.setIcon(make_icon("upload", "#FFFFFF", 14))
+        if hasattr(self, "_edit_btn"):
+            self._edit_btn.setIcon(make_icon("rename", fg, 14))
         if hasattr(self, "_auto_upload_btn"):
             self._auto_upload_btn.setIcon(make_icon("clock", fg, 14))
 
         self._search_action.setIcon(make_icon("search", muted, 13))
         self._copy_yt_id_btn.setIcon(make_icon("copy", muted, 12))
         self._start_btn.setIcon(make_icon("play", "#FFFFFF", 13))
+        if hasattr(self, "_edit_insp_btn"):
+            self._edit_insp_btn.setIcon(make_icon("rename", fg, 13))
         self._confirm_btn.setIcon(make_icon("check_all", fg, 13))
         self._diagnose_btn.setIcon(make_icon("info", fg, 13))
         self._safe_retry_btn.setIcon(make_icon("reset", fg, 13))
@@ -1456,6 +1494,18 @@ class UploadQueuePage(QWidget):
                     int(t.get("retry_count") or 0),
                     int(t.get("max_retries") or 3),
                     str(t.get("scheduled_publish_utc") or t.get("scheduled_at") or ""),
+                    str(t.get("scheduled_timezone") or ""),
+                    bool(t.get("set_as_premiere")),
+                    str(t.get("description") or ""),
+                    str(t.get("tags_json") or ""),
+                    str(t.get("playlist_name") or ""),
+                    str(t.get("playlist_names_json") or ""),
+                    str(t.get("audience_setting") or ""),
+                    str(t.get("altered_content") or ""),
+                    str(t.get("confirmation_mode") or ""),
+                    str(t.get("subtitle_file_path") or ""),
+                    str(t.get("subtitle_language") or ""),
+                    bool(t.get("subtitle_enabled")),
                     bool(t.get("auto_upload_enabled")),
                     str(t.get("auto_upload_at_utc") or ""),
                     str(t.get("auto_upload_misfired_at_utc") or ""),
@@ -1590,6 +1640,15 @@ class UploadQueuePage(QWidget):
         ver = str(task.get("verification_status") or "").strip().lower()
         return stage == "completed" or state == "completed" or ver == "verified"
 
+    @classmethod
+    def _is_task_editable(cls, task: dict[str, Any]) -> bool:
+        if cls._is_task_already_uploaded(task):
+            return False
+        if task.get("lock_owner"):
+            return False
+        stage = str(task.get("upload_stage") or task.get("state") or "queued").strip().lower()
+        return stage in ("queued", "pending", "failed", "requires_attention", "cancelled")
+
     @staticmethod
     def _format_auto_upload_short(raw_utc: str) -> str:
         try:
@@ -1643,11 +1702,20 @@ class UploadQueuePage(QWidget):
         tasks = self._selected_tasks()
         if not tasks:
             return
+        can_edit = all(self._is_task_editable(t) for t in tasks)
         can_auto = not any(self._is_task_already_uploaded(t) for t in tasks)
         has_any_auto = any(bool(t.get("auto_upload_enabled")) for t in tasks)
         fg = "#475569" if is_light_theme() else "#CBD5E1"
         danger = "#DC2626" if is_light_theme() else "#F16D75"
         menu = QMenu(self)
+        edit_lbl = (
+            tr("Edit Task…")
+            if len(tasks) == 1
+            else tr(f"Batch Edit {len(tasks)} Tasks…")
+        )
+        act_edit = menu.addAction(make_icon("rename", fg, 13), edit_lbl)
+        act_edit.setEnabled(can_edit)
+        menu.addSeparator()
         act_auto = menu.addAction(make_icon("clock", fg, 13), tr("Set Auto-Upload Time…"))
         act_auto.setEnabled(can_auto)
         act_clear_auto = None
@@ -1661,7 +1729,9 @@ class UploadQueuePage(QWidget):
         chosen = menu.exec(self._table.viewport().mapToGlobal(pos))
         if chosen is None:
             return
-        if chosen == act_auto:
+        if chosen == act_edit:
+            self._open_edit_dialog_for_selected()
+        elif chosen == act_auto:
             self._open_auto_upload_dialog_for_selected()
         elif act_clear_auto is not None and chosen == act_clear_auto:
             self._clear_auto_upload_for_selected()
@@ -1669,6 +1739,80 @@ class UploadQueuePage(QWidget):
             self._upload_selected_tasks()
         elif chosen == act_remove:
             self._remove_selected()
+
+    def _on_table_double_clicked(self, row: int, _col: int) -> None:
+        if row < 0 or row >= len(self._filtered_tasks):
+            return
+        task = self._filtered_tasks[row]
+        if not self._is_task_editable(task):
+            stage = str(task.get("upload_stage") or task.get("state") or "")
+            self._notify(
+                tr(f"Task in stage '{stage}' cannot be edited while uploading or after completion."),
+                True,
+            )
+            return
+        self._open_single_edit_dialog(task)
+
+    def _open_edit_dialog_for_selected(self) -> None:
+        tasks = self._selected_tasks()
+        if not tasks:
+            self._notify(tr("Please select one or more upload tasks first."), True)
+            return
+        non_editable = [t for t in tasks if not self._is_task_editable(t)]
+        if non_editable:
+            self._notify(
+                tr("Only queued, failed, attention, or cancelled tasks can be edited before upload."),
+                True,
+            )
+            return
+        if len(tasks) == 1:
+            self._open_single_edit_dialog(tasks[0])
+        else:
+            self._open_bulk_edit_dialog(tasks)
+
+    def _open_single_edit_dialog(self, task: dict[str, Any]) -> None:
+        channels = list(self._channels_by_id.values())
+        dlg = EditUploadTaskDialog(task, channels=channels, core=self._core, parent=self)
+        if dlg.exec() != EditUploadTaskDialog.DialogCode.Accepted:
+            return
+        payload = dlg.payload()
+        old_thumb = str(task.get("thumbnail_file_path") or task.get("thumbnail_path") or "").strip()
+
+        def _on_ok(updated: dict[str, Any]) -> None:
+            if old_thumb:
+                self._THUMB_CACHE.pop(old_thumb, None)
+            new_thumb = str((updated or {}).get("thumbnail_file_path") or "").strip()
+            if new_thumb:
+                self._THUMB_CACHE.pop(new_thumb, None)
+            title = str((updated or {}).get("title") or task.get("video_filename") or "")
+            self._notify(tr(f"Updated queued task '{title}'."))
+            self.refresh()
+
+        self._core.call_async(
+            "UPDATE_UPLOAD_TASK_V4",
+            payload,
+            on_success=_on_ok,
+            on_error=lambda err: self._notify(f"Failed to update task: {err}", True),
+        )
+
+    def _open_bulk_edit_dialog(self, tasks: list[dict[str, Any]]) -> None:
+        channels = list(self._channels_by_id.values())
+        dlg = BulkEditUploadTasksDialog(tasks, channels=channels, core=self._core, parent=self)
+        if dlg.exec() != BulkEditUploadTasksDialog.DialogCode.Accepted:
+            return
+        payload = dlg.payload()
+
+        def _on_ok(res: dict[str, Any]) -> None:
+            updated_cnt = len((res or {}).get("tasks") or []) or len(tasks)
+            self._notify(tr(f"Updated {updated_cnt} queued task(s)."))
+            self.refresh()
+
+        self._core.call_async(
+            "BULK_UPDATE_UPLOAD_TASKS_V4",
+            payload,
+            on_success=_on_ok,
+            on_error=lambda err: self._notify(f"Batch edit failed: {err}", True),
+        )
 
     def _open_auto_upload_dialog_for_selected(self) -> None:
         tasks = self._selected_tasks()
@@ -1716,8 +1860,12 @@ class UploadQueuePage(QWidget):
         selected_tasks = self._selected_tasks()
         has_any_sel = len(selected_tasks) > 0
         has_already_uploaded = any(self._is_task_already_uploaded(st) for st in selected_tasks)
+        all_editable = has_any_sel and all(self._is_task_editable(st) for st in selected_tasks)
         self._hdr_remove_selected_btn.setEnabled(has_any_sel)
         self._hdr_upload_selected_btn.setEnabled(has_any_sel and not has_already_uploaded)
+        if hasattr(self, "_edit_btn"):
+            self._edit_btn.setEnabled(all_editable)
+            self._edit_btn.setText(tr("Batch Edit…") if len(selected_tasks) > 1 else tr("Edit…"))
         if hasattr(self, "_auto_upload_btn"):
             self._auto_upload_btn.setEnabled(has_any_sel and not has_already_uploaded)
 
@@ -1742,6 +1890,9 @@ class UploadQueuePage(QWidget):
             self._copy_yt_id_btn.setVisible(False)
             self._kv_sched.setText("—")
             self._kv_auto_upload.setText("—")
+            self._kv_playlists.setText("—")
+            self._kv_tags.setText("—")
+            self._kv_assets.setText("—")
             self._insp_auto_set_btn.setEnabled(False)
             self._insp_auto_clear_btn.setVisible(False)
             self._insp_error_box.setVisible(False)
@@ -1755,6 +1906,8 @@ class UploadQueuePage(QWidget):
         self._set_actions_enabled(True)
         if self._is_task_already_uploaded(t):
             self._start_btn.setEnabled(False)
+        if hasattr(self, "_edit_insp_btn"):
+            self._edit_insp_btn.setEnabled(self._is_task_editable(t))
 
         title = str(t.get("title") or t.get("video_filename") or "")
         self._insp_title_lbl.setText(title)
@@ -1826,6 +1979,24 @@ class UploadQueuePage(QWidget):
         self._copy_yt_id_btn.setVisible(bool(yt_id and yt_id != "—"))
         self._kv_sched.setText(sched)
         self._kv_auto_upload.setText(self._format_auto_upload_inspector(t))
+        playlists = extract_task_playlists(t)
+        self._kv_playlists.setText(", ".join(playlists) if playlists else tr("None"))
+        tags = parse_json_string_list(t.get("tags_json"))
+        if tags:
+            tags_preview = ", ".join(tags[:5]) + (f" (+{len(tags) - 5})" if len(tags) > 5 else "")
+            self._kv_tags.setText(tags_preview)
+            self._kv_tags.setToolTip(", ".join(tags))
+        else:
+            self._kv_tags.setText(tr("None"))
+            self._kv_tags.setToolTip("")
+        has_thumb = bool(str(t.get("thumbnail_file_path") or t.get("thumbnail_path") or "").strip())
+        has_srt = bool(t.get("subtitle_enabled")) and bool(str(t.get("subtitle_file_path") or "").strip())
+        srt_lang = str(t.get("subtitle_language") or "").strip()
+        thumb_txt = tr("Custom Thumb ✓") if has_thumb else tr("Auto Thumb")
+        srt_txt = (
+            tr(f"SRT ({srt_lang})") if (has_srt and srt_lang) else (tr("SRT ✓") if has_srt else tr("No SRT"))
+        )
+        self._kv_assets.setText(f"{thumb_txt} · {srt_txt}")
         self._insp_auto_set_btn.setEnabled(not self._is_task_already_uploaded(t))
         self._insp_auto_clear_btn.setVisible(
             bool(t.get("auto_upload_enabled") or t.get("auto_upload_misfired_at_utc"))

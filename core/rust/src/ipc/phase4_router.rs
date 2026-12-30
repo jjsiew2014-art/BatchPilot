@@ -1,7 +1,8 @@
 use crate::services::{AppContext, ServiceError};
 use crate::upload::models::{
-    AssignThumbnailInput, CreateUploadTaskV4Input, RecordArtifactInput, RecordVerificationInput,
-    UpdateBrowserProfileAuthInput, UpdateTasksAutoUploadInput, UpdateUploadStageInput,
+    AssignThumbnailInput, BulkUpdateUploadTasksV4Input, CreateUploadTaskV4Input,
+    RecordArtifactInput, RecordVerificationInput, UpdateBrowserProfileAuthInput,
+    UpdateTasksAutoUploadInput, UpdateUploadStageInput, UpdateUploadTaskV4Input,
     UpsertChannelUploadSettingsInput,
 };
 use crate::upload::{repo, service};
@@ -78,6 +79,16 @@ pub async fn dispatch_phase4(
             let input: CreateUploadTaskV4Input = parse_payload(payload)?;
             let task = service::create_upload_task_v4(ctx, input).await?;
             serde_json::to_value(task).unwrap()
+        }
+        "UPDATE_UPLOAD_TASK_V4" => {
+            let input: UpdateUploadTaskV4Input = parse_payload(payload)?;
+            let task = service::update_upload_task_v4(ctx, input).await?;
+            serde_json::to_value(task).unwrap()
+        }
+        "BULK_UPDATE_UPLOAD_TASKS_V4" => {
+            let input: BulkUpdateUploadTasksV4Input = parse_payload(payload)?;
+            let tasks = service::bulk_update_upload_tasks_v4(ctx, input).await?;
+            json!({ "tasks": tasks })
         }
         "GET_UPLOAD_STATUS" => {
             let id = required_str(&payload, "task_id")?;

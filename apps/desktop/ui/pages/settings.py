@@ -233,7 +233,7 @@ class SettingsPage(QWidget):
         ab_title_row.setSpacing(8)
         self._about_title_label = QLabel("BatchPilot")
         self._about_title_label.setObjectName("AboutAppTitle")
-        self._about_version_label = QLabel("v1.1.2")
+        self._about_version_label = QLabel("v1.1.3")
         self._about_version_label.setObjectName("ChipBadge")
         self._about_version_label.setAlignment(Qt.AlignmentFlag.AlignCenter)
         ab_title_row.addWidget(self._about_title_label, 0, Qt.AlignmentFlag.AlignVCenter)
